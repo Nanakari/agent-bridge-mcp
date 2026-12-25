@@ -234,12 +234,22 @@ export function buildChildEnv(targetCaller, extra = {}) {
   };
 }
 
-export function computeDeadline(timeoutSec, allowLongTimeout = false) {
+export function computeDeadline(timeoutSec, allowLongTimeout = false, defaultLongTimeoutSec = 600) {
   const maxTimeout = allowLongTimeout ? MAX_JOB_TIMEOUT_SEC : MAX_SYNC_TIMEOUT_SEC;
-  const fallbackSec = allowLongTimeout ? 600 : DEFAULT_SYNC_TIMEOUT_SEC;
+  const fallbackSec = allowLongTimeout
+    ? parsePositiveIntEnv("AGENT_BRIDGE_DEFAULT_JOB_TIMEOUT_SEC", defaultLongTimeoutSec, {
+        min: 30,
+        max: MAX_JOB_TIMEOUT_SEC,
+      })
+    : DEFAULT_SYNC_TIMEOUT_SEC;
+  const hasExplicit =
+    timeoutSec !== undefined &&
+    timeoutSec !== null &&
+    Number.isFinite(Number(timeoutSec)) &&
+    Number(timeoutSec) > 0;
   const clampedTimeoutSec = Math.max(
     5,
-    Math.min(maxTimeout, Number(timeoutSec) || fallbackSec)
+    Math.min(maxTimeout, hasExplicit ? Number(timeoutSec) : fallbackSec)
   );
   return {
     maxTimeout,
@@ -924,7 +934,9 @@ export async function withCrossProcessSessionLock(
     deadlineMs = null,
   } = {}
 ) {
-  if (!sessionId) {
+  const cleanSessionId =
+    sessionId !== undefined && sessionId !== null ? String(sessionId).trim() : "";
+  if (!cleanSessionId) {
     return await fn({
       signal: externalSignal || null,
       generation: 0,
@@ -932,7 +944,7 @@ export async function withCrossProcessSessionLock(
       assertLeaseCurrent: () => {},
     });
   }
-  const compositeKey = `${adapterId}:${sessionId}`;
+  const compositeKey = `${adapterId}:${cleanSessionId}`;
   const ownerToken = `${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
   const effectiveDeadline =
     typeof deadlineMs === "number" && Number.isFinite(deadlineMs)

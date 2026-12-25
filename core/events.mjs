@@ -13,12 +13,15 @@
  *          | usage | error | raw
  */
 
+import { redactDeep, redactSecrets } from "../lib/paths.mjs";
+
 export const MAX_EVENT_TEXT_CHARS = 8000;
 export const MAX_EVENT_DATA_CHARS = 4000;
 
 export function clipText(val, max = MAX_EVENT_TEXT_CHARS) {
   if (val === undefined || val === null) return undefined;
-  const s = typeof val === "string" ? val : JSON.stringify(val);
+  const safeVal = typeof val === "string" ? redactSecrets(val) : redactDeep(val);
+  const s = typeof safeVal === "string" ? safeVal : JSON.stringify(safeVal);
   if (s.length <= max) return s;
   return s.slice(0, max) + `\n…[+${s.length - max} chars]`;
 }
@@ -26,8 +29,9 @@ export function clipText(val, max = MAX_EVENT_TEXT_CHARS) {
 function clipData(val) {
   if (val === undefined || val === null) return undefined;
   try {
-    const s = JSON.stringify(val);
-    if (s.length <= MAX_EVENT_DATA_CHARS) return val;
+    const safeVal = redactDeep(val);
+    const s = JSON.stringify(safeVal);
+    if (s.length <= MAX_EVENT_DATA_CHARS) return safeVal;
     return { truncated: true, preview: s.slice(0, MAX_EVENT_DATA_CHARS) };
   } catch {
     return undefined;
@@ -125,7 +129,14 @@ function normalizeCodex(e) {
 function normalizeDsh(e) {
   const t = e?.type;
   if (t === "text") return []; // streamed deltas; final text arrives via `final`
-  if (t === "final") return [ev("message", "Response", { text: e.text, data: e.reason })];
+  if (t === "final") {
+    return [
+      ev("message", "Response", {
+        text: e.text,
+        data: { reason: e.reason || null, ...(e.sessionId ? { sessionId: e.sessionId } : {}) },
+      }),
+    ];
+  }
   if (t === "error") return [ev("error", "Error", { text: e.message })];
   if (t === "status") {
     if (e.phase === "step_end" && e.usage) return [ev("usage", "Step finished", { data: e.usage })];
@@ -157,7 +168,16 @@ function normalizeDsh(e) {
 function normalizeAgy(e) {
   const kind = e?.event;
   if (kind === "init") {
-    return [ev("status", "Session started", { data: { model: e.init?.model, mode: e.init?.permission_mode } })];
+    const cid = e.conversation_id || e.init?.conversation_id || null;
+    return [
+      ev("status", "Session started", {
+        data: {
+          model: e.init?.model,
+          mode: e.init?.permission_mode,
+          ...(cid ? { sessionId: String(cid) } : {}),
+        },
+      }),
+    ];
   }
   if (kind === "result") {
     const r = e.result || {};

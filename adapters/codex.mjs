@@ -104,16 +104,35 @@ function parseCodexStderrMeta(stderrHead, stderrTail) {
   return meta;
 }
 
+function normalizeCodexSessionId(raw) {
+  if (raw === undefined || raw === null) return "";
+  const clean = String(raw).trim();
+  if (!clean || clean.startsWith("-") || /\s/.test(clean)) {
+    throw new Error(
+      `Invalid session_id "${raw}": must be a non-empty ID without whitespace or leading "-".`
+    );
+  }
+  return clean;
+}
+
 export async function runCodexExec(params, runtimeOpts = {}) {
+  const cleanSessionId =
+    params?.session_id !== undefined && params?.session_id !== null
+      ? normalizeCodexSessionId(params.session_id)
+      : "";
   const { deadlineMs } = computeDeadline(
     params?.timeout_sec,
     Boolean(runtimeOpts.allowLongTimeout)
   );
   return await withCrossProcessSessionLock(
     "codex",
-    params?.session_id,
+    cleanSessionId,
     runtimeOpts.signal || null,
-    ({ signal }) => runCodexExecImpl(params, { ...runtimeOpts, signal, deadlineMs }),
+    ({ signal }) =>
+      runCodexExecImpl(
+        { ...params, ...(cleanSessionId ? { session_id: cleanSessionId } : {}) },
+        { ...runtimeOpts, signal, deadlineMs }
+      ),
     { deadlineMs }
   );
 }
@@ -131,7 +150,7 @@ async function runCodexExecImpl(
     skip_git_repo_check = true,
     output_schema,
     enable_bridge_mcp = false,
-    timeout_sec = DEFAULT_SYNC_TIMEOUT_SEC,
+    timeout_sec,
   },
   runtimeOpts = {}
 ) {
@@ -140,10 +159,7 @@ async function runCodexExecImpl(
     throw new Error("`prompt` is required and must be a non-empty string.");
   }
   const cleanSessionId =
-    session_id !== undefined && session_id !== null ? String(session_id).trim() : "";
-  if (session_id !== undefined && (!cleanSessionId || cleanSessionId.startsWith("-"))) {
-    throw new Error(`Invalid session_id "${session_id}": must be a non-empty ID without leading "-".`);
-  }
+    session_id !== undefined && session_id !== null ? normalizeCodexSessionId(session_id) : "";
   const effectiveSandbox = enforceSandboxPolicy(sandbox);
   if (worktree && effectiveSandbox === "read-only") {
     throw new Error(
@@ -184,9 +200,20 @@ async function runCodexExecImpl(
     lastAgentMessage: null,
     usage: null,
     errorMessage: null,
+    turnFailed: false,
+    sawTurnCompleted: false,
     plainLines: [],
     plainBytes: 0,
   };
+
+  if (cleanSessionId) {
+    try {
+      runtimeOpts.onSessionId?.(cleanSessionId, {
+        resumable: !ephemeral,
+        resumeTarget: "codex_run",
+      });
+    } catch {}
+  }
 
   const onStdoutLine = (rawLine) => {
     const line = rawLine.trim();
@@ -197,6 +224,12 @@ async function runCodexExecImpl(
         emitAgentEvent(runtimeOpts, "codex", evt);
         if (evt.type === "thread.started" && evt.thread_id) {
           parsed.sessionId = String(evt.thread_id);
+          try {
+            runtimeOpts.onSessionId?.(parsed.sessionId, {
+              resumable: !ephemeral,
+              resumeTarget: "codex_run",
+            });
+          } catch {}
         } else if (evt.type === "item.completed" && evt.item) {
           const itType = evt.item.type || evt.item.item_type;
           if (
@@ -208,9 +241,17 @@ async function runCodexExecImpl(
                 ? evt.item.text
                 : evt.item.text.slice(0, MAX_STDOUT_BYTES);
           }
-        } else if (evt.type === "turn.completed" && evt.usage && typeof evt.usage === "object") {
-          parsed.usage = evt.usage;
-        } else if ((evt.type === "turn.failed" || evt.type === "error") && (evt.error || evt.message)) {
+        } else if (evt.type === "turn.completed") {
+          parsed.sawTurnCompleted = true;
+          parsed.turnFailed = false;
+          if (evt.usage && typeof evt.usage === "object") {
+            parsed.usage = evt.usage;
+          }
+        } else if (evt.type === "turn.failed") {
+          parsed.turnFailed = true;
+          const msg = typeof evt.error === "object" ? evt.error?.message : evt.error || evt.message;
+          if (msg) parsed.errorMessage = String(msg).slice(0, 8192);
+        } else if (evt.type === "error" && (evt.error || evt.message)) {
           const msg = typeof evt.error === "object" ? evt.error?.message : evt.error || evt.message;
           if (msg) parsed.errorMessage = String(msg).slice(0, 8192);
         }
@@ -233,18 +274,22 @@ async function runCodexExecImpl(
       effectiveCwd = createdWorktree.path;
     }
 
+    // P1-01: Pass parent `-C <effectiveCwd>` and `-c sandbox_mode=...` BEFORE `resume`
+    // so Codex v0.174+ receives an explicit cwd override instead of silently reusing an old cwd!
     const cliArgs = cleanSessionId
       ? [
           "exec",
-          "resume",
-          "--json",
-          "-o",
-          outFile,
+          "-C",
+          effectiveCwd,
           "-c",
           `sandbox_mode=${JSON.stringify(effectiveSandbox)}`,
           "-c",
           'model_reasoning_summary="detailed"',
           ...buildCodexTrimmedMcpFlags(Boolean(enable_bridge_mcp)),
+          "resume",
+          "--json",
+          "-o",
+          outFile,
         ]
       : [
           "exec",
@@ -291,10 +336,10 @@ async function runCodexExecImpl(
     });
 
     let finalMessage = "";
-    if (fs.existsSync(outFile)) {
+    if (!parsed.turnFailed && fs.existsSync(outFile)) {
       finalMessage = fs.readFileSync(outFile, "utf8").trim();
     }
-    if (!finalMessage && parsed.lastAgentMessage) {
+    if (!finalMessage && !parsed.turnFailed && parsed.lastAgentMessage) {
       finalMessage = parsed.lastAgentMessage.trim();
     }
     if (!finalMessage && parsed.plainLines.length > 0) {
@@ -304,7 +349,7 @@ async function runCodexExecImpl(
       finalMessage = parsed.errorMessage;
     }
 
-    const ok = res.exitCode === 0 && !res.timedOut && !res.cancelled;
+    const ok = res.exitCode === 0 && !res.timedOut && !res.cancelled && !parsed.turnFailed;
     const stderrMeta = parseCodexStderrMeta(res.stderrHead, res.stderrTail);
     const meta = {
       ...stderrMeta,
@@ -312,6 +357,7 @@ async function runCodexExecImpl(
       ...(parsed.sessionId ? { sessionId: parsed.sessionId } : {}),
       ...(parsed.usage ? { usage: parsed.usage } : {}),
     };
+    const resumable = !ephemeral && Boolean(meta.sessionId);
     if (!meta.tokensUsed && parsed.usage) {
       const total =
         Number(parsed.usage.input_tokens || 0) + Number(parsed.usage.output_tokens || 0);
@@ -359,6 +405,8 @@ async function runCodexExecImpl(
       sandbox: effectiveSandbox,
       requestedSandbox: sandbox,
       effectiveSandbox,
+      resumable,
+      resumeTarget: "codex_run",
       ...meta,
       ...(worktreeInfo ? { worktree: worktreeInfo } : {}),
       truncated: clipped.truncated,
@@ -445,7 +493,7 @@ export async function runCodexReview(
     title,
     model,
     reasoning_effort,
-    timeout_sec = DEFAULT_SYNC_TIMEOUT_SEC,
+    timeout_sec,
   },
   runtimeOpts = {}
 ) {
@@ -500,6 +548,7 @@ export async function runCodexReview(
       durationMs: execRes.durationMs,
       cwd: workdir,
       effectiveSandbox: "read-only",
+      resumable: false,
       model: execRes.model,
       sessionId: execRes.sessionId,
       tokensUsed: execRes.tokensUsed,
@@ -595,6 +644,7 @@ export async function runCodexReview(
     ok,
     mode: "native-review",
     effectiveSandbox: "read-only",
+    resumable: false,
     exitCode: res.exitCode,
     timedOut: res.timedOut,
     cancelled: res.cancelled,

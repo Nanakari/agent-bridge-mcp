@@ -148,7 +148,7 @@ export async function runOpenAiCompatibleLlm(
     temperature,
     max_tokens,
     json_mode = false,
-    timeout_sec = DEFAULT_SYNC_TIMEOUT_SEC,
+    timeout_sec,
   },
   runtimeOpts = {}
 ) {

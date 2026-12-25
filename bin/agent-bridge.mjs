@@ -44,7 +44,7 @@ function parseFlags(argv) {
 }
 
 function printHelp() {
-  console.log(`Agent Bridge CLI v1.7.0 — Local-first Multi-Agent MCP Runtime
+  console.log(`Agent Bridge CLI v1.7.1 — Local-first Multi-Agent MCP Runtime
 
 Usage:
   agent-bridge init [--dry-run] [--write-clients] [--no-network] [--reprobe] [--config <path>] [--json]
@@ -489,7 +489,7 @@ async function cmdDoctor(flags) {
   if (flags.json) {
     console.log(JSON.stringify(report, null, 2));
   } else {
-    console.log(`Agent Bridge v1.7.0 Doctor (${process.platform} / Node ${process.version})\n`);
+    console.log(`Agent Bridge v1.7.1 Doctor (${process.platform} / Node ${process.version})\n`);
     for (const c of checks) {
       const tag = c.status === "ok" ? "[OK]  " : c.status === "warn" ? "[WARN]" : "[FAIL]";
       console.log(`  ${tag} ${c.name.padEnd(26)} ${c.detail}`);
@@ -556,7 +556,7 @@ async function cmdAdapters(subcmd, flags) {
 async function cmdStatus(flags) {
   const registry = await createDefaultRegistry({ configPath: flags.config || null });
   const summary = {
-    version: "1.7.0",
+    version: "1.7.1",
     dataDir: getDataDir(),
     dbPath: getDbPath(),
     configPath: flags.config ? path.resolve(flags.config) : getConfigPath(),

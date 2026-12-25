@@ -3,8 +3,31 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
+import { z } from "zod";
 
 const ACTIVE_STATUSES = new Set(["queued", "running", "cancelling", "cancel_failed"]);
+const MAX_CACHED_JOBS = 20;
+const TOGGLE_AUX_PANE_RESULT_SCHEMA = z.object({ isError: z.boolean().optional() }).passthrough();
+
+function lruSet(map, key, val, max = MAX_CACHED_JOBS) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, val);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+}
+
+function toSafeFileUri(absPath) {
+  const norm = String(absPath || "").replace(/\\/g, "/");
+  const isWindowsDrive = /^[A-Za-z]:\//.test(norm);
+  const segments = norm.split("/").map((seg, idx) => {
+    if (isWindowsDrive && idx === 0) return seg; // keep C: unencoded
+    return encodeURIComponent(seg);
+  });
+  const encoded = segments.join("/");
+  return encoded.startsWith("/") ? `file://${encoded}` : `file:///${encoded}`;
+}
 
 const state = {
   jobs: [],
@@ -27,9 +50,12 @@ const state = {
   lastError: null,
   pollTimer: null,
   polling: false,
+  pendingPoll: null,
+  isComposing: false,
+  deferredRender: false,
 };
 
-const app = new App({ name: "Agent Bridge Monitor", version: "1.7.0" }, {});
+const app = new App({ name: "Agent Bridge Monitor", version: "1.7.1" }, {});
 
 function esc(s) {
   return String(s ?? "")
@@ -155,7 +181,7 @@ function applySnapshot(snap) {
 
   if (snap.events && snap.events.jobId) {
     const jid = snap.events.jobId;
-    const prev = state.eventsByJob.get(jid) || [];
+    const prev = snap.switchedJob ? [] : state.eventsByJob.get(jid) || [];
     const seen = new Set(prev.map((e) => e.seq));
     const incoming = Array.isArray(snap.events.events) ? snap.events.events : [];
     const merged = [...prev];
@@ -168,44 +194,65 @@ function applySnapshot(snap) {
         }
       }
     }
-    state.eventsByJob.set(jid, merged);
-    state.nextSeqByJob.set(jid, Number(snap.events.nextSeq || 0));
+    lruSet(state.eventsByJob, jid, merged);
+    lruSet(state.nextSeqByJob, jid, Number(snap.events.nextSeq || 0));
   }
 
   if (snap.result && snap.result.jobId) {
     const jid = snap.result.jobId;
     const prev = state.resultByJob.get(jid);
     if (snap.result.offset > 0 && prev && prev.content && snap.result.offset === prev.content.length) {
-      state.resultByJob.set(jid, {
+      lruSet(state.resultByJob, jid, {
         ...snap.result,
         content: prev.content + (snap.result.content || ""),
       });
     } else {
-      state.resultByJob.set(jid, snap.result);
+      lruSet(state.resultByJob, jid, snap.result);
     }
   }
 
   if (snap.worktreeDiff && snap.worktreeDiff.jobId) {
-    state.diffByJob.set(snap.worktreeDiff.jobId, snap.worktreeDiff);
+    lruSet(state.diffByJob, snap.worktreeDiff.jobId, snap.worktreeDiff);
   }
 }
 
 async function callServer(name, args) {
   const res = await app.callServerTool({ name, arguments: args });
-  if (res?.structuredContent) return res.structuredContent;
-  const txt = res?.content?.find((c) => c.type === "text")?.text;
+  const txt = res?.content?.find((c) => c.type === "text")?.text || "";
+  let parsed = null;
   if (txt) {
     try {
-      return JSON.parse(txt);
-    } catch {
-      return { text: txt, isError: Boolean(res.isError) };
-    }
+      parsed = JSON.parse(txt);
+    } catch {}
   }
+  // P2-05: Always throw on MCP isError:true instead of treating errors as success!
+  if (res?.isError) {
+    const msg =
+      res?.structuredContent?.error ||
+      parsed?.error ||
+      txt ||
+      `Tool "${name}" returned an error.`;
+    throw new Error(String(msg));
+  }
+  if (res?.structuredContent) return res.structuredContent;
+  if (parsed !== null) return parsed;
   return res;
 }
 
-async function pollOnce({ forceResult = false, forceDiff = false, resultOffset = 0 } = {}) {
-  if (!state.connected || state.polling) return;
+async function pollOnce(opts = {}) {
+  const { forceResult = false, forceDiff = false, resultOffset = 0 } = opts;
+  if (!state.connected) return;
+  // P2-06: Never drop user-triggered refresh/tab/load-more polls while a poll is in flight
+  if (state.polling) {
+    if (forceResult || forceDiff || resultOffset > 0) {
+      state.pendingPoll = {
+        forceResult: Boolean(state.pendingPoll?.forceResult || forceResult),
+        forceDiff: Boolean(state.pendingPoll?.forceDiff || forceDiff),
+        resultOffset: resultOffset > 0 ? resultOffset : state.pendingPoll?.resultOffset || 0,
+      };
+    }
+    return;
+  }
   state.polling = true;
   try {
     const jid = state.selectedJobId;
@@ -235,8 +282,18 @@ async function pollOnce({ forceResult = false, forceDiff = false, resultOffset =
     state.lastError = err?.message || String(err);
   } finally {
     state.polling = false;
-    render();
-    schedulePoll();
+    if (state.isComposing) {
+      state.deferredRender = true;
+    } else {
+      render();
+    }
+    if (state.pendingPoll) {
+      const next = state.pendingPoll;
+      state.pendingPoll = null;
+      pollOnce(next);
+    } else {
+      schedulePoll();
+    }
   }
 }
 
@@ -253,7 +310,10 @@ async function handleCancel(jobId) {
   render();
   try {
     const res = await callServer("app_job_cancel", { job_id: jobId });
-    showToast(`取消结果：${statusLabel(res?.status || "cancelled")}`);
+    if (!res?.status) {
+      throw new Error("服务端未返回取消状态");
+    }
+    showToast(`取消结果：${statusLabel(res.status)}`);
     await pollOnce({ forceResult: true });
   } catch (err) {
     showToast(`取消失败：${err?.message || err}`);
@@ -290,14 +350,13 @@ async function handleResume(jobId) {
 
 async function handleOpenFile(absPath) {
   try {
-    const norm = absPath.replace(/\\/g, "/");
-    const uri = norm.startsWith("/") ? `file://${norm}` : `file:///${norm}`;
+    const uri = toSafeFileUri(absPath);
     const res = await app.request(
       {
         method: "com.google.antigravity/toggle-aux-pane",
         params: { tabType: "fileView", uri },
       },
-      { parse: (x) => x }
+      TOGGLE_AUX_PANE_RESULT_SCHEMA
     );
     if (res?.isError) {
       showToast("当前视图不支持直接打开文件");
@@ -451,10 +510,25 @@ function render() {
   const root = document.getElementById("root");
   if (!root) return;
 
+  // P2-08: Preserve scroll positions, input focus, and cursor selection across polls!
+  const prevJobListScroll = root.querySelector(".job-list")?.scrollTop ?? 0;
+  const prevContentEl = document.getElementById("content-scroll");
+  const prevContentScroll = prevContentEl?.scrollTop ?? 0;
+  const wasAtBottom = prevContentEl
+    ? prevContentEl.scrollHeight - prevContentEl.scrollTop - prevContentEl.clientHeight < 32
+    : false;
+  const activeEl = document.activeElement;
+  const resumeWasFocused = activeEl && activeEl.id === "resume-input";
+  const resumeSelStart = resumeWasFocused ? activeEl.selectionStart : null;
+  const resumeSelEnd = resumeWasFocused ? activeEl.selectionEnd : null;
+
   const visibleJobs = filterJobs(state.jobs);
   const selected = getSelectedJob();
   const runningCount = state.jobs.filter((j) => ACTIVE_STATUSES.has(j.status)).length;
-  const canResume = Boolean(selected?.sessionId) && !ACTIVE_STATUSES.has(selected?.status);
+  const canResume =
+    selected?.resumable !== false &&
+    Boolean(selected?.sessionId) &&
+    !ACTIVE_STATUSES.has(selected?.status);
   const hasWorktree = Boolean(selected?.meta?.worktree?.path && !selected?.meta?.worktree?.cleaned);
 
   const sidebarHtml = `
@@ -495,7 +569,7 @@ function render() {
                       </div>
                       <div class="job-meta-row">
                         <span>${esc(j.meta?.model || j.paramsSummary?.model || j.origin || "")}</span>
-                        <span>${j.eventCount ? `${j.eventCount} 步` : statusLabel(j.status)}</span>
+                        <span>${Number(j.eventCount || 0) ? `${Number(j.eventCount || 0)} 步` : statusLabel(j.status)}</span>
                       </div>
                       <div class="job-step-preview" title="${esc(stepPreview)}">${esc(stepPreview)}</div>
                     </button>
@@ -556,7 +630,7 @@ function render() {
             : ""
         }
         <div class="tabs">
-          <button class="tab ${state.tab === "timeline" ? "active" : ""}" data-tab="timeline">执行过程 (${selected.eventCount || 0})</button>
+          <button class="tab ${state.tab === "timeline" ? "active" : ""}" data-tab="timeline">执行过程 (${Number(selected.eventCount || 0)})</button>
           <button class="tab ${state.tab === "output" ? "active" : ""}" data-tab="output">产出结果</button>
           ${hasWorktree ? `<button class="tab ${state.tab === "diff" ? "active" : ""}" data-tab="diff">Worktree 改动</button>` : ""}
         </div>
@@ -591,6 +665,29 @@ function render() {
   `;
 
   bindEvents();
+
+  // P2-08: Restore scroll positions, focus, and cursor selection after DOM update
+  const nextJobList = root.querySelector(".job-list");
+  if (nextJobList) nextJobList.scrollTop = prevJobListScroll;
+  const nextContentEl = document.getElementById("content-scroll");
+  if (nextContentEl) {
+    if (wasAtBottom && selected && ACTIVE_STATUSES.has(selected.status) && state.tab === "timeline") {
+      nextContentEl.scrollTop = nextContentEl.scrollHeight;
+    } else {
+      nextContentEl.scrollTop = prevContentScroll;
+    }
+  }
+  if (resumeWasFocused) {
+    const nextInput = document.getElementById("resume-input");
+    if (nextInput) {
+      nextInput.focus();
+      if (resumeSelStart !== null && resumeSelEnd !== null) {
+        try {
+          nextInput.setSelectionRange(resumeSelStart, resumeSelEnd);
+        } catch {}
+      }
+    }
+  }
 }
 
 function bindEvents() {
@@ -650,6 +747,17 @@ function bindEvents() {
 
   const resumeInput = document.getElementById("resume-input");
   if (resumeInput) {
+    resumeInput.addEventListener("compositionstart", () => {
+      state.isComposing = true;
+    });
+    resumeInput.addEventListener("compositionend", (e) => {
+      state.isComposing = false;
+      state.resumePrompt = e.target.value;
+      if (state.deferredRender) {
+        state.deferredRender = false;
+        render();
+      }
+    });
     resumeInput.addEventListener("input", (e) => {
       state.resumePrompt = e.target.value;
     });

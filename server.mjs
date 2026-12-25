@@ -10,6 +10,7 @@ import {
   getWorktreesDir,
   getLogMode,
   cleanupStaleTmpFiles,
+  pruneOldJobFiles,
   parsePositiveIntEnv,
 } from "./lib/paths.mjs";
 import { closeAllDbs } from "./lib/db.mjs";
@@ -46,16 +47,32 @@ import {
 
 const SERVER_INFO = {
   name: "agent-bridge",
-  version: "1.7.0",
+  version: "1.7.1",
 };
 
 const MONITOR_APP_URI = "ui://agent-bridge/monitor.html";
 const MONITOR_APP_MIME = "text/html;profile=mcp-app";
 
+// P1-08: Negotiate MCP Apps UI support from `initialize.params.capabilities.extensions["io.modelcontextprotocol/ui"]`
+// (with explicit AGENT_BRIDGE_ENABLE_UI=1|0 env override) so non-UI hosts like Antigravity CLI never see app-only tools!
+let clientAdvertisedUiExtension = false;
+
+function detectClientUiExtension(initParams) {
+  const exts = initParams?.capabilities?.extensions;
+  if (exts && typeof exts === "object" && exts["io.modelcontextprotocol/ui"]) {
+    return true;
+  }
+  const exp = initParams?.capabilities?.experimental;
+  if (exp && typeof exp === "object" && exp["io.modelcontextprotocol/ui"]) {
+    return true;
+  }
+  return false;
+}
+
 function isUiAppEnabled() {
   if (process.env.AGENT_BRIDGE_ENABLE_UI === "0") return false;
   if (process.env.AGENT_BRIDGE_ENABLE_UI === "1") return true;
-  return getCallerInfo().caller === "antigravity";
+  return clientAdvertisedUiExtension;
 }
 
 function loadMonitorHtml() {
@@ -508,12 +525,15 @@ const UI_TOOLS = [
   },
 ];
 
-const TOOLS = [
-  ...CORE_TOOLS,
-  ...(isUiAppEnabled() ? UI_TOOLS : []),
-  ...registry.getAllToolDefinitions(),
-];
-const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
+const BASE_TOOLS = [...CORE_TOOLS, ...registry.getAllToolDefinitions()];
+
+function getActiveTools() {
+  return isUiAppEnabled() ? [...CORE_TOOLS, ...UI_TOOLS, ...registry.getAllToolDefinitions()] : BASE_TOOLS;
+}
+
+function getActiveTool(name) {
+  return getActiveTools().find((t) => t.name === name) || null;
+}
 
 const SERVER_INSTRUCTIONS = [
   `Local Agent Bridge v1.7 (SQLite WAL + plugin Adapter Registry + live event stream + Wait-then-Promote) exposing ${ASYNC_TARGETS.join(", ")}.`,
@@ -630,13 +650,34 @@ async function buildMonitorSnapshot({
   result_limit = 24000,
   include_diff = false,
 } = {}) {
-  const jobs = await listJobs({ limit });
+  // P2-04: compact=true strips bulky structuredOutput/deniedActions from list rows
+  const jobs = await listJobs({ limit, compact: true });
   const activeStatuses = new Set(["queued", "running", "cancelling", "cancel_failed"]);
-  const selectedJobId =
-    (job_id && jobs.some((j) => j.jobId === job_id) && job_id) ||
-    jobs.find((j) => activeStatuses.has(j.status))?.jobId ||
-    jobs[0]?.jobId ||
-    null;
+
+  let selectedJobId = null;
+  if (job_id) {
+    if (jobs.some((j) => j.jobId === job_id)) {
+      selectedJobId = job_id;
+    } else {
+      // P2-06: Explicitly requested job outside top `limit` — fetch directly if it exists
+      try {
+        const fetched = await getJobStatus(job_id);
+        if (fetched) {
+          jobs.unshift(fetched);
+          selectedJobId = fetched.jobId;
+        }
+      } catch {}
+    }
+  }
+  if (!selectedJobId) {
+    selectedJobId =
+      jobs.find((j) => activeStatuses.has(j.status))?.jobId || jobs[0]?.jobId || null;
+  }
+
+  // P2-06: If fallback switched to a different job than requested, NEVER reuse old cursors!
+  const switchedJob = Boolean(job_id) && selectedJobId !== job_id;
+  const effectiveAfterSeq = switchedJob ? 0 : after_seq;
+  const effectiveResultOffset = switchedJob ? 0 : result_offset;
 
   let events = null;
   let result = null;
@@ -644,12 +685,12 @@ async function buildMonitorSnapshot({
 
   if (selectedJobId) {
     try {
-      events = await getJobEvents(selectedJobId, { after_seq, limit: 200 });
+      events = await getJobEvents(selectedJobId, { after_seq: effectiveAfterSeq, limit: 200 });
     } catch {}
     if (include_result) {
       try {
         result = await getJobResult(selectedJobId, {
-          offset: result_offset,
+          offset: effectiveResultOffset,
           limit: result_limit,
         });
       } catch {}
@@ -665,6 +706,7 @@ async function buildMonitorSnapshot({
     server: SERVER_INFO,
     generatedAt: new Date().toISOString(),
     selectedJobId,
+    switchedJob,
     jobs,
     events,
     result,
@@ -674,24 +716,27 @@ async function buildMonitorSnapshot({
 }
 
 async function handleToolCall(name, args = {}, { signal = null, onProgress = null } = {}) {
-  const tool = TOOL_MAP.get(name);
+  const tool = getActiveTool(name);
   if (!tool) {
     throw new ProtocolError(-32602, `Unknown tool: ${name}`);
   }
   validateArgsAgainstSchema(tool, args);
 
   if (name === "job_submit") {
-    const targetTool = TOOL_MAP.get(args.target);
+    const targetTool = getActiveTool(args.target);
     if (!targetTool) {
       throw new ProtocolError(-32602, `Invalid job_submit target: ${args.target}`);
     }
     validateArgsAgainstSchema(targetTool, args.params);
   }
 
-  // Unified Wait-then-Promote execution for ALL adapter tools:
-  // Every call runs in a detached worker, streams live events to JSONL,
-  // and promotes seamlessly to background if exceeding wait_sec!
-  if (registry.getToolEntry(name)) {
+  // Unified Wait-then-Promote execution for async-capable adapter tools;
+  // P2-09: preserve direct sync execution for external plugins with supportsAsyncJob === false!
+  const adapterEntry = registry.getToolEntry(name);
+  if (adapterEntry) {
+    if (adapterEntry.tool.supportsAsyncJob === false) {
+      return await registry.dispatchTool(name, args, { signal });
+    }
     return await runToolWithPromote(name, args, { signal, onProgress });
   }
 
@@ -875,6 +920,7 @@ async function handleRequest(msg) {
           return;
         }
         connectionState = "INITIALIZED";
+        clientAdvertisedUiExtension = detectClientUiExtension(params);
         const requestedVersion = params?.protocolVersion;
         const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
           ? requestedVersion
@@ -883,7 +929,7 @@ async function handleRequest(msg) {
           protocolVersion,
           capabilities: {
             tools: { listChanged: false },
-            resources: { subscribe: false, listChanged: false },
+            ...(isUiAppEnabled() ? { resources: { subscribe: false, listChanged: false } } : {}),
           },
           serverInfo: SERVER_INFO,
           instructions: SERVER_INSTRUCTIONS,
@@ -899,7 +945,7 @@ async function handleRequest(msg) {
           sendError(id, -32002, "Server not initialized. Call `initialize` first.");
           return;
         }
-        sendResult(id, { tools: TOOLS });
+        sendResult(id, { tools: getActiveTools() });
         return;
       }
       case "resources/list": {
@@ -928,7 +974,8 @@ async function handleRequest(msg) {
           return;
         }
         const uri = params?.uri;
-        if (uri !== MONITOR_APP_URI) {
+        // P1-08: Enforce isUiAppEnabled() consistently on resources/read!
+        if (!isUiAppEnabled() || uri !== MONITOR_APP_URI) {
           sendError(id, -32002, `Resource not found: ${String(uri || "")}`);
           return;
         }
@@ -1075,6 +1122,7 @@ async function gracefulShutdown(reason) {
 
 // Startup maintenance
 cleanupStaleTmpFiles();
+pruneOldJobFiles(200);
 try {
   migrateLegacyJsonBoardToSqlite();
 } catch (err) {

@@ -1,10 +1,10 @@
-# Agent Bridge MCP（本地优先插件化多智能体协作运行时 v1.7.0）
+# Agent Bridge MCP（本地优先插件化多智能体协作运行时 v1.7.1）
 
 本地零运行时外部依赖 MCP Server（Node.js 24+ ESM + 原生内置 `node:sqlite` WAL），采用**去中心化决策、单机共享事务状态 + 插件化 Adapter 架构 + 统一后台 Worker 执行层 + Antigravity 原生 MCP App 监视面板**，统一协调异构 AI 编程智能体与模型端点。
 
 > **定位说明**：本版本面向**可信本地开发环境**下的多智能体协作（单机 SQLite WAL + 本地 CLI/API 适配）。
 
-## 核心架构（v1.7.0）
+## 核心架构（v1.7.1）
 
 - **统一执行层与 Wait-then-Promote（`lib/jobs.mjs`、`lib/job_worker.mjs`、`server.mjs`）**：
   - 所有 Adapter 调用（无论直接调用 `codex_run`/`dsh_run`/`agy_run`/`claude_run`/`llm_run` 还是显式 `job_submit`）均在独立 detached Worker 中运行，同步与异步统一纳管；

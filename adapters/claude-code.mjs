@@ -80,15 +80,20 @@ export function resolveClaudeCodeEntry(adapterCfg = null) {
 }
 
 export async function runClaudeCodeHeadless(params, runtimeOpts = {}) {
+  const cleanSid = params?.session_id ? String(params.session_id).trim() : "";
   const { deadlineMs } = computeDeadline(
     params?.timeout_sec,
     Boolean(runtimeOpts.allowLongTimeout)
   );
   return await withCrossProcessSessionLock(
     "claude-code",
-    params?.session_id,
+    cleanSid,
     runtimeOpts.signal || null,
-    ({ signal }) => runClaudeCodeImpl(params, { ...runtimeOpts, signal, deadlineMs }),
+    ({ signal }) =>
+      runClaudeCodeImpl(
+        { ...params, ...(cleanSid ? { session_id: cleanSid } : {}) },
+        { ...runtimeOpts, signal, deadlineMs }
+      ),
     { deadlineMs }
   );
 }
@@ -103,7 +108,7 @@ async function runClaudeCodeImpl(
     session_id,
     add_dirs = [],
     max_turns,
-    timeout_sec = DEFAULT_SYNC_TIMEOUT_SEC,
+    timeout_sec,
   },
   runtimeOpts = {}
 ) {
@@ -153,7 +158,15 @@ async function runClaudeCodeImpl(
     try {
       const evt = JSON.parse(line);
       emitAgentEvent(runtimeOpts, "claude", evt);
-      if (evt.session_id && !parsed.sessionId) parsed.sessionId = String(evt.session_id);
+      if (evt.session_id && !parsed.sessionId) {
+        parsed.sessionId = String(evt.session_id);
+        try {
+          runtimeOpts.onSessionId?.(parsed.sessionId, {
+            resumable: true,
+            resumeTarget: "claude_run",
+          });
+        } catch {}
+      }
       if (evt.type === "system" && evt.subtype === "init") {
         if (evt.model) parsed.model = String(evt.model);
       } else if (evt.type === "assistant" && Array.isArray(evt.message?.content)) {

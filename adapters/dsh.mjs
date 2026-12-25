@@ -158,15 +158,20 @@ function buildDshHeadlessPatch(dshHome, { provider, model } = {}) {
 }
 
 export async function runDshHeadless(params, runtimeOpts = {}) {
+  const cleanSid = params?.session_id ? String(params.session_id).trim() : "";
   const { deadlineMs } = computeDeadline(
     params?.timeout_sec,
     Boolean(runtimeOpts.allowLongTimeout)
   );
   return await withCrossProcessSessionLock(
     "dsh",
-    params?.session_id,
+    cleanSid,
     runtimeOpts.signal || null,
-    ({ signal }) => runDshHeadlessImpl(params, { ...runtimeOpts, signal, deadlineMs }),
+    ({ signal }) =>
+      runDshHeadlessImpl(
+        { ...params, ...(cleanSid ? { session_id: cleanSid } : {}) },
+        { ...runtimeOpts, signal, deadlineMs }
+      ),
     { deadlineMs }
   );
 }
@@ -182,7 +187,7 @@ async function runDshHeadlessImpl(
     permission_mode,
     worktree = false,
     add_dirs = [],
-    timeout_sec = DEFAULT_SYNC_TIMEOUT_SEC,
+    timeout_sec,
   },
   runtimeOpts = {}
 ) {
@@ -237,7 +242,12 @@ async function runDshHeadlessImpl(
     try {
       const evt = JSON.parse(line);
       emitAgentEvent(runtimeOpts, "dsh", evt);
-      if (evt.sessionId && !parsed.sessionId) parsed.sessionId = evt.sessionId;
+      if (evt.sessionId && !parsed.sessionId) {
+        parsed.sessionId = String(evt.sessionId);
+        try {
+          runtimeOpts.onSessionId?.(parsed.sessionId, { resumable: true, resumeTarget: "dsh_run" });
+        } catch {}
+      }
       if (evt.type === "error" && evt.message) {
         parsed.errorMessage = String(evt.message).slice(0, 8192);
       } else if (evt.type === "text" && typeof evt.text === "string") {

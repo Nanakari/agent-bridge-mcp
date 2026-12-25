@@ -209,19 +209,53 @@ export function patchCodexToml(filePath, enabledToolNames, dryRun, extraEnv = {}
   const raw = fs.readFileSync(filePath, "utf8");
   // Recognize bare AND quoted TOML table headers (AB16-014)
   if (/^\s*\[mcp_servers\.(?:"agent-bridge"|'agent-bridge'|agent-bridge)(?:\]|\.)/m.test(raw)) {
-    // P2-07: If user explicitly requested AGENT_BRIDGE_CONFIG_PATH, propagate it into existing env section!
+    // P2-07 / Fix #6: Strictly scope AGENT_BRIDGE_CONFIG_PATH update to `[mcp_servers.agent-bridge.env]` ONLY!
+    // NEVER touch `[mcp_servers.other.env]` or any other table; create `.env` table if absent.
     if (extraEnv.AGENT_BRIDGE_CONFIG_PATH) {
       const cfgLine = `AGENT_BRIDGE_CONFIG_PATH = ${JSON.stringify(String(extraEnv.AGENT_BRIDGE_CONFIG_PATH))}`;
-      const envHeaderRe = /^(\s*\[mcp_servers\.(?:"agent-bridge"|'agent-bridge'|agent-bridge)\.env\]\s*\r?\n)/m;
-      if (envHeaderRe.test(raw)) {
-        const updated = /^\s*AGENT_BRIDGE_CONFIG_PATH\s*=.*$/m.test(raw)
-          ? raw.replace(/^\s*AGENT_BRIDGE_CONFIG_PATH\s*=.*$/m, cfgLine)
-          : raw.replace(envHeaderRe, `$1${cfgLine}\n`);
-        if (updated !== raw) {
-          if (dryRun) return { path: filePath, action: "would_update_config_env" };
-          const backupPath = writeAtomicWithBackup(filePath, updated);
-          return { path: filePath, action: "updated_config_env", backupPath };
+      const lines = raw.split(/\r?\n/);
+      const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+      const envHeaderIdx = lines.findIndex((l) =>
+        /^\s*\[mcp_servers\.(?:"agent-bridge"|'agent-bridge'|agent-bridge)\.env\]\s*(?:#.*)?$/.test(l)
+      );
+      let updated;
+      if (envHeaderIdx >= 0) {
+        let sectionEnd = lines.length;
+        for (let i = envHeaderIdx + 1; i < lines.length; i++) {
+          if (/^\s*\[/.test(lines[i])) {
+            sectionEnd = i;
+            break;
+          }
         }
+        let replacedIdx = -1;
+        for (let i = envHeaderIdx + 1; i < sectionEnd; i++) {
+          if (/^\s*AGENT_BRIDGE_CONFIG_PATH\s*=/.test(lines[i])) {
+            replacedIdx = i;
+            break;
+          }
+        }
+        const nextLines = [...lines];
+        if (replacedIdx >= 0) {
+          nextLines[replacedIdx] = cfgLine;
+        } else {
+          nextLines.splice(envHeaderIdx + 1, 0, cfgLine);
+        }
+        updated = nextLines.join(eol);
+      } else {
+        // Existing [mcp_servers.agent-bridge] without `.env` table -> append dedicated `.env` section!
+        updated =
+          raw.trimEnd() +
+          eol +
+          eol +
+          "[mcp_servers.agent-bridge.env]" +
+          eol +
+          cfgLine +
+          eol;
+      }
+      if (updated !== raw) {
+        if (dryRun) return { path: filePath, action: "would_update_config_env" };
+        const backupPath = writeAtomicWithBackup(filePath, updated);
+        return { path: filePath, action: "updated_config_env", backupPath };
       }
     }
     return { path: filePath, action: "already_configured" };

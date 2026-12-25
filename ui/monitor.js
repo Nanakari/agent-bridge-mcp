@@ -214,9 +214,15 @@ function applySnapshot(snap) {
       snap.result.resultExpired ||
       snap.result.digestMismatch ||
       snap.result.resultMissing;
-    // P2-05: Immediately clear stale content on error/expired; make repeated pagination idempotent!
-    if (isErrResult || snap.result.offset === 0 || !prev || !prev.content) {
+    // P2-05: Immediately clear stale content on error/expired; make repeated page-0 and page-N idempotent!
+    if (isErrResult || !prev || !prev.content) {
       lruSet(state.resultByJob, jid, snap.result);
+    } else if (snap.result.offset === 0) {
+      // Only replace if prev hasn't accumulated beyond this page (or totalChars changed)
+      const incomingLen = (snap.result.content || "").length;
+      if (incomingLen >= prev.content.length || Number(snap.result.totalChars) !== Number(prev.totalChars)) {
+        lruSet(state.resultByJob, jid, snap.result);
+      }
     } else if (snap.result.offset === prev.content.length) {
       lruSet(state.resultByJob, jid, {
         ...snap.result,

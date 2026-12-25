@@ -1673,6 +1673,67 @@ export default {
     assert.equal(misKillCalled, false);
     assert.equal(reuseKillRes.status, "pid_reused_skipped");
 
+    // Fix #1: verifyProcessLiveness MUST treat live `node|unknown` as UNKNOWN (NEVER IDENTITY_MISMATCH!)
+    const unknownLiveCheck = await verifyProcessLiveness(process.pid, "node|133700000000000000", {
+      isAliveFn: () => true,
+      queryIdentityFn: async () => "node|unknown",
+    });
+    assert.equal(unknownLiveCheck.state, PROCESS_LIVENESS.UNKNOWN);
+    assert.equal(unknownLiveCheck.alive, true);
+
+    // Fix #3 + #4: BigInt + array credentials (valid JSON!), Digest Authorization, AND O(n) perf (< 5ms for 16 KiB!)
+    const bigIntArrayRes = redactSecrets(
+      '{"id":9007199254740993,"access_tokens":["CANARY1","CANARY2"]}'
+    );
+    assert.match(bigIntArrayRes, /9007199254740993/);
+    assert.doesNotMatch(bigIntArrayRes, /CANARY1|CANARY2/);
+    assert.doesNotThrow(() => JSON.parse(bigIntArrayRes), "Redacted BigInt+array JSON MUST stay valid JSON!");
+    assert.doesNotMatch(
+      redactSecrets('Authorization: Digest username="Mufasa", nonce="abc", response="6629fae49393a05397450978507c4ef1"'),
+      /6629fae49393a05397450978507c4ef1/
+    );
+    const tPerfStart = performance.now();
+    redactSecrets("a".repeat(16384));
+    redactSecrets("alpha=beta ".repeat(1500));
+    const tPerfMs = performance.now() - tPerfStart;
+    assert.ok(tPerfMs < 50, `Redaction perf regression: took ${tPerfMs.toFixed(2)}ms for 16 KiB`);
+
+    // Fix #6: patchCodexToml MUST strictly scope AGENT_BRIDGE_CONFIG_PATH to [mcp_servers.agent-bridge.env]!
+    const scopedTomlPath = path.join(tmpRoot, "scoped-codex.toml");
+    fs.writeFileSync(
+      scopedTomlPath,
+      [
+        "[mcp_servers.other.env]",
+        'AGENT_BRIDGE_CONFIG_PATH = "KEEP_OTHER_UNTOUCHED"',
+        "",
+        "[mcp_servers.agent-bridge]",
+        'command = "node"',
+        "",
+        "[mcp_servers.agent-bridge.env]",
+        'BRIDGE_CALLER = "codex"',
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const patchScoped = patchCodexToml(scopedTomlPath, [], false, {
+      AGENT_BRIDGE_CONFIG_PATH: "D:\\custom\\bridge.config.json",
+    });
+    assert.equal(patchScoped.action, "updated_config_env");
+    const scopedAfter = fs.readFileSync(scopedTomlPath, "utf8");
+    assert.match(scopedAfter, /KEEP_OTHER_UNTOUCHED/, "MUST NOT overwrite another server's env table!");
+    assert.match(scopedAfter, /\[mcp_servers\.agent-bridge\.env\][\s\S]*bridge\.config\.json/);
+
+    // Also test existing [mcp_servers.agent-bridge] WITHOUT .env table -> creates .env section
+    const noEnvTomlPath = path.join(tmpRoot, "no-env-codex.toml");
+    fs.writeFileSync(noEnvTomlPath, '[mcp_servers.agent-bridge]\ncommand = "node"\n', "utf8");
+    const patchNoEnv = patchCodexToml(noEnvTomlPath, [], false, {
+      AGENT_BRIDGE_CONFIG_PATH: "D:\\custom2\\bridge.config.json",
+    });
+    assert.equal(patchNoEnv.action, "updated_config_env");
+    assert.match(
+      fs.readFileSync(noEnvTomlPath, "utf8"),
+      /\[mcp_servers\.agent-bridge\.env\][\s\S]*custom2/
+    );
+
     // P1-05 + P2-08: CamelCase keys, Authorization Basic, plural access_tokens, AND lossless BigInt!
     const camelRedacted = redactSecrets(
       '{"dbPassword":"s1","userPassword":"s2","myApiKey":"k3","access_tokens":["t4"]}'

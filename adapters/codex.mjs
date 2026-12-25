@@ -256,10 +256,10 @@ async function runCodexExecImpl(
           parsed.lastTurnState = "failed";
           const msg = typeof evt.error === "object" ? evt.error?.message : evt.error || evt.message;
           if (msg) parsed.errorMessage = String(msg).slice(0, 8192);
-        } else if (evt.type === "error" && (evt.error || evt.message)) {
+        } else if (evt.type === "error") {
           parsed.errorAfterCompleted = true;
           const msg = typeof evt.error === "object" ? evt.error?.message : evt.error || evt.message;
-          if (msg) parsed.errorMessage = String(msg).slice(0, 8192);
+          parsed.errorMessage = String(msg || "Codex emitted error event.").slice(0, 8192);
         }
         return;
       } catch {

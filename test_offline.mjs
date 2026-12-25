@@ -1285,6 +1285,19 @@ if (mode === "error_only_exit0" && !isResume) {
   process.exit(0);
 }
 
+if (mode === "completed_then_error_exit0" && !isResume) {
+  if (hasJson) {
+    emit({ type: "turn.completed", usage: { input_tokens: 10, output_tokens: 5 } });
+    emit({ type: "error", message: "Trailing error after turn.completed" });
+  }
+  process.exit(0);
+}
+
+if (mode === "broken_json_exit0" && !isResume) {
+  process.stdout.write('{"type":"turn.completed"\\n');
+  process.exit(0);
+}
+
 if (mode === "turn_failed" && !isResume) {
   if (hasJson) {
     emit({ type: "item.completed", item: { id: "it_m", type: "agent_message", text: "partial text before turn failure" } });
@@ -1616,26 +1629,59 @@ export default {
     }
     console.log("   [v1.7.2] Wait-then-Promote, events.jsonl, Codex --json/resume, P1-01..P1-08, P2 fixes & MCP App Monitor OK.");
 
-    console.log("12. [v1.7.2] Testing P0 PID cache kill safety (I8), SQLite GC (I9), Worktree resume guard (I10), atomic session key (I11), JSON redaction & sync plugin guard...");
+    console.log("12. [v1.7.2] Testing P0-01 kill identity (I8), GC CLI & retryable GC (I9), Worktree resume guard (I10), v6 backfill & worker conflict (I11), JSON/BigInt redaction, MIME & hot-corrupt sync guard...");
     const { queryProcessIdentity, clearProcessIdentityCache } = await import("./lib/proc.mjs");
     const { gcOldJobArtifacts, resumeJobSession, getJobEventsFilePath } = await import("./lib/jobs.mjs");
+    const { parseFlags } = await import("./bin/agent-bridge.mjs");
+    const { DatabaseSync } = await import("node:sqlite");
 
-    // I8 (P0-NEW-01): Warming PID cache MUST NOT fool safeKillVerifiedProcessTree on PID reuse!
+    // P0-01 / I8: Missing expectedIdentity, `|unknown` identity, AND cached PID reuse MUST ALL refuse kill!
     clearProcessIdentityCache();
-    const realSelfIdentity = await queryProcessIdentity(process.pid, { useCache: true });
-    assert.ok(realSelfIdentity, "Expected real identity for current node process");
     let misKillCalled = false;
+    const noKillFn = async () => {
+      misKillCalled = true;
+      return true;
+    };
+    const missingIdRes = await safeKillVerifiedProcessTree(process.pid, null, {
+      isAliveFn: () => true,
+      queryIdentityFn: async () => "node|123456789",
+      killTreeFn: noKillFn,
+    });
+    assert.equal(misKillCalled, false, "P0-01: MUST NEVER kill when expectedIdentity is null!");
+    assert.equal(missingIdRes.status, "identity_unverified");
+
+    const unknownIdRes = await safeKillVerifiedProcessTree(process.pid, "node|unknown", {
+      isAliveFn: () => true,
+      queryIdentityFn: async () => "node|unknown",
+      killTreeFn: noKillFn,
+    });
+    assert.equal(misKillCalled, false, "P0-01: MUST NEVER kill when identity is |unknown!");
+    assert.equal(unknownIdRes.status, "identity_unverified");
+
+    // Cache warm + simulated PID reuse: verify safeKillVerifiedProcessTree bypasses cache!
+    await queryProcessIdentity(process.pid, { useCache: true });
+    let liveQueries = 0;
     const reuseKillRes = await safeKillVerifiedProcessTree(process.pid, "node|1010101010101", {
       isAliveFn: () => true,
-      killTreeFn: async () => {
-        misKillCalled = true;
-        return true;
+      queryIdentityFn: async () => {
+        liveQueries++;
+        return "other|2020202020202";
       },
+      killTreeFn: noKillFn,
     });
-    assert.equal(misKillCalled, false, "P0-NEW-01: safeKillVerifiedProcessTree MUST NEVER kill reused PID!");
+    assert.equal(liveQueries, 1);
+    assert.equal(misKillCalled, false);
     assert.equal(reuseKillRes.status, "pid_reused_skipped");
 
-    // P1-REM-03: JSON-aware redaction covers short passwords, spaces, commas, nested credentials, while sparing token_count
+    // P1-05 + P2-08: CamelCase keys, Authorization Basic, plural access_tokens, AND lossless BigInt!
+    const camelRedacted = redactSecrets(
+      '{"dbPassword":"s1","userPassword":"s2","myApiKey":"k3","access_tokens":["t4"]}'
+    );
+    assert.doesNotMatch(camelRedacted, /"s1"|"s2"|"k3"|"t4"/);
+    assert.doesNotMatch(redactSecrets("Authorization: Basic dXNlcjpwYXNz"), /dXNlcjpwYXNz/);
+    const bigIntRedacted = redactSecrets('{"id":9007199254740993,"dbPassword":"secret_big"}');
+    assert.match(bigIntRedacted, /9007199254740993/, "BigInt ID MUST NOT lose precision!");
+    assert.doesNotMatch(bigIntRedacted, /secret_big/);
     assert.doesNotMatch(redactSecrets('{"password":"abc"}'), /"abc"/);
     assert.doesNotMatch(redactSecrets('{"password":"alpha beta222"}'), /beta222/);
     assert.doesNotMatch(redactSecrets('{"password":"a,b,c,d"}'), /a,b,c,d/);
@@ -1643,51 +1689,120 @@ export default {
     assert.equal(credCheck.credentials, "[REDACTED]");
     assert.equal(credCheck.token_count, 123456);
 
-    // P2-R01: Codex error-only JSON stream with exit 0 MUST fail!
-    const errOnlyClient = new McpTestClient({
-      AGENT_BRIDGE_DATA_DIR: tmpDataDir,
-      BRIDGE_CALLER: "antigravity",
-      AGENT_BRIDGE_CODEX_JS: fakeCodexScript,
-      FAKE_CODEX_MODE: "error_only_exit0",
-    });
-    try {
-      await errOnlyClient.request("initialize", {
-        protocolVersion: "2025-06-18",
-        capabilities: {},
-        clientInfo: { name: "err-only-test", version: "1.7.2" },
-      });
-      const eoRes = await errOnlyClient.callTool("codex_run", {
-        prompt: "ERR_ONLY",
-        cwd: tmpRoot,
-        sandbox: "read-only",
-      });
-      assert.equal(eoRes.isError, true);
-      assert.equal(eoRes.json.ok, false);
-    } finally {
-      errOnlyClient.close();
+    // P1-01: GC CLI MUST reject missing values (never swallow --dry-run!), negative ints, and unknown flags!
+    assert.throws(() => parseFlags(["gc", "--keep", "--dry-run"]), /Invalid or missing value for --keep/);
+    assert.throws(() => parseFlags(["gc", "--min-age-hours", "--dry-run"]), /Invalid or missing value for --min-age-hours/);
+    assert.throws(() => parseFlags(["gc", "--keep", "-1"]), /Invalid or missing value for --keep/);
+    assert.throws(() => gcOldJobArtifacts({ keepRecent: -1 }), /Invalid keepRecent/);
+    assert.throws(() => gcOldJobArtifacts({ minAgeHours: -5 }), /Invalid minAgeHours/);
+
+    // P2-06: Strict MIME negotiation rejects empty mimeTypes and non-mcp-app profiles!
+    for (const badMimeExt of [{ mimeTypes: [] }, { mimeTypes: ["text/html;profile=other"] }, { mimeTypes: ["text/htmlx"] }]) {
+      const badMimeClient = new McpTestClient({ AGENT_BRIDGE_DATA_DIR: tmpDataDir });
+      try {
+        await badMimeClient.request("initialize", {
+          protocolVersion: "2025-06-18",
+          capabilities: { extensions: { "io.modelcontextprotocol/ui": badMimeExt } },
+          clientInfo: { name: "bad-mime-test", version: "1.7.2" },
+        });
+        const bmTools = await badMimeClient.request("tools/list", {});
+        assert.equal(bmTools.tools.length, 19, `UI should NOT enable for ${JSON.stringify(badMimeExt)}`);
+      } finally {
+        badMimeClient.close();
+      }
     }
 
-    // P1-NEW-03: Sync-only plugin MUST be blocked when bridge config is corrupt (Fail-Closed)!
-    const syncCorruptClient = new McpTestClient({
+    // P2-01: Codex error-only, turn.completed -> error, and broken JSON with exit 0 MUST all fail!
+    for (const badMode of ["error_only_exit0", "completed_then_error_exit0", "broken_json_exit0"]) {
+      const badCodexClient = new McpTestClient({
+        AGENT_BRIDGE_DATA_DIR: tmpDataDir,
+        BRIDGE_CALLER: "antigravity",
+        AGENT_BRIDGE_CODEX_JS: fakeCodexScript,
+        FAKE_CODEX_MODE: badMode,
+      });
+      try {
+        await badCodexClient.request("initialize", {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: `codex-${badMode}`, version: "1.7.2" },
+        });
+        const eoRes = await badCodexClient.callTool("codex_run", {
+          prompt: `MODE_${badMode}`,
+          cwd: tmpRoot,
+          sandbox: "read-only",
+        });
+        assert.equal(eoRes.isError, true, `Mode ${badMode} MUST fail`);
+        assert.equal(eoRes.json.ok, false, `Mode ${badMode} MUST return ok:false`);
+      } finally {
+        badCodexClient.close();
+      }
+    }
+
+    // P1-NEW-03: Hot-corrupted config MUST block already-loaded sync-only plugin via server.mjs Guard!
+    const hotCfgPath = path.join(tmpRoot, "hot-corrupt.config.json");
+    fs.writeFileSync(
+      hotCfgPath,
+      JSON.stringify({ schemaVersion: "1.7", policy: { maxSandbox: "read-only" } }, null, 2),
+      "utf8"
+    );
+    const syncHotClient = new McpTestClient({
       AGENT_BRIDGE_DATA_DIR: tmpDataDir,
-      AGENT_BRIDGE_CONFIG_PATH: corruptCfgPath,
+      AGENT_BRIDGE_CONFIG_PATH: hotCfgPath,
       AGENT_BRIDGE_EXTRA_ADAPTERS: syncOnlyPlugin,
     });
     try {
-      await syncCorruptClient.request("initialize", {
+      await syncHotClient.request("initialize", {
         protocolVersion: "2025-06-18",
         capabilities: {},
-        clientInfo: { name: "sync-corrupt-test", version: "1.7.2" },
+        clientInfo: { name: "sync-hot-corrupt", version: "1.7.2" },
       });
-      // When config is corrupt, pluginAdapters are disabled OR tool call fails closed
-      const scTools = await syncCorruptClient.request("tools/list", {});
-      if (scTools.tools.some((t) => t.name === "sync_ping")) {
-        const scRes = await syncCorruptClient.callTool("sync_ping", { msg: "BLOCK" });
-        assert.equal(scRes.isError, true);
-        assert.match(scRes.text, /CONFIG_CORRUPT/);
-      }
+      const okBefore = await syncHotClient.callTool("sync_ping", { msg: "OK" });
+      assert.equal(okBefore.json.ok, true);
+      // Corrupt config WHILE server is running and sync_ping is already registered!
+      fs.writeFileSync(hotCfgPath, "{ BROKEN JSON", "utf8");
+      const blockedAfter = await syncHotClient.callTool("sync_ping", { msg: "SHOULD_BLOCK" });
+      assert.equal(blockedAfter.isError, true);
+      assert.match(blockedAfter.text, /CONFIG_CORRUPT/);
     } finally {
-      syncCorruptClient.close();
+      syncHotClient.close();
+    }
+
+    // P1-03: Schema v4 -> v6 migration backfills active session_key and blocks duplicate active session!
+    const migDbPath = path.join(tmpRoot, "v4-upgrade.sqlite");
+    {
+      const rawV4 = new DatabaseSync(migDbPath);
+      rawV4.exec(`
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE board_items (id TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 1, title TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL, sender TEXT NOT NULL, recipient TEXT NOT NULL, workspace TEXT NOT NULL DEFAULT '', workspace_key TEXT NOT NULL DEFAULT '', tags_json TEXT NOT NULL DEFAULT '[]', content TEXT NOT NULL, comments_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived_at TEXT);
+        CREATE TABLE jobs (job_id TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 1, cancel_epoch INTEGER NOT NULL DEFAULT 0, target TEXT NOT NULL, status TEXT NOT NULL, caller TEXT NOT NULL, depth INTEGER NOT NULL, idempotency_key TEXT, request_fingerprint TEXT, params_summary_json TEXT NOT NULL DEFAULT '{}', config_revision TEXT, notify_board INTEGER NOT NULL DEFAULT 0, notify_to TEXT NOT NULL DEFAULT 'antigravity', notify_status TEXT NOT NULL DEFAULT 'none', board_item_id TEXT, worker_pid INTEGER, worker_identity TEXT, child_pid INTEGER, child_identity TEXT, result_file TEXT, result_state TEXT NOT NULL DEFAULT 'none', result_digest TEXT, result_size_bytes INTEGER NOT NULL DEFAULT 0, total_chars INTEGER NOT NULL DEFAULT 0, meta_json TEXT NOT NULL DEFAULT '{}', progress_json TEXT NOT NULL DEFAULT '{}', event_count INTEGER NOT NULL DEFAULT 0, last_event_at TEXT, events_file TEXT, origin TEXT NOT NULL DEFAULT 'async', error TEXT, created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT, updated_at TEXT NOT NULL, duration_ms INTEGER);
+        CREATE TABLE session_locks (session_id TEXT PRIMARY KEY, owner_token TEXT NOT NULL, owner_pid INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 1, acquired_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);
+        CREATE TABLE session_generations (session_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE worktrees (path TEXT PRIMARY KEY, branch TEXT NOT NULL, repo_root TEXT NOT NULL, base_commit TEXT NOT NULL, owner_job_id TEXT, owner_caller TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        INSERT INTO jobs (job_id, target, status, caller, depth, progress_json, created_at, updated_at)
+        VALUES ('job-20261225-aa1122334455', 'codex_run', 'running', 'antigravity', 0, '{"sessionId":"v4-live-sess"}', '2026-12-25T00:00:00Z', '2026-12-25T00:00:00Z');
+        PRAGMA user_version = 4;
+      `);
+      rawV4.close();
+    }
+    const prevDbEnv = process.env.AGENT_BRIDGE_DB_PATH;
+    process.env.AGENT_BRIDGE_DB_PATH = migDbPath;
+    try {
+      const upgradedDb = getDb();
+      const backfilled = upgradedDb
+        .prepare(`SELECT session_key FROM jobs WHERE job_id = 'job-20261225-aa1122334455'`)
+        .get();
+      assert.equal(backfilled?.session_key, "codex:v4-live-sess", "v6 migration MUST backfill active session_key!");
+      assert.throws(() => {
+        upgradedDb
+          .prepare(
+            `INSERT INTO jobs (job_id, target, status, caller, depth, session_key, created_at, updated_at) VALUES ('job-20261225-aa1122334456', 'codex_run', 'queued', 'antigravity', 0, 'codex:v4-live-sess', '2026-12-25T00:00:01Z', '2026-12-25T00:00:01Z')`
+          )
+          .run();
+      }, /UNIQUE constraint failed/);
+    } finally {
+      closeAllDbs();
+      if (prevDbEnv === undefined) delete process.env.AGENT_BRIDGE_DB_PATH;
+      else process.env.AGENT_BRIDGE_DB_PATH = prevDbEnv;
     }
 
     // I10 (P1-NEW-02): Worktree job crashed before meta_json -> resumeJobSession MUST refuse main repo fallback!
@@ -1708,68 +1823,101 @@ export default {
         nowIso12
       );
     });
-    await assert.rejects(
-      () => resumeJobSession(wtCrashJobId),
-      /WORKTREE_MISSING/
-    );
+    await assert.rejects(() => resumeJobSession(wtCrashJobId), /WORKTREE_MISSING/);
 
-    // I11 (P1-REM-01): Database partial unique index idx_jobs_active_session prevents concurrent active session occupancy!
+    // P1-04 / I11: Worker discovering a sessionId already owned by another active job MUST abort with SESSION_ALREADY_ACTIVE!
     const activeSessJob1 = "job-20261225-dd0011223344";
-    const activeSessJob2 = "job-20261225-dd0011223345";
     runInTransaction((db) => {
       db.prepare(`
         INSERT INTO jobs (
           job_id, revision, cancel_epoch, target, status, caller, depth,
           session_key, result_state, created_at, updated_at
-        ) VALUES (?, 1, 0, 'codex_run', 'running', 'antigravity', 0, 'codex:atomic-sid-1', 'none', ?, ?)
+        ) VALUES (?, 1, 0, 'codex_run', 'running', 'antigravity', 0, 'codex:codex-mock-sess-42', 'none', ?, ?)
       `).run(activeSessJob1, nowIso12, nowIso12);
     });
-    assert.throws(() => {
-      runInTransaction((db) => {
-        db.prepare(`
-          INSERT INTO jobs (
-            job_id, revision, cancel_epoch, target, status, caller, depth,
-            session_key, result_state, created_at, updated_at
-          ) VALUES (?, 1, 0, 'codex_run', 'queued', 'antigravity', 0, 'codex:atomic-sid-1', 'none', ?, ?)
-        `).run(activeSessJob2, nowIso12, nowIso12);
+    const conflictWorkerClient = new McpTestClient({
+      AGENT_BRIDGE_DATA_DIR: tmpDataDir,
+      BRIDGE_CALLER: "antigravity",
+      AGENT_BRIDGE_CODEX_JS: fakeCodexScript,
+      FAKE_CODEX_MODE: "fast",
+    });
+    try {
+      await conflictWorkerClient.request("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "worker-conflict-test", version: "1.7.2" },
       });
-    }, /UNIQUE constraint failed/);
+      const conflictRes = await conflictWorkerClient.callTool("codex_run", {
+        prompt: "DISCOVER_CONFLICT",
+        cwd: tmpRoot,
+        sandbox: "read-only",
+      });
+      assert.equal(conflictRes.isError, true, "Worker MUST abort on session_key UNIQUE conflict!");
+      assert.match(conflictRes.text, /SESSION_ALREADY_ACTIVE/);
+    } finally {
+      conflictWorkerClient.close();
+    }
 
-    // P1-REM-04: Committed job without result_digest is explicitly flagged legacyUnverified
+    // P1-02 / I9: GC derives canonical paths (ignores poisoned DB path!) AND retries after EPERM!
     const legacyJobId = "job-20261225-ee0011223344";
     const legacyResFile = getJobResultFilePath(legacyJobId);
+    const outsideDecoyFile = path.join(tmpRoot, "outside-must-not-delete.txt");
     fs.writeFileSync(legacyResFile, "LEGACY_OK", "utf8");
+    fs.writeFileSync(outsideDecoyFile, "KEEP_SAFE", "utf8");
     runInTransaction((db) => {
       db.prepare(`
         INSERT INTO jobs (
           job_id, revision, cancel_epoch, target, status, caller, depth,
           result_file, result_state, result_digest, total_chars, created_at, updated_at, finished_at
         ) VALUES (?, 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, ?, 'committed', NULL, 9, ?, ?, ?)
-      `).run(legacyJobId, legacyResFile, "2020-01-01T00:00:00.000Z", "2020-01-01T00:00:00.000Z", "2020-01-01T00:00:00.000Z");
+      `).run(
+        legacyJobId,
+        outsideDecoyFile, // poisoned DB path outside managed jobs dir!
+        "2020-01-01T00:00:00.000Z",
+        "2020-01-01T00:00:00.000Z",
+        "2020-01-01T00:00:00.000Z"
+      );
     });
     const legacyOut = await getJobResult(legacyJobId);
     assert.equal(legacyOut.legacyUnverified, true);
     assert.equal(legacyOut.content, "LEGACY_OK");
 
-    // I9 (P1-NEW-01): SQLite-driven GC preserves active jobs AND marks expired terminal jobs cleanly!
     const activeEvFile = getJobEventsFilePath(activeSessJob1);
     fs.writeFileSync(activeEvFile, '{"seq":1}\n', "utf8");
-    const gcDry = gcOldJobArtifacts({ keepRecent: 1, minAgeHours: 1, dryRun: true });
-    assert.equal(gcDry.eligibleJobIds.includes(activeSessJob1), false, "GC MUST NEVER target active jobs!");
-    assert.equal(gcDry.eligibleJobIds.includes(legacyJobId), true, "Old terminal job should be eligible for GC");
 
-    const gcReal = gcOldJobArtifacts({ keepRecent: 1, minAgeHours: 1, dryRun: false });
-    assert.ok(gcReal.expiredJobIds.includes(legacyJobId));
+    // Simulate EPERM on first GC -> fails honestly AND remains retryable!
+    const gcFail = gcOldJobArtifacts({
+      keepRecent: 1,
+      minAgeHours: 1,
+      dryRun: false,
+      unlinkFn: (p) => {
+        if (p === legacyResFile) {
+          const e = new Error("EPERM simulated");
+          e.code = "EPERM";
+          throw e;
+        }
+        fs.unlinkSync(p);
+      },
+    });
+    assert.ok(gcFail.failedCount >= 1);
+    assert.equal(gcFail.expiredJobIds.includes(legacyJobId), false);
+    assert.equal(fs.existsSync(outsideDecoyFile), true, "Poisoned outside DB path MUST NEVER be deleted!");
+
+    // Second GC retries and succeeds cleanly!
+    const gcRetry = gcOldJobArtifacts({ keepRecent: 1, minAgeHours: 1, dryRun: false });
+    assert.equal(gcRetry.failedCount, 0);
+    assert.ok(gcRetry.expiredJobIds.includes(legacyJobId));
+    assert.equal(fs.existsSync(outsideDecoyFile), true, "Outside decoy file MUST remain intact!");
     assert.equal(fs.existsSync(activeEvFile), true, "Active job events file MUST survive GC!");
-    assert.equal(fs.existsSync(legacyResFile), false, "Expired terminal job result file should be removed");
+    assert.equal(fs.existsSync(legacyResFile), false);
     const expiredRead = await getJobResult(legacyJobId);
     assert.equal(expiredRead.ok, false);
     assert.equal(expiredRead.resultExpired, true);
     assert.equal(expiredRead.content, "");
-    console.log("   [v1.7.2] I8 (PID cache), I9 (SQLite GC), I10 (Worktree resume), I11 (atomic session), I12 & JSON redaction OK.");
+    console.log("   [v1.7.2] P0-01 (I8), P1-01..P1-06 (I9-I12), camelCase/BigInt redaction, MIME & hot-corrupt guard OK.");
 
     closeAllDbs();
-    console.log("\nALL 12 OFFLINE DETERMINISTIC V1.7.2 SUITES (I1-I12 + FIX/REL/ENG + V1.7.2) PASSED!");
+    console.log("\nALL 12 OFFLINE DETERMINISTIC V1.7.2 SUITES (I1-I12 + RELEASE GATE HARDENING) PASSED!");
   } finally {
     for (const { repo, wt } of cleanupWorktrees) {
       spawnSync("git", ["worktree", "remove", "--force", wt], {

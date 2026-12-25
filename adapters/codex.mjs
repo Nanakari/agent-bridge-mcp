@@ -201,8 +201,9 @@ async function runCodexExecImpl(
     usage: null,
     errorMessage: null,
     sawJsonEvent: false,
-    turnFailed: false,
-    sawTurnCompleted: false,
+    lastTurnState: null, // null | "started" | "completed" | "failed"
+    errorAfterCompleted: false,
+    invalidJsonLines: 0,
     plainLines: [],
     plainBytes: 0,
   };
@@ -243,22 +244,28 @@ async function runCodexExecImpl(
                 ? evt.item.text
                 : evt.item.text.slice(0, MAX_STDOUT_BYTES);
           }
+        } else if (evt.type === "turn.started") {
+          parsed.lastTurnState = "started";
         } else if (evt.type === "turn.completed") {
-          parsed.sawTurnCompleted = true;
-          parsed.turnFailed = false;
+          parsed.lastTurnState = "completed";
+          parsed.errorAfterCompleted = false;
           if (evt.usage && typeof evt.usage === "object") {
             parsed.usage = evt.usage;
           }
         } else if (evt.type === "turn.failed") {
-          parsed.turnFailed = true;
+          parsed.lastTurnState = "failed";
           const msg = typeof evt.error === "object" ? evt.error?.message : evt.error || evt.message;
           if (msg) parsed.errorMessage = String(msg).slice(0, 8192);
         } else if (evt.type === "error" && (evt.error || evt.message)) {
+          parsed.errorAfterCompleted = true;
           const msg = typeof evt.error === "object" ? evt.error?.message : evt.error || evt.message;
           if (msg) parsed.errorMessage = String(msg).slice(0, 8192);
         }
         return;
-      } catch {}
+      } catch {
+        parsed.invalidJsonLines++;
+        return;
+      }
     }
     const bytes = Buffer.byteLength(line, "utf8");
     if (parsed.plainBytes + bytes <= MAX_STDOUT_BYTES) {
@@ -337,11 +344,17 @@ async function runCodexExecImpl(
       onStdoutLine,
     });
 
+    // P2-01: Codex exec always runs with `--json`; require a valid, complete final turn:
+    // - must have received at least one JSONL event,
+    // - final turn must be "completed" (rejects turn.failed, turn.completed -> turn.started, empty stream),
+    // - no error event after final turn.completed,
+    // - no truncated/corrupt JSONL lines!
+    const turnFailed = parsed.lastTurnState === "failed" || parsed.errorAfterCompleted;
     let finalMessage = "";
-    if (!parsed.turnFailed && fs.existsSync(outFile)) {
+    if (!turnFailed && fs.existsSync(outFile)) {
       finalMessage = fs.readFileSync(outFile, "utf8").trim();
     }
-    if (!finalMessage && !parsed.turnFailed && parsed.lastAgentMessage) {
+    if (!finalMessage && !turnFailed && parsed.lastAgentMessage) {
       finalMessage = parsed.lastAgentMessage.trim();
     }
     if (!finalMessage && parsed.plainLines.length > 0) {
@@ -351,16 +364,20 @@ async function runCodexExecImpl(
       finalMessage = parsed.errorMessage;
     }
 
-    // P2-R01: In JSONL mode, require clean completion:
-    // - fail if turn.failed occurred, OR
-    // - fail if an error event occurred without a subsequent turn.completed, OR
-    // - fail if JSONL stream emitted events but never reached turn.completed!
     const jsonStreamClean =
-      !parsed.sawJsonEvent ||
-      (!parsed.turnFailed && parsed.sawTurnCompleted);
+      parsed.sawJsonEvent &&
+      parsed.lastTurnState === "completed" &&
+      !parsed.errorAfterCompleted &&
+      parsed.invalidJsonLines === 0;
     const ok = res.exitCode === 0 && !res.timedOut && !res.cancelled && jsonStreamClean;
-    if (!ok && !parsed.errorMessage && parsed.sawJsonEvent && !parsed.sawTurnCompleted && !res.timedOut && !res.cancelled) {
-      parsed.errorMessage = "Codex JSON stream ended before turn.completed.";
+    if (!ok && !parsed.errorMessage && !res.timedOut && !res.cancelled) {
+      if (parsed.invalidJsonLines > 0) {
+        parsed.errorMessage = `Codex JSON stream contained ${parsed.invalidJsonLines} invalid/truncated JSON line(s).`;
+      } else if (!parsed.sawJsonEvent) {
+        parsed.errorMessage = "Codex JSON stream produced no valid JSONL events.";
+      } else if (parsed.lastTurnState !== "completed") {
+        parsed.errorMessage = `Codex JSON stream ended in non-completed turn state (${parsed.lastTurnState || "none"}).`;
+      }
     }
     const stderrMeta = parseCodexStderrMeta(res.stderrHead, res.stderrTail);
     const meta = {

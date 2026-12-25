@@ -57,12 +57,35 @@ const MONITOR_APP_MIME = "text/html;profile=mcp-app";
 // from `capabilities.extensions["io.modelcontextprotocol/ui"]` (verifying mimeTypes if present).
 let clientAdvertisedUiExtension = false;
 
+function isCompatibleMcpAppMime(rawMime) {
+  if (typeof rawMime !== "string") return false;
+  const parts = rawMime
+    .split(";")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return false;
+  if (parts[0].toLowerCase() !== "text/html") return false;
+  for (const param of parts.slice(1)) {
+    const eq = param.indexOf("=");
+    if (eq <= 0) continue;
+    const key = param.slice(0, eq).trim().toLowerCase();
+    const val = param
+      .slice(eq + 1)
+      .trim()
+      .replace(/^["']|["']$/g, "")
+      .toLowerCase();
+    if (key === "profile" && val !== "mcp-app") {
+      return false;
+    }
+  }
+  return true;
+}
+
 function matchesMcpAppMime(uiExt) {
   if (!uiExt || typeof uiExt !== "object") return false;
-  if (Array.isArray(uiExt.mimeTypes) && uiExt.mimeTypes.length > 0) {
-    return uiExt.mimeTypes.some(
-      (m) => typeof m === "string" && m.toLowerCase().startsWith("text/html")
-    );
+  if (Array.isArray(uiExt.mimeTypes)) {
+    if (uiExt.mimeTypes.length === 0) return false;
+    return uiExt.mimeTypes.some((m) => isCompatibleMcpAppMime(m));
   }
   return true;
 }

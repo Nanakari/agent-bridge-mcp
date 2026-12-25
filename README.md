@@ -21,7 +21,7 @@
   - 严格 Schema 校验 `bridge.config.json`，配置文件损坏时自动 Fail-Closed 拒绝执行型工具（保留 `bridge_status` / `doctor` 诊断）；
   - 文件策略与环境变量取最严格交集，客户端配置不会静默放大沙箱权限；
   - 默认 `AGENT_BRIDGE_LOG_MODE=metadata-only` 采用字段白名单，深层递归脱敏在超深时返回 `[REDACTED_MAX_DEPTH]`。
-- **SQLite Schema v5 闭环状态机与 12 条核心不变量（`lib/db.mjs`、`lib/jobs.mjs`、`lib/job_worker.mjs`、`lib/proc.mjs`）**：
+- **SQLite Schema v6 闭环状态机与 12 条核心不变量（`lib/db.mjs`、`lib/jobs.mjs`、`lib/job_worker.mjs`、`lib/proc.mjs`）**：
   - **I1–I7**：终态不回退、终态零 `pending` 通知、`cancel_failed` 持续占配额与幂等索引、单调递增 Fencing `generation`、SHA-256 结果校验、Worktree 正向干净证明；
   - **I8–I12（v1.7.2 新增）**：终止进程强制实时核验 PID 身份（禁止使用展示缓存）、SQLite 驱动安全 GC（永久保护活动任务并显式标记 `expired`）、Worktree 任务中断后续聊绝不静默回退主仓库、数据库部分唯一索引 `idx_jobs_active_session` 原子防同会话并发冲突、终态提交与 JSONL 最终事件严格一致。
 

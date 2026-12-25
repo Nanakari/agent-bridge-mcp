@@ -591,7 +591,7 @@ export async function resolveStrictGitCommitRef(ref, workdir, label, signal = nu
     throw new Error(`Git ${label} "${clean}" did not resolve to a valid commit in "${workdir}".`);
   }
   const sha = (check.stdout || "").trim();
-  if (!/^[0-9a-f]{40}$/i.test(sha)) {
+  if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(sha)) {
     throw new Error(`Unexpected resolved SHA for ${label} "${clean}".`);
   }
   return { original: clean, sha };

@@ -209,14 +209,23 @@ function applySnapshot(snap) {
   if (snap.result && snap.result.jobId) {
     const jid = snap.result.jobId;
     const prev = state.resultByJob.get(jid);
-    if (snap.result.offset > 0 && prev && prev.content && snap.result.offset === prev.content.length) {
+    const isErrResult =
+      snap.result.ok === false ||
+      snap.result.resultExpired ||
+      snap.result.digestMismatch ||
+      snap.result.resultMissing;
+    // P2-05: Immediately clear stale content on error/expired; make repeated pagination idempotent!
+    if (isErrResult || snap.result.offset === 0 || !prev || !prev.content) {
+      lruSet(state.resultByJob, jid, snap.result);
+    } else if (snap.result.offset === prev.content.length) {
       lruSet(state.resultByJob, jid, {
         ...snap.result,
         content: prev.content + (snap.result.content || ""),
       });
-    } else {
+    } else if (snap.result.offset > prev.content.length) {
       lruSet(state.resultByJob, jid, snap.result);
     }
+    // If offset < prev.content.length (duplicate older page), preserve already-accumulated content!
   }
 
   if (snap.worktreeDiff && snap.worktreeDiff.jobId) {
@@ -270,12 +279,16 @@ async function pollOnce(opts = {}) {
     const jid = targetJobId;
     const job = jid ? state.jobs.find((j) => j.jobId === jid) || null : null;
     const afterSeq = jid ? state.nextSeqByJob.get(jid) || 0 : 0;
+    const cachedResult = jid ? state.resultByJob.get(jid) : null;
     const needResult =
       Boolean(jid) &&
       (forceResult ||
         (state.tab === "output" &&
-          (!state.resultByJob.has(jid) ||
-            (job && job.resultState === "committed" && !state.resultByJob.get(jid)?.resultCommitted))));
+          (!cachedResult ||
+            (job && job.resultState === "committed" && !cachedResult.resultCommitted) ||
+            (job &&
+              (job.resultState === "expired" || job.resultState === "expiring") &&
+              !cachedResult.resultExpired))));
     const needDiff =
       Boolean(jid) &&
       (forceDiff || (state.tab === "diff" && !state.diffByJob.has(jid)));
@@ -560,7 +573,10 @@ function render() {
     selected?.resumable !== false &&
     Boolean(selected?.sessionId) &&
     !ACTIVE_STATUSES.has(selected?.status);
-  const hasWorktree = Boolean(selected?.meta?.worktree?.path && !selected?.meta?.worktree?.cleaned);
+  const hasWorktree = Boolean(
+    selected?.hasWorktree ||
+      (selected?.meta?.worktree?.path && !selected?.meta?.worktree?.cleaned)
+  );
 
   const sidebarHtml = `
     <aside class="sidebar">

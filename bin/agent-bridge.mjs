@@ -23,8 +23,19 @@ import { createDefaultRegistry } from "../adapters/index.mjs";
 const SERVER_ENTRY = path.resolve(PROJECT_ROOT, "server.mjs");
 const SIDE_EFFECT_TOOLS_NO_AUTO_APPROVE = new Set(["job_cancel", "board_archive"]);
 
-function parseFlags(argv) {
-  const flags = { _: [] };
+function parseStrictNonNegativeInt(raw, flagName) {
+  if (raw === undefined || raw === null || raw.startsWith("-") || !/^\d+$/.test(String(raw))) {
+    throw new Error(`Invalid or missing value for ${flagName}: expected a non-negative integer.`);
+  }
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw new Error(`Invalid value for ${flagName}: expected a non-negative integer.`);
+  }
+  return n;
+}
+
+export function parseFlags(argv) {
+  const flags = { _: [], unknownFlags: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--json") flags.json = true;
@@ -32,14 +43,23 @@ function parseFlags(argv) {
     else if (a === "--write-clients") flags.writeClients = true;
     else if (a === "--no-network") flags.noNetwork = true;
     else if (a === "--reprobe") flags.reprobe = true;
-    else if (a === "--config" && argv[i + 1]) {
-      flags.config = argv[++i];
-    } else if (a === "--keep" && argv[i + 1]) {
-      flags.keep = Number(argv[++i]);
-    } else if (a === "--min-age-hours" && argv[i + 1]) {
-      flags.minAgeHours = Number(argv[++i]);
+    else if (a === "--config") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) {
+        throw new Error("Missing path value for --config.");
+      }
+      flags.config = next;
+      i++;
+    } else if (a === "--keep") {
+      flags.keep = parseStrictNonNegativeInt(argv[i + 1], "--keep");
+      i++;
+    } else if (a === "--min-age-hours") {
+      flags.minAgeHours = parseStrictNonNegativeInt(argv[i + 1], "--min-age-hours");
+      i++;
     } else if (a === "-h" || a === "--help") {
       flags.help = true;
+    } else if (a.startsWith("-")) {
+      flags.unknownFlags.push(a);
     } else {
       flags._.push(a);
     }
@@ -189,6 +209,21 @@ export function patchCodexToml(filePath, enabledToolNames, dryRun, extraEnv = {}
   const raw = fs.readFileSync(filePath, "utf8");
   // Recognize bare AND quoted TOML table headers (AB16-014)
   if (/^\s*\[mcp_servers\.(?:"agent-bridge"|'agent-bridge'|agent-bridge)(?:\]|\.)/m.test(raw)) {
+    // P2-07: If user explicitly requested AGENT_BRIDGE_CONFIG_PATH, propagate it into existing env section!
+    if (extraEnv.AGENT_BRIDGE_CONFIG_PATH) {
+      const cfgLine = `AGENT_BRIDGE_CONFIG_PATH = ${JSON.stringify(String(extraEnv.AGENT_BRIDGE_CONFIG_PATH))}`;
+      const envHeaderRe = /^(\s*\[mcp_servers\.(?:"agent-bridge"|'agent-bridge'|agent-bridge)\.env\]\s*\r?\n)/m;
+      if (envHeaderRe.test(raw)) {
+        const updated = /^\s*AGENT_BRIDGE_CONFIG_PATH\s*=.*$/m.test(raw)
+          ? raw.replace(/^\s*AGENT_BRIDGE_CONFIG_PATH\s*=.*$/m, cfgLine)
+          : raw.replace(envHeaderRe, `$1${cfgLine}\n`);
+        if (updated !== raw) {
+          if (dryRun) return { path: filePath, action: "would_update_config_env" };
+          const backupPath = writeAtomicWithBackup(filePath, updated);
+          return { path: filePath, action: "updated_config_env", backupPath };
+        }
+      }
+    }
     return { path: filePath, action: "already_configured" };
   }
 
@@ -371,6 +406,9 @@ async function cmdInit(flags) {
 }
 
 async function cmdDoctor(flags) {
+  if (flags.config) {
+    process.env.AGENT_BRIDGE_CONFIG_PATH = path.resolve(flags.config);
+  }
   const checks = [];
   const nodeMajor = Number(process.versions.node.split(".")[0]);
   checks.push({
@@ -603,14 +641,22 @@ async function cmdStatus(flags) {
 }
 
 async function cmdGc(flags) {
+  // P1-01: Destructive command strictly rejects ANY unknown flag before touching files!
+  if (flags.unknownFlags && flags.unknownFlags.length > 0) {
+    throw new Error(`Unknown flag(s) for gc: ${flags.unknownFlags.join(", ")}`);
+  }
+  if (flags._.length > 1) {
+    throw new Error(`Unexpected positional argument(s) for gc: ${flags._.slice(1).join(", ")}`);
+  }
   const report = gcOldJobArtifacts({
-    keepRecent: Number.isFinite(flags.keep) ? flags.keep : 200,
-    minAgeHours: Number.isFinite(flags.minAgeHours) ? flags.minAgeHours : 24,
+    keepRecent: flags.keep !== undefined ? flags.keep : 200,
+    minAgeHours: flags.minAgeHours !== undefined ? flags.minAgeHours : 24,
     dryRun: Boolean(flags.dryRun),
   });
   closeAllDbs();
   if (flags.json) {
     console.log(JSON.stringify(report, null, 2));
+    if (report.failedCount > 0) process.exitCode = 1;
     return;
   }
   if (report.dryRun) {
@@ -619,8 +665,9 @@ async function cmdGc(flags) {
     );
   } else {
     console.log(
-      `[OK] GC expired ${report.expiredCount} terminal job(s) and removed ${report.deletedFiles} artifact file(s).`
+      `[${report.failedCount > 0 ? "WARN" : "OK"}] GC expired ${report.expiredCount} terminal job(s), removed ${report.deletedFiles} file(s), failed=${report.failedCount}.`
     );
+    if (report.failedCount > 0) process.exitCode = 1;
   }
 }
 
@@ -650,6 +697,9 @@ async function main() {
       await cmdStatus(flags);
       break;
     case "serve":
+      if (flags.config) {
+        process.env.AGENT_BRIDGE_CONFIG_PATH = path.resolve(flags.config);
+      }
       await import("../server.mjs");
       break;
     default:

@@ -44,7 +44,7 @@ function parseFlags(argv) {
 }
 
 function printHelp() {
-  console.log(`Agent Bridge CLI v1.6.3 — Local-first Multi-Agent MCP Runtime
+  console.log(`Agent Bridge CLI v1.7.0 — Local-first Multi-Agent MCP Runtime
 
 Usage:
   agent-bridge init [--dry-run] [--write-clients] [--no-network] [--reprobe] [--config <path>] [--json]
@@ -261,7 +261,7 @@ async function cmdInit(flags) {
 
   const prevOllama = existing.providers?.ollama || {};
   const nextConfig = {
-    schemaVersion: "1.6",
+    schemaVersion: "1.7",
     policy: existing.policy,
     adapters: adaptersSection,
     providers: {
@@ -298,6 +298,7 @@ async function cmdInit(flags) {
       "agent_list",
       "job_submit",
       "job_status",
+      "job_events",
       "job_result",
       "job_list",
       "board_post",
@@ -467,6 +468,15 @@ async function cmdDoctor(flags) {
     }
   }
 
+  const monitorHtmlPath = path.join(PROJECT_ROOT, "ui", "dist", "monitor.html");
+  checks.push({
+    name: "monitor_ui",
+    status: fs.existsSync(monitorHtmlPath) ? "ok" : "warn",
+    detail: fs.existsSync(monitorHtmlPath)
+      ? `${monitorHtmlPath} (${(fs.statSync(monitorHtmlPath).size / 1024).toFixed(1)} KiB)`
+      : `Missing ${monitorHtmlPath} (run \`npm run build:ui\`)`,
+  });
+
   const hasFail = checks.some((c) => c.status === "fail");
   const report = {
     ok: !hasFail,
@@ -479,7 +489,7 @@ async function cmdDoctor(flags) {
   if (flags.json) {
     console.log(JSON.stringify(report, null, 2));
   } else {
-    console.log(`Agent Bridge v1.6.3 Doctor (${process.platform} / Node ${process.version})\n`);
+    console.log(`Agent Bridge v1.7.0 Doctor (${process.platform} / Node ${process.version})\n`);
     for (const c of checks) {
       const tag = c.status === "ok" ? "[OK]  " : c.status === "warn" ? "[WARN]" : "[FAIL]";
       console.log(`  ${tag} ${c.name.padEnd(26)} ${c.detail}`);
@@ -546,7 +556,7 @@ async function cmdAdapters(subcmd, flags) {
 async function cmdStatus(flags) {
   const registry = await createDefaultRegistry({ configPath: flags.config || null });
   const summary = {
-    version: "1.6.3",
+    version: "1.7.0",
     dataDir: getDataDir(),
     dbPath: getDbPath(),
     configPath: flags.config ? path.resolve(flags.config) : getConfigPath(),

@@ -7,14 +7,15 @@ const VALID_SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-ac
 const VALID_LOG_MODES = new Set(["metadata-only", "redacted-preview", "full-debug"]);
 
 const DEFAULT_CONFIG = Object.freeze({
-  schemaVersion: "1.6",
+  schemaVersion: "1.7",
   policy: {
     maxSandbox: "workspace-write",
     allowDangerous: false,
     allowedRoots: [],
     logMode: "metadata-only",
     maxDepth: 2,
-    maxConcurrentJobs: 4,
+    maxConcurrentJobs: 8,
+    syncWaitSec: 110,
   },
   adapters: {
     codex: { enabled: true },
@@ -68,6 +69,12 @@ function validateFileConfig(parsed) {
         (!Number.isInteger(p.maxConcurrentJobs) || p.maxConcurrentJobs < 1 || p.maxConcurrentJobs > 32)
       ) {
         errors.push("`policy.maxConcurrentJobs` must be an integer between 1 and 32.");
+      }
+      if (
+        p.syncWaitSec !== undefined &&
+        (!Number.isInteger(p.syncWaitSec) || p.syncWaitSec < 1 || p.syncWaitSec > 300)
+      ) {
+        errors.push("`policy.syncWaitSec` must be an integer between 1 and 300.");
       }
     }
   }

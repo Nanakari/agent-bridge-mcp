@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { redactSecrets } from "../lib/paths.mjs";
 import { getAdapterConfig } from "../core/config.mjs";
+import { emitAgentEvent } from "../core/events.mjs";
 import {
   DEFAULT_SYNC_TIMEOUT_SEC,
   MAX_STDOUT_BYTES,
@@ -242,6 +243,7 @@ async function runAgyHeadlessImpl(
     if (!line || !line.startsWith("{")) return;
     try {
       const evt = JSON.parse(line);
+      emitAgentEvent(runtimeOpts, "antigravity", evt);
       if (evt.conversation_id && !parsed.sessionId) {
         parsed.sessionId = String(evt.conversation_id);
       }
@@ -571,12 +573,17 @@ export const antigravityAdapter = {
             description:
               "Allow child Antigravity to call agent-bridge MCP tools (default: false; denied via session settings).",
           },
+          wait_sec: {
+            type: "integer",
+            minimum: 1,
+            maximum: 150,
+            description: "Foreground wait window in seconds before seamlessly promoting to background (Wait-then-Promote).",
+          },
           timeout_sec: {
             type: "integer",
             minimum: 5,
             maximum: 1800,
-            description:
-              "Timeout in seconds (sync calls capped at 150s; async job_submit supports up to 1800s).",
+            description: "Total worker timeout in seconds (default: 600s, max: 1800s).",
           },
         },
         additionalProperties: false,

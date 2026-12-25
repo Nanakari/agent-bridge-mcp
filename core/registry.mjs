@@ -12,6 +12,7 @@ export const CORE_RESERVED_TOOL_NAMES = Object.freeze(
     "agent_list",
     "job_submit",
     "job_status",
+    "job_events",
     "job_result",
     "job_cancel",
     "job_list",
@@ -20,6 +21,10 @@ export const CORE_RESERVED_TOOL_NAMES = Object.freeze(
     "board_read",
     "board_update",
     "board_archive",
+    "bridge_monitor",
+    "app_monitor_snapshot",
+    "app_job_cancel",
+    "app_job_resume",
   ])
 );
 

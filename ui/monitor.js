@@ -1,0 +1,738 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from "@modelcontextprotocol/ext-apps";
+
+const ACTIVE_STATUSES = new Set(["queued", "running", "cancelling", "cancel_failed"]);
+
+const state = {
+  jobs: [],
+  selectedJobId: null,
+  manualSelection: false,
+  filter: "all",
+  tab: "timeline",
+  eventsByJob: new Map(),
+  nextSeqByJob: new Map(),
+  expandedEvents: new Set(),
+  resultByJob: new Map(),
+  diffByJob: new Map(),
+  showResumeBox: false,
+  resumePrompt: "请接着上次中断的进度继续完成剩余任务。",
+  busyAction: false,
+  toast: null,
+  toastTimer: null,
+  connected: false,
+  hostCaps: {},
+  lastError: null,
+  pollTimer: null,
+  polling: false,
+};
+
+const app = new App({ name: "Agent Bridge Monitor", version: "1.7.0" }, {});
+
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function fmtDuration(ms) {
+  const n = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  if (n < 60) return `${n}s`;
+  const m = Math.floor(n / 60);
+  const s = n % 60;
+  return `${m}m${String(s).padStart(2, "0")}s`;
+}
+
+function fmtClock(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toTimeString().slice(0, 8);
+}
+
+function fmtTokens(usage, tokensUsed) {
+  if (usage && typeof usage === "object") {
+    const inp = usage.input_tokens ?? usage.inputTokens ?? usage.prompt_tokens;
+    const out = usage.output_tokens ?? usage.outputTokens ?? usage.completion_tokens;
+    const tot = usage.total_tokens ?? usage.totalTokens;
+    if (inp !== undefined || out !== undefined) {
+      return `in ${Number(inp || 0).toLocaleString()} / out ${Number(out || 0).toLocaleString()}`;
+    }
+    if (tot !== undefined) return `${Number(tot).toLocaleString()} tok`;
+  }
+  if (tokensUsed) return `${tokensUsed} tok`;
+  return null;
+}
+
+function statusLabel(status) {
+  const map = {
+    queued: "排队中",
+    running: "运行中",
+    cancelling: "取消中",
+    succeeded: "已完成",
+    failed: "失败",
+    timed_out: "已超时",
+    cancelled: "已取消",
+    cancel_failed: "取消异常",
+    interrupted: "已中断",
+  };
+  return map[status] || status;
+}
+
+function badgeClass(status) {
+  if (status === "succeeded") return "badge-ok";
+  if (status === "running" || status === "queued") return "badge-run";
+  if (status === "timed_out" || status === "cancelling") return "badge-warn";
+  if (status === "failed" || status === "cancel_failed" || status === "interrupted") return "badge-err";
+  return "";
+}
+
+function kindLabel(kind) {
+  const map = {
+    reasoning: "思考",
+    command: "命令",
+    tool_call: "工具调用",
+    tool_result: "工具返回",
+    file_change: "文件变更",
+    message: "回复",
+    usage: "用量",
+    status: "状态",
+    error: "错误",
+    raw: "事件",
+  };
+  return map[kind] || kind;
+}
+
+function showToast(msg) {
+  state.toast = msg;
+  if (state.toastTimer) clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => {
+    state.toast = null;
+    render();
+  }, 2600);
+  render();
+}
+
+function getSelectedJob() {
+  if (!state.selectedJobId) return null;
+  return state.jobs.find((j) => j.jobId === state.selectedJobId) || null;
+}
+
+function filterJobs(jobs) {
+  if (state.filter === "active") return jobs.filter((j) => ACTIVE_STATUSES.has(j.status));
+  if (state.filter === "done") return jobs.filter((j) => j.status === "succeeded");
+  if (state.filter === "error") {
+    return jobs.filter((j) =>
+      ["failed", "timed_out", "cancelled", "cancel_failed", "interrupted"].includes(j.status)
+    );
+  }
+  return jobs;
+}
+
+function applySnapshot(snap) {
+  if (!snap || typeof snap !== "object") return;
+  if (Array.isArray(snap.jobs)) {
+    state.jobs = snap.jobs;
+    if (!state.selectedJobId || !state.jobs.some((j) => j.jobId === state.selectedJobId)) {
+      const preferred =
+        (snap.selectedJobId && state.jobs.find((j) => j.jobId === snap.selectedJobId)) ||
+        state.jobs.find((j) => ACTIVE_STATUSES.has(j.status)) ||
+        state.jobs[0];
+      state.selectedJobId = preferred ? preferred.jobId : null;
+      state.manualSelection = false;
+    } else if (!state.manualSelection) {
+      // Auto-follow newly spawned active job if user hasn't manually pinned another job
+      const running = state.jobs.find((j) => ACTIVE_STATUSES.has(j.status));
+      if (running && !ACTIVE_STATUSES.has(getSelectedJob()?.status)) {
+        state.selectedJobId = running.jobId;
+      }
+    }
+  }
+
+  if (snap.events && snap.events.jobId) {
+    const jid = snap.events.jobId;
+    const prev = state.eventsByJob.get(jid) || [];
+    const seen = new Set(prev.map((e) => e.seq));
+    const incoming = Array.isArray(snap.events.events) ? snap.events.events : [];
+    const merged = [...prev];
+    for (const ev of incoming) {
+      if (!seen.has(ev.seq)) {
+        merged.push(ev);
+        seen.add(ev.seq);
+        if (ev.kind === "reasoning" || ev.kind === "error" || ev.kind === "file_change") {
+          state.expandedEvents.add(`${jid}:${ev.seq}`);
+        }
+      }
+    }
+    state.eventsByJob.set(jid, merged);
+    state.nextSeqByJob.set(jid, Number(snap.events.nextSeq || 0));
+  }
+
+  if (snap.result && snap.result.jobId) {
+    const jid = snap.result.jobId;
+    const prev = state.resultByJob.get(jid);
+    if (snap.result.offset > 0 && prev && prev.content && snap.result.offset === prev.content.length) {
+      state.resultByJob.set(jid, {
+        ...snap.result,
+        content: prev.content + (snap.result.content || ""),
+      });
+    } else {
+      state.resultByJob.set(jid, snap.result);
+    }
+  }
+
+  if (snap.worktreeDiff && snap.worktreeDiff.jobId) {
+    state.diffByJob.set(snap.worktreeDiff.jobId, snap.worktreeDiff);
+  }
+}
+
+async function callServer(name, args) {
+  const res = await app.callServerTool({ name, arguments: args });
+  if (res?.structuredContent) return res.structuredContent;
+  const txt = res?.content?.find((c) => c.type === "text")?.text;
+  if (txt) {
+    try {
+      return JSON.parse(txt);
+    } catch {
+      return { text: txt, isError: Boolean(res.isError) };
+    }
+  }
+  return res;
+}
+
+async function pollOnce({ forceResult = false, forceDiff = false, resultOffset = 0 } = {}) {
+  if (!state.connected || state.polling) return;
+  state.polling = true;
+  try {
+    const jid = state.selectedJobId;
+    const job = getSelectedJob();
+    const afterSeq = jid ? state.nextSeqByJob.get(jid) || 0 : 0;
+    const needResult =
+      Boolean(jid) &&
+      (forceResult ||
+        (state.tab === "output" &&
+          (!state.resultByJob.has(jid) ||
+            (job && job.resultState === "committed" && !state.resultByJob.get(jid)?.resultCommitted))));
+    const needDiff =
+      Boolean(jid) &&
+      (forceDiff || (state.tab === "diff" && !state.diffByJob.has(jid)));
+
+    const snap = await callServer("app_monitor_snapshot", {
+      ...(jid ? { job_id: jid } : {}),
+      after_seq: afterSeq,
+      limit: 30,
+      include_result: needResult,
+      result_offset: resultOffset,
+      include_diff: needDiff,
+    });
+    state.lastError = null;
+    applySnapshot(snap);
+  } catch (err) {
+    state.lastError = err?.message || String(err);
+  } finally {
+    state.polling = false;
+    render();
+    schedulePoll();
+  }
+}
+
+function schedulePoll() {
+  if (state.pollTimer) clearTimeout(state.pollTimer);
+  const anyActive = state.jobs.some((j) => ACTIVE_STATUSES.has(j.status));
+  const interval = anyActive ? 1200 : 4000;
+  state.pollTimer = setTimeout(() => pollOnce(), interval);
+}
+
+async function handleCancel(jobId) {
+  if (state.busyAction) return;
+  state.busyAction = true;
+  render();
+  try {
+    const res = await callServer("app_job_cancel", { job_id: jobId });
+    showToast(`取消结果：${statusLabel(res?.status || "cancelled")}`);
+    await pollOnce({ forceResult: true });
+  } catch (err) {
+    showToast(`取消失败：${err?.message || err}`);
+  } finally {
+    state.busyAction = false;
+    render();
+  }
+}
+
+async function handleResume(jobId) {
+  if (state.busyAction) return;
+  state.busyAction = true;
+  render();
+  try {
+    const res = await callServer("app_job_resume", {
+      job_id: jobId,
+      prompt: state.resumePrompt || "请接着上次中断的进度继续完成剩余任务。",
+    });
+    state.showResumeBox = false;
+    if (res?.jobId) {
+      state.selectedJobId = res.jobId;
+      state.manualSelection = true;
+      state.tab = "timeline";
+      showToast(`已续聊并启动新任务：${res.jobId}`);
+    }
+    await pollOnce();
+  } catch (err) {
+    showToast(`续聊失败：${err?.message || err}`);
+  } finally {
+    state.busyAction = false;
+    render();
+  }
+}
+
+async function handleOpenFile(absPath) {
+  try {
+    const norm = absPath.replace(/\\/g, "/");
+    const uri = norm.startsWith("/") ? `file://${norm}` : `file:///${norm}`;
+    const res = await app.request(
+      {
+        method: "com.google.antigravity/toggle-aux-pane",
+        params: { tabType: "fileView", uri },
+      },
+      { parse: (x) => x }
+    );
+    if (res?.isError) {
+      showToast("当前视图不支持直接打开文件");
+    }
+  } catch {
+    showToast("无法打开文件预览");
+  }
+}
+
+async function handleSendToChat(job) {
+  const resObj = state.resultByJob.get(job.jobId);
+  const preview = (resObj?.content || "").slice(0, 1500);
+  const text = [
+    `[Agent Bridge 任务汇报] ${job.target} (${job.jobId}) -> ${job.status}`,
+    job.sessionId ? `Session ID: ${job.sessionId}` : "",
+    job.meta?.worktree?.branch ? `Worktree: ${job.meta.worktree.branch} (${job.meta.worktree.path})` : "",
+    preview ? `\n产出摘要：\n${preview}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  try {
+    if (state.hostCaps?.updateModelContext) {
+      await app.updateModelContext({
+        content: [
+          {
+            type: "text",
+            text,
+            _meta: {
+              "com.google.antigravity/ui": {
+                label: `Bridge: ${job.target} (${job.status})`,
+                description: job.jobId,
+              },
+            },
+          },
+        ],
+      });
+      showToast("已附加到下条对话上下文");
+    } else if (state.hostCaps?.message) {
+      await app.sendMessage({ role: "user", content: [{ type: "text", text }] });
+      showToast("已发送到当前对话");
+    }
+  } catch (err) {
+    showToast(`发送失败：${err?.message || err}`);
+  }
+}
+
+function renderDiffLines(diffText) {
+  if (!diffText) return `<div class="empty">工作区暂无未提交的 Diff 改动</div>`;
+  const lines = diffText.split(/\r?\n/).map((line) => {
+    if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="diff-add">${esc(line)}</span>`;
+    if (line.startsWith("-") && !line.startsWith("---")) return `<span class="diff-del">${esc(line)}</span>`;
+    if (line.startsWith("@@")) return `<span class="diff-hunk">${esc(line)}</span>`;
+    return esc(line);
+  });
+  return `<div class="diff-block">${lines.join("\n")}</div>`;
+}
+
+function renderTimeline(job) {
+  const events = state.eventsByJob.get(job.jobId) || [];
+  if (events.length === 0) {
+    return `<div class="empty">${
+      ACTIVE_STATUSES.has(job.status)
+        ? "任务正在启动，等待子 CLI 输出实时事件…"
+        : "该任务暂无过程事件记录（可在「产出结果」查看最终输出）"
+    }</div>`;
+  }
+
+  return events
+    .map((ev) => {
+      const key = `${job.jobId}:${ev.seq}`;
+      const hasDetail = Boolean(ev.text) || (ev.data !== undefined && ev.data !== null);
+      const isOpen = state.expandedEvents.has(key);
+      let bodyText = "";
+      if (isOpen && hasDetail) {
+        if (ev.text) bodyText = String(ev.text);
+        else bodyText = JSON.stringify(ev.data, null, 2);
+      }
+      const isProse = ev.kind === "reasoning" || ev.kind === "message";
+      return `
+        <div class="event-card kind-${esc(ev.kind)}">
+          <div class="event-head" data-toggle-ev="${esc(key)}">
+            <div class="event-head-left">
+              <span class="event-kind">${esc(kindLabel(ev.kind))}</span>
+              <span class="event-title" title="${esc(ev.title)}">${esc(ev.title)}</span>
+              ${ev.status ? `<span class="badge">${esc(ev.status)}</span>` : ""}
+            </div>
+            <span class="event-time">${hasDetail ? (isOpen ? "▾ " : "▸ ") : ""}${esc(fmtClock(ev.ts))}</span>
+          </div>
+          ${isOpen && hasDetail ? `<div class="event-body ${isProse ? "prose" : ""}">${esc(bodyText)}</div>` : ""}
+        </div>`;
+    })
+    .join("");
+}
+
+function renderOutput(job) {
+  const res = state.resultByJob.get(job.jobId);
+  const parts = [];
+  if (job.error) {
+    parts.push(`<div class="error-banner"><strong>错误信息：</strong>\n${esc(job.error)}</div>`);
+  }
+  if (!res) {
+    parts.push(`<div class="empty">${ACTIVE_STATUSES.has(job.status) ? "任务运行中，完成后将显示完整产出结果…" : "正在加载产出结果…"}</div>`);
+    return parts.join("");
+  }
+  if (!res.resultCommitted) {
+    parts.push(`<div class="empty">${ACTIVE_STATUSES.has(job.status) ? "任务仍在运行中，可在「执行过程」实时查看步骤。" : "该任务未提交结果文件。"}</div>`);
+    return parts.join("");
+  }
+  const content = res.content || "(空输出)";
+  parts.push(`
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+      <span class="brand-sub">共 ${Number(res.totalChars || 0).toLocaleString()} 字符</span>
+      <div style="display:flex;gap:6px;">
+        <button class="btn" data-copy-output="1">复制结果</button>
+        ${res.hasMore ? `<button class="btn btn-primary" data-load-more="${Number(res.nextOffset || 0)}">加载更多</button>` : ""}
+      </div>
+    </div>
+    <div class="output-box">${esc(content)}</div>
+  `);
+  return parts.join("");
+}
+
+function renderDiff(job) {
+  const diff = state.diffByJob.get(job.jobId);
+  if (!diff) return `<div class="empty">正在读取 Worktree 改动…</div>`;
+  if (!diff.available) {
+    return `<div class="empty">无可用 Worktree 改动（${esc(diff.reason || "未使用 worktree")}）</div>`;
+  }
+  const filesHtml = (diff.files || []).length
+    ? `<div class="file-list">${diff.files
+        .map(
+          (f) => `<button class="file-row" data-open-file="${esc(f.absPath)}">
+            <span class="badge">${esc(f.code.trim() || "M")}</span>
+            <span>${esc(f.relPath)}</span>
+          </button>`
+        )
+        .join("")}</div>`
+    : "";
+  return `
+    <div class="meta-chips">
+      <span class="chip">分支: ${esc(diff.branch || "-")}</span>
+      <span class="chip">路径: ${esc(diff.path || "-")}</span>
+    </div>
+    ${filesHtml}
+    ${renderDiffLines(diff.diff)}
+  `;
+}
+
+function render() {
+  const root = document.getElementById("root");
+  if (!root) return;
+
+  const visibleJobs = filterJobs(state.jobs);
+  const selected = getSelectedJob();
+  const runningCount = state.jobs.filter((j) => ACTIVE_STATUSES.has(j.status)).length;
+  const canResume = Boolean(selected?.sessionId) && !ACTIVE_STATUSES.has(selected?.status);
+  const hasWorktree = Boolean(selected?.meta?.worktree?.path && !selected?.meta?.worktree?.cleaned);
+
+  const sidebarHtml = `
+    <aside class="sidebar">
+      <div class="filters">
+        ${[
+          ["all", `全部(${state.jobs.length})`],
+          ["active", `运行(${runningCount})`],
+          ["done", "完成"],
+          ["error", "异常"],
+        ]
+          .map(
+            ([k, label]) =>
+              `<button class="pill ${state.filter === k ? "active" : ""}" data-filter="${k}">${label}</button>`
+          )
+          .join("")}
+      </div>
+      <div class="job-list">
+        ${
+          visibleJobs.length === 0
+            ? `<div class="empty">暂无任务</div>`
+            : visibleJobs
+                .map((j) => {
+                  const isSel = selected && selected.jobId === j.jobId;
+                  const stepPreview =
+                    j.progress?.lastEventTitle ||
+                    (j.status === "succeeded"
+                      ? `输出 ${Number(j.totalChars || 0).toLocaleString()} 字符`
+                      : statusLabel(j.status));
+                  return `
+                    <button class="job-card ${isSel ? "selected" : ""}" data-select-job="${esc(j.jobId)}">
+                      <div class="job-card-top">
+                        <span class="job-target">
+                          <span class="dot dot-${esc(j.status)}"></span>
+                          <span>${esc(j.target)}</span>
+                        </span>
+                        <span class="badge">${esc(fmtDuration(j.elapsedMs))}</span>
+                      </div>
+                      <div class="job-meta-row">
+                        <span>${esc(j.meta?.model || j.paramsSummary?.model || j.origin || "")}</span>
+                        <span>${j.eventCount ? `${j.eventCount} 步` : statusLabel(j.status)}</span>
+                      </div>
+                      <div class="job-step-preview" title="${esc(stepPreview)}">${esc(stepPreview)}</div>
+                    </button>
+                  `;
+                })
+                .join("")
+        }
+      </div>
+    </aside>
+  `;
+
+  let mainHtml = `<main class="main"><div class="empty">在左侧选择一个任务，或调用 codex_run / dsh_run / agy_run 开始协同开发。</div></main>`;
+  if (selected) {
+    const tokens = fmtTokens(selected.meta?.usage || selected.progress?.usage, selected.meta?.tokensUsed);
+    const isRunning = ACTIVE_STATUSES.has(selected.status);
+    mainHtml = `
+      <main class="main">
+        <div class="detail-header">
+          <div class="detail-title-row">
+            <div class="detail-title">
+              <span class="dot dot-${esc(selected.status)}"></span>
+              <span>${esc(selected.target)}</span>
+              <span class="badge ${badgeClass(selected.status)}">${esc(statusLabel(selected.status))}</span>
+              <span class="badge">${esc(selected.origin || "async")}</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${
+                isRunning
+                  ? `<button class="btn btn-danger" data-cancel-job="${esc(selected.jobId)}" ${state.busyAction ? "disabled" : ""}>取消任务</button>`
+                  : ""
+              }
+              ${
+                canResume
+                  ? `<button class="btn btn-primary" data-toggle-resume="1" ${state.busyAction ? "disabled" : ""}>续聊此会话</button>`
+                  : ""
+              }
+              ${
+                state.hostCaps?.updateModelContext || state.hostCaps?.message
+                  ? `<button class="btn" data-send-chat="1">引用到对话</button>`
+                  : ""
+              }
+            </div>
+          </div>
+          <div class="meta-chips">
+            <span class="chip" title="Job ID">${esc(selected.jobId)}</span>
+            <span class="chip">耗时 ${esc(fmtDuration(selected.elapsedMs))}</span>
+            ${selected.meta?.model || selected.paramsSummary?.model ? `<span class="chip">${esc(selected.meta?.model || selected.paramsSummary?.model)}</span>` : ""}
+            ${tokens ? `<span class="chip">${esc(tokens)}</span>` : ""}
+            ${selected.sessionId ? `<span class="chip" title="点击复制 Session ID" data-copy-sid="${esc(selected.sessionId)}" style="cursor:pointer;">sid: ${esc(selected.sessionId)}</span>` : ""}
+          </div>
+        </div>
+        ${
+          state.showResumeBox && canResume
+            ? `<div class="resume-bar">
+                <input id="resume-input" class="resume-input" value="${esc(state.resumePrompt)}" placeholder="输入续聊指令..." />
+                <button class="btn btn-primary" data-submit-resume="${esc(selected.jobId)}" ${state.busyAction ? "disabled" : ""}>继续执行</button>
+              </div>`
+            : ""
+        }
+        <div class="tabs">
+          <button class="tab ${state.tab === "timeline" ? "active" : ""}" data-tab="timeline">执行过程 (${selected.eventCount || 0})</button>
+          <button class="tab ${state.tab === "output" ? "active" : ""}" data-tab="output">产出结果</button>
+          ${hasWorktree ? `<button class="tab ${state.tab === "diff" ? "active" : ""}" data-tab="diff">Worktree 改动</button>` : ""}
+        </div>
+        <div class="content" id="content-scroll">
+          ${
+            state.tab === "timeline"
+              ? renderTimeline(selected)
+              : state.tab === "output"
+                ? renderOutput(selected)
+                : renderDiff(selected)
+          }
+        </div>
+      </main>
+    `;
+  }
+
+  root.innerHTML = `
+    <header class="topbar">
+      <div class="brand">
+        <span>Agent Bridge 监视器</span>
+        <span class="brand-sub">v1.7 · ${runningCount > 0 ? `${runningCount} 个任务运行中` : "空闲"}${state.lastError ? ` · 错误: ${esc(state.lastError)}` : ""}</span>
+      </div>
+      <div class="topbar-actions">
+        <button class="btn" data-refresh="1">刷新</button>
+      </div>
+    </header>
+    <div class="layout">
+      ${sidebarHtml}
+      ${mainHtml}
+    </div>
+    ${state.toast ? `<div class="toast">${esc(state.toast)}</div>` : ""}
+  `;
+
+  bindEvents();
+}
+
+function bindEvents() {
+  document.querySelectorAll("[data-filter]").forEach((el) => {
+    el.addEventListener("click", () => {
+      state.filter = el.dataset.filter;
+      render();
+    });
+  });
+
+  document.querySelectorAll("[data-select-job]").forEach((el) => {
+    el.addEventListener("click", () => {
+      state.selectedJobId = el.dataset.selectJob;
+      state.manualSelection = true;
+      state.showResumeBox = false;
+      render();
+      pollOnce({ forceResult: state.tab === "output", forceDiff: state.tab === "diff" });
+    });
+  });
+
+  document.querySelectorAll("[data-tab]").forEach((el) => {
+    el.addEventListener("click", () => {
+      state.tab = el.dataset.tab;
+      render();
+      pollOnce({ forceResult: state.tab === "output", forceDiff: state.tab === "diff" });
+    });
+  });
+
+  document.querySelectorAll("[data-toggle-ev]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const key = el.dataset.toggleEv;
+      if (state.expandedEvents.has(key)) state.expandedEvents.delete(key);
+      else state.expandedEvents.add(key);
+      render();
+    });
+  });
+
+  const refreshBtn = document.querySelector("[data-refresh]");
+  if (refreshBtn) {
+    refreshBtn.addEventListener("click", () => {
+      pollOnce({ forceResult: state.tab === "output", forceDiff: state.tab === "diff" });
+    });
+  }
+
+  const cancelBtn = document.querySelector("[data-cancel-job]");
+  if (cancelBtn) {
+    cancelBtn.addEventListener("click", () => handleCancel(cancelBtn.dataset.cancelJob));
+  }
+
+  const toggleResumeBtn = document.querySelector("[data-toggle-resume]");
+  if (toggleResumeBtn) {
+    toggleResumeBtn.addEventListener("click", () => {
+      state.showResumeBox = !state.showResumeBox;
+      render();
+    });
+  }
+
+  const resumeInput = document.getElementById("resume-input");
+  if (resumeInput) {
+    resumeInput.addEventListener("input", (e) => {
+      state.resumePrompt = e.target.value;
+    });
+  }
+
+  const submitResumeBtn = document.querySelector("[data-submit-resume]");
+  if (submitResumeBtn) {
+    submitResumeBtn.addEventListener("click", () => handleResume(submitResumeBtn.dataset.submitResume));
+  }
+
+  const sendChatBtn = document.querySelector("[data-send-chat]");
+  if (sendChatBtn) {
+    sendChatBtn.addEventListener("click", () => {
+      const job = getSelectedJob();
+      if (job) handleSendToChat(job);
+    });
+  }
+
+  const copySid = document.querySelector("[data-copy-sid]");
+  if (copySid) {
+    copySid.addEventListener("click", () => {
+      navigator.clipboard?.writeText(copySid.dataset.copySid).catch(() => {});
+      showToast("已复制 Session ID");
+    });
+  }
+
+  const copyOut = document.querySelector("[data-copy-output]");
+  if (copyOut) {
+    copyOut.addEventListener("click", () => {
+      const j = getSelectedJob();
+      const res = j ? state.resultByJob.get(j.jobId) : null;
+      if (res?.content) {
+        navigator.clipboard?.writeText(res.content).catch(() => {});
+        showToast("已复制产出结果");
+      }
+    });
+  }
+
+  const loadMore = document.querySelector("[data-load-more]");
+  if (loadMore) {
+    loadMore.addEventListener("click", () => {
+      pollOnce({ forceResult: true, resultOffset: Number(loadMore.dataset.loadMore || 0) });
+    });
+  }
+
+  document.querySelectorAll("[data-open-file]").forEach((el) => {
+    el.addEventListener("click", () => handleOpenFile(el.dataset.openFile));
+  });
+}
+
+// Register MCP Apps lifecycle handlers BEFORE connect()
+app.ontoolinput = ({ arguments: args }) => {
+  if (args?.job_id) {
+    state.selectedJobId = String(args.job_id);
+    state.manualSelection = true;
+  }
+  render();
+};
+
+app.ontoolresult = (result) => {
+  if (result?.structuredContent) {
+    applySnapshot(result.structuredContent);
+    render();
+  }
+};
+
+app.onhostcontextchanged = (ctx) => {
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+};
+
+async function init() {
+  render();
+  await app.connect();
+  state.connected = true;
+  state.hostCaps = app.getHostCapabilities() || {};
+  const ctx = app.getHostContext();
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  await pollOnce({ forceResult: true });
+}
+
+init().catch((err) => {
+  state.lastError = err?.message || String(err);
+  render();
+});

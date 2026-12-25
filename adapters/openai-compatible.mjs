@@ -400,11 +400,17 @@ export const openAiCompatibleAdapter = {
             type: "boolean",
             description: "Request and strictly validate JSON object output (default: false).",
           },
+          wait_sec: {
+            type: "integer",
+            minimum: 1,
+            maximum: 150,
+            description: "Foreground wait window in seconds before seamlessly promoting to background (Wait-then-Promote).",
+          },
           timeout_sec: {
             type: "integer",
             minimum: 5,
             maximum: 1800,
-            description: "Timeout in seconds (sync capped at 150s; async up to 1800s).",
+            description: "Total worker timeout in seconds (default: 600s, max: 1800s).",
           },
         },
         additionalProperties: false,

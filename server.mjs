@@ -1,5 +1,8 @@
+import fs from "node:fs";
+import path from "node:path";
 import readline from "node:readline";
 import {
+  PROJECT_ROOT,
   getDataDir,
   getDbPath,
   getLogsDir,
@@ -29,17 +32,44 @@ import {
 import {
   submitJob,
   getJobStatus,
+  getJobEvents,
   getJobResult,
+  getJobWorktreeDiff,
   cancelJob,
   listJobs,
   getJobsSummary,
   reconcileAllStaleActiveJobs,
+  runToolWithPromote,
+  resumeJobSession,
+  getDefaultSyncWaitSec,
 } from "./lib/jobs.mjs";
 
 const SERVER_INFO = {
   name: "agent-bridge",
-  version: "1.6.3",
+  version: "1.7.0",
 };
+
+const MONITOR_APP_URI = "ui://agent-bridge/monitor.html";
+const MONITOR_APP_MIME = "text/html;profile=mcp-app";
+
+function isUiAppEnabled() {
+  if (process.env.AGENT_BRIDGE_ENABLE_UI === "0") return false;
+  if (process.env.AGENT_BRIDGE_ENABLE_UI === "1") return true;
+  return getCallerInfo().caller === "antigravity";
+}
+
+function loadMonitorHtml() {
+  const overridePath = process.env.AGENT_BRIDGE_MONITOR_HTML;
+  const htmlPath = overridePath
+    ? path.resolve(overridePath)
+    : path.join(PROJECT_ROOT, "ui", "dist", "monitor.html");
+  if (!fs.existsSync(htmlPath)) {
+    throw new Error(
+      `Monitor UI bundle not found at "${htmlPath}". Run \`npm --prefix ui run build\` to generate it.`
+    );
+  }
+  return fs.readFileSync(htmlPath, "utf8");
+}
 
 const MAX_STDIN_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_CONCURRENT_SYNC_CALLS = 16;
@@ -139,13 +169,38 @@ const CORE_TOOLS = [
   {
     name: "job_status",
     description:
-      "Inspect status, four-state verified process liveness, elapsed time, worktree metadata, notification status, and error state of an asynchronous background job.",
+      "Inspect status, live progress summary, captured sessionId, four-state verified process liveness, elapsed time, worktree metadata, notification status, and error state of a job.",
     annotations: { readOnlyHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",
       required: ["job_id"],
       properties: {
-        job_id: { type: "string", description: "Job ID returned by job_submit." },
+        job_id: { type: "string", description: "Job ID returned by job_submit or a Wait-then-Promote call." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "job_events",
+    description:
+      "Read incremental live execution events (thinking/reasoning, commands, tool calls, file changes, token usage, status) for a running or completed job from its JSONL event stream.",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      required: ["job_id"],
+      properties: {
+        job_id: { type: "string", description: "Job ID to inspect." },
+        after_seq: {
+          type: "integer",
+          minimum: 0,
+          description: "Return only events with seq > after_seq (default: 0).",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 500,
+          description: "Max events per call (default: 100, max: 500).",
+        },
       },
       additionalProperties: false,
     },
@@ -365,13 +420,106 @@ const CORE_TOOLS = [
   },
 ];
 
-const TOOLS = [...CORE_TOOLS, ...registry.getAllToolDefinitions()];
+const UI_TOOLS = [
+  {
+    name: "bridge_monitor",
+    description:
+      "Open the live Agent Bridge Monitor side panel (MCP App) to watch cross-agent thinking, tool/command steps, final outputs, worktree diffs, cancel running jobs, or resume timed-out sessions in real time.",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    _meta: {
+      ui: { resourceUri: MONITOR_APP_URI },
+      "com.google.antigravity/ui": {
+        entrypoints: [
+          { type: "aux_pane", title: "Agent Bridge", hideFloatingComposer: true },
+          { type: "global", title: "Agent Bridge" },
+        ],
+      },
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: {
+          type: "string",
+          description: "Optional job_id to focus immediately in the monitor panel.",
+        },
+        limit: {
+          type: "integer",
+          minimum: 1,
+          maximum: 100,
+          description: "Number of recent jobs to load initially (default: 30).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_monitor_snapshot",
+    description:
+      "App-only polling endpoint for the Agent Bridge Monitor UI (hidden from model, zero model token overhead).",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "string", description: "Currently selected job ID." },
+        after_seq: { type: "integer", minimum: 0, description: "Incremental event cursor." },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "Recent jobs limit." },
+        include_result: { type: "boolean", description: "Include paginated result for selected job." },
+        result_offset: { type: "integer", minimum: 0, description: "Result pagination offset." },
+        result_limit: { type: "integer", minimum: 100, maximum: 48000, description: "Result page size." },
+        include_diff: { type: "boolean", description: "Include managed worktree git diff." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_job_cancel",
+    description: "App-only endpoint to cancel an active job from the Monitor UI.",
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+    inputSchema: {
+      type: "object",
+      required: ["job_id"],
+      properties: {
+        job_id: { type: "string", description: "Job ID to cancel." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_job_resume",
+    description: "App-only endpoint to resume a timed-out or finished job's session from the Monitor UI.",
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+    inputSchema: {
+      type: "object",
+      required: ["job_id"],
+      properties: {
+        job_id: { type: "string", description: "Source job ID with captured session_id." },
+        prompt: { type: "string", description: "Optional continuation prompt." },
+        timeout_sec: { type: "integer", minimum: 5, maximum: 1800, description: "Optional timeout override." },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
+const TOOLS = [
+  ...CORE_TOOLS,
+  ...(isUiAppEnabled() ? UI_TOOLS : []),
+  ...registry.getAllToolDefinitions(),
+];
 const TOOL_MAP = new Map(TOOLS.map((t) => [t.name, t]));
 
 const SERVER_INSTRUCTIONS = [
-  `Local Agent Bridge v1.6 (SQLite WAL + plugin Adapter Registry) exposing ${ASYNC_TARGETS.join(", ")}.`,
+  `Local Agent Bridge v1.7 (SQLite WAL + plugin Adapter Registry + live event stream + Wait-then-Promote) exposing ${ASYNC_TARGETS.join(", ")}.`,
   "Discovery: call `agent_list` or `bridge_status` to inspect installed adapters, capabilities, and health.",
-  "Timeouts & Long Tasks: synchronous adapter calls are capped at 150s. For deep reviews, high-reasoning models, or large refactors >2 min, ALWAYS use `job_submit` + `job_status` + `job_result`.",
+  "Wait-then-Promote & Live Visibility: all adapter calls run in detached workers and stream live thinking/tool/command events to JSONL. Direct calls wait up to ~110s (configurable via `wait_sec`); if still running, they seamlessly promote to background and return `jobId` without killing the process. Inspect live steps via `job_events(job_id)` or the `Agent Bridge` Monitor side panel (`bridge_monitor`).",
+  "Session Resume: Codex (`codex_run`), DSH (`dsh_run`), Antigravity (`agy_run`), and Claude (`claude_run`) all capture `sessionId` immediately from live stream events—even on timeout—so you can resume work via `session_id` without losing context.",
   "Safety: all CLI adapters default to `read-only` and disable `danger-full-access`. Self-calls and recursion beyond `AGENT_BRIDGE_MAX_DEPTH` are blocked. For parallel file edits, pass `sandbox='workspace-write'` and `worktree=true`.",
   "Handoffs: use `board_post` / `board_update` with workspace path, worktree branch/path, changed files, and verification results.",
 ].join(" ");
@@ -473,7 +621,59 @@ function sendError(id, code, message, data) {
   sendMessage({ jsonrpc: "2.0", id, error });
 }
 
-async function handleToolCall(name, args = {}, signal = null) {
+async function buildMonitorSnapshot({
+  job_id,
+  after_seq = 0,
+  limit = 30,
+  include_result = false,
+  result_offset = 0,
+  result_limit = 24000,
+  include_diff = false,
+} = {}) {
+  const jobs = await listJobs({ limit });
+  const activeStatuses = new Set(["queued", "running", "cancelling", "cancel_failed"]);
+  const selectedJobId =
+    (job_id && jobs.some((j) => j.jobId === job_id) && job_id) ||
+    jobs.find((j) => activeStatuses.has(j.status))?.jobId ||
+    jobs[0]?.jobId ||
+    null;
+
+  let events = null;
+  let result = null;
+  let worktreeDiff = null;
+
+  if (selectedJobId) {
+    try {
+      events = await getJobEvents(selectedJobId, { after_seq, limit: 200 });
+    } catch {}
+    if (include_result) {
+      try {
+        result = await getJobResult(selectedJobId, {
+          offset: result_offset,
+          limit: result_limit,
+        });
+      } catch {}
+    }
+    if (include_diff) {
+      try {
+        worktreeDiff = await getJobWorktreeDiff(selectedJobId);
+      } catch {}
+    }
+  }
+
+  return {
+    server: SERVER_INFO,
+    generatedAt: new Date().toISOString(),
+    selectedJobId,
+    jobs,
+    events,
+    result,
+    worktreeDiff,
+    summary: getJobsSummary(),
+  };
+}
+
+async function handleToolCall(name, args = {}, { signal = null, onProgress = null } = {}) {
   const tool = TOOL_MAP.get(name);
   if (!tool) {
     throw new ProtocolError(-32602, `Unknown tool: ${name}`);
@@ -488,9 +688,11 @@ async function handleToolCall(name, args = {}, signal = null) {
     validateArgsAgainstSchema(targetTool, args.params);
   }
 
-  // Dynamic Adapter dispatch — zero hardcoded runner switches!
+  // Unified Wait-then-Promote execution for ALL adapter tools:
+  // Every call runs in a detached worker, streams live events to JSONL,
+  // and promotes seamlessly to background if exceeding wait_sec!
   if (registry.getToolEntry(name)) {
-    return await registry.dispatchTool(name, args, { signal });
+    return await runToolWithPromote(name, args, { signal, onProgress });
   }
 
   switch (name) {
@@ -505,7 +707,9 @@ async function handleToolCall(name, args = {}, signal = null) {
         logMode: getLogMode(cfg.policy?.logMode),
         caller: getCallerInfo(),
         policy: getSandboxPolicyInfo(),
+        uiAppEnabled: isUiAppEnabled(),
         nodeVersion: process.version,
+        syncWaitSec: getDefaultSyncWaitSec(),
         syncMaxTimeoutSec: parsePositiveIntEnv("AGENT_BRIDGE_SYNC_MAX_TIMEOUT_SEC", 150, {
           min: 10,
           max: 600,
@@ -542,12 +746,64 @@ async function handleToolCall(name, args = {}, signal = null) {
       return await submitJob(args);
     case "job_status":
       return await getJobStatus(args.job_id);
+    case "job_events":
+      return await getJobEvents(args.job_id, args);
     case "job_result":
       return await getJobResult(args.job_id, args);
     case "job_cancel":
       return await cancelJob(args.job_id);
     case "job_list":
       return { jobs: await listJobs(args) };
+    case "bridge_monitor": {
+      const snap = await buildMonitorSnapshot({
+        job_id: args.job_id,
+        limit: args.limit ?? 30,
+        include_result: true,
+        result_limit: 16000,
+      });
+      const activeCnt = snap.jobs.filter((j) =>
+        ["queued", "running", "cancelling", "cancel_failed"].includes(j.status)
+      ).length;
+      return {
+        _mcpStructured: {
+          text: `Agent Bridge Monitor opened (${snap.jobs.length} recent job(s), ${activeCnt} active${
+            snap.selectedJobId ? `, focused: ${snap.selectedJobId}` : ""
+          }).`,
+          structuredContent: snap,
+        },
+      };
+    }
+    case "app_monitor_snapshot": {
+      const snap = await buildMonitorSnapshot(args);
+      return {
+        _mcpStructured: {
+          text: JSON.stringify({
+            selectedJobId: snap.selectedJobId,
+            jobCount: snap.jobs.length,
+            eventCount: snap.events?.events?.length || 0,
+          }),
+          structuredContent: snap,
+        },
+      };
+    }
+    case "app_job_cancel": {
+      const out = await cancelJob(args.job_id);
+      return {
+        _mcpStructured: {
+          text: JSON.stringify(out),
+          structuredContent: out,
+        },
+      };
+    }
+    case "app_job_resume": {
+      const out = await resumeJobSession(args.job_id, args);
+      return {
+        _mcpStructured: {
+          text: JSON.stringify(out),
+          structuredContent: out,
+        },
+      };
+    }
     case "board_post":
       return postBoardItem(args);
     case "board_list":
@@ -627,6 +883,7 @@ async function handleRequest(msg) {
           protocolVersion,
           capabilities: {
             tools: { listChanged: false },
+            resources: { subscribe: false, listChanged: false },
           },
           serverInfo: SERVER_INFO,
           instructions: SERVER_INSTRUCTIONS,
@@ -650,7 +907,42 @@ async function handleRequest(msg) {
           sendError(id, -32002, "Server not initialized. Call `initialize` first.");
           return;
         }
-        sendResult(id, { resources: [] });
+        const resources = isUiAppEnabled()
+          ? [
+              {
+                uri: MONITOR_APP_URI,
+                name: "Agent Bridge Monitor",
+                description:
+                  "Live side-pane monitor for Agent Bridge jobs: real-time thinking, command/tool execution steps, final output, worktree diffs, cancel, and session resume.",
+                mimeType: MONITOR_APP_MIME,
+                _meta: { ui: { prefersBorder: false } },
+              },
+            ]
+          : [];
+        sendResult(id, { resources });
+        return;
+      }
+      case "resources/read": {
+        if (!isAcceptingRpc()) {
+          sendError(id, -32002, "Server not initialized. Call `initialize` first.");
+          return;
+        }
+        const uri = params?.uri;
+        if (uri !== MONITOR_APP_URI) {
+          sendError(id, -32002, `Resource not found: ${String(uri || "")}`);
+          return;
+        }
+        const html = loadMonitorHtml();
+        sendResult(id, {
+          contents: [
+            {
+              uri: MONITOR_APP_URI,
+              mimeType: MONITOR_APP_MIME,
+              text: html,
+              _meta: { ui: { prefersBorder: false } },
+            },
+          ],
+        });
         return;
       }
       case "prompts/list": {
@@ -683,10 +975,38 @@ async function handleRequest(msg) {
         }
         const controller = new AbortController();
         activeSyncRequests.set(reqKey, controller);
+        const progressToken = params?._meta?.progressToken;
+        const onProgress =
+          progressToken !== undefined && progressToken !== null
+            ? ({ progress, total, message }) => {
+                sendMessage({
+                  jsonrpc: "2.0",
+                  method: "notifications/progress",
+                  params: {
+                    progressToken,
+                    progress,
+                    ...(total !== undefined ? { total } : {}),
+                    ...(message ? { message } : {}),
+                  },
+                });
+              }
+            : null;
 
         try {
-          const data = await handleToolCall(toolName, toolArgs, controller.signal);
+          const data = await handleToolCall(toolName, toolArgs, {
+            signal: controller.signal,
+            onProgress,
+          });
           if (controller.signal.aborted) {
+            return;
+          }
+          if (data && typeof data === "object" && data._mcpStructured) {
+            const { text, structuredContent, isError } = data._mcpStructured;
+            sendResult(id, {
+              content: [{ type: "text", text: String(text ?? "") }],
+              structuredContent,
+              ...(isError ? { isError: true } : {}),
+            });
             return;
           }
           const isError = data && typeof data === "object" && data.ok === false;

@@ -232,9 +232,9 @@ async function main() {
   let gitRepo = null;
 
   try {
-    console.log("1. [AB-015 / v1.6.3] Testing Node engine, MCP connection state machine, 18 tools, agent_list & protocol error codes...");
+    console.log("1. [AB-015 / v1.7.0] Testing Node engine, MCP connection state machine, tools, agent_list & protocol error codes...");
     const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
-    assert.equal(pkg.version, "1.6.3");
+    assert.equal(pkg.version, "1.7.0");
     assert.equal(pkg.engines.node, ">=24.0.0");
 
     const client = new McpTestClient({
@@ -253,14 +253,14 @@ async function main() {
       const initRes = await client.request("initialize", {
         protocolVersion: "2025-06-18",
         capabilities: {},
-        clientInfo: { name: "offline-suite", version: "1.6.3" },
+        clientInfo: { name: "offline-suite", version: "1.7.0" },
       });
-      assert.equal(initRes.serverInfo.version, "1.6.3");
+      assert.equal(initRes.serverInfo.version, "1.7.0");
       client.notify("notifications/initialized", {});
 
       const listRes = await client.request("tools/list", {});
-      assert.equal(listRes.tools.length, 18);
-      for (const expectedTool of ["agent_list", "codex_run", "codex_review", "dsh_run", "agy_run", "claude_run", "llm_run"]) {
+      assert.equal(listRes.tools.length, 23);
+      for (const expectedTool of ["agent_list", "job_events", "bridge_monitor", "codex_run", "codex_review", "dsh_run", "agy_run", "claude_run", "llm_run"]) {
         assert.ok(listRes.tools.some((t) => t.name === expectedTool), `Missing tool: ${expectedTool}`);
       }
 
@@ -1015,7 +1015,7 @@ export default {
         clientInfo: { name: "plugin-test", version: "1.6.0" },
       });
       const toolsWithPlugin = await pluginClient.request("tools/list", {});
-      assert.equal(toolsWithPlugin.tools.length, 19);
+      assert.equal(toolsWithPlugin.tools.length, 24);
       assert.ok(toolsWithPlugin.tools.some((t) => t.name === "echo_run"));
 
       const syncEcho = await pluginClient.callTool("echo_run", { prompt: "HELLO_PLUGIN" });
@@ -1206,11 +1206,257 @@ export default {
     assert.equal(verifyRes.results.length, 5);
 
     const statusCli = runCli(["status", "--json"]);
-    assert.equal(statusCli.version, "1.6.3");
+    assert.equal(statusCli.version, "1.7.0");
     console.log("   [v1.6.3] CLI hardening, PluginManifest, Fail-Closed config & Invariants I1-I7 OK.");
 
+    console.log("11. [v1.7.0] Testing Wait-then-Promote, live events.jsonl, Codex --json & safe resume, and MCP App Monitor...");
+    const fakeCodexScript = path.join(tmpRoot, "fake-codex-mock.mjs");
+    fs.writeFileSync(
+      fakeCodexScript,
+      `
+import fs from "node:fs";
+const args = process.argv.slice(2);
+const isResume = args[0] === "exec" && args[1] === "resume";
+const hasJson = args.includes("--json");
+const outIdx = args.indexOf("-o");
+const outFile = outIdx >= 0 ? args[outIdx + 1] : null;
+const mode = process.env.FAKE_CODEX_MODE || "fast";
+
+// Read stdin prompt
+let stdinText = "";
+for await (const chunk of process.stdin) stdinText += chunk.toString("utf8");
+
+if (isResume) {
+  // CRITICAL safety assertion: resume MUST NOT pass -s or -C, and MUST pass -c sandbox_mode=...
+  if (args.includes("-s") || args.includes("-C")) {
+    process.stderr.write("ERROR: resume received forbidden -s or -C flag!\\n");
+    process.exit(2);
+  }
+  const hasSandboxCfg = args.some((a) => /^sandbox_mode=/.test(a));
+  if (!hasSandboxCfg) {
+    process.stderr.write("ERROR: resume missing -c sandbox_mode=...\\n");
+    process.exit(2);
+  }
+}
+
+const sessionId = isResume ? args[args.length - 2] : (mode === "timeout" ? "codex-timeout-sess-99" : "codex-mock-sess-42");
+const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+
+if (hasJson) {
+  emit({ type: "thread.started", thread_id: sessionId });
+  emit({ type: "turn.started" });
+  emit({ type: "item.completed", item: { id: "it_r", type: "reasoning", text: "Analyzing workspace files before answering." } });
+  emit({ type: "item.started", item: { id: "it_c", type: "command_execution", command: "git status", status: "in_progress" } });
+}
+
+if (mode === "timeout" && !isResume) {
+  // Hang until worker kills on timeout_sec
+  await new Promise((r) => setTimeout(r, 60_000));
+  process.exit(0);
+}
+
+if (mode === "slow" && !isResume) {
+  await new Promise((r) => setTimeout(r, 2400));
+}
+
+const finalMsg = isResume
+  ? \`RESUMED_OK:\${sessionId}:\${stdinText.trim()}\`
+  : \`CODEX_JSON_OK:\${stdinText.trim()}\`;
+
+if (hasJson) {
+  emit({ type: "item.completed", item: { id: "it_c", type: "command_execution", command: "git status", aggregated_output: "clean", exit_code: 0, status: "completed" } });
+  emit({ type: "item.completed", item: { id: "it_m", type: "agent_message", text: finalMsg } });
+  emit({ type: "turn.completed", usage: { input_tokens: 1200, output_tokens: 80 } });
+}
+if (outFile) fs.writeFileSync(outFile, finalMsg, "utf8");
+`,
+      "utf8"
+    );
+
+    // 11a: Antigravity caller gets MCP App Monitor tools & ui:// resource
+    const agyUiClient = new McpTestClient({
+      AGENT_BRIDGE_DATA_DIR: tmpDataDir,
+      BRIDGE_CALLER: "antigravity",
+      AGENT_BRIDGE_CODEX_JS: fakeCodexScript,
+      FAKE_CODEX_MODE: "slow",
+    });
+    try {
+      const uiInit = await agyUiClient.request("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "antigravity-ui-test", version: "1.7.0" },
+      });
+      assert.ok(uiInit.capabilities?.resources, "Server MUST advertise resources capability");
+
+      const uiTools = await agyUiClient.request("tools/list", {});
+      assert.equal(uiTools.tools.length, 23);
+      const monTool = uiTools.tools.find((t) => t.name === "bridge_monitor");
+      assert.equal(monTool?._meta?.ui?.resourceUri, "ui://agent-bridge/monitor.html");
+      assert.ok(monTool?._meta?.["com.google.antigravity/ui"]?.entrypoints?.some((e) => e.type === "aux_pane"));
+      const snapTool = uiTools.tools.find((t) => t.name === "app_monitor_snapshot");
+      assert.deepEqual(snapTool?._meta?.ui?.visibility, ["app"]);
+
+      const resList = await agyUiClient.request("resources/list", {});
+      assert.equal(resList.resources.length, 1);
+      assert.equal(resList.resources[0].uri, "ui://agent-bridge/monitor.html");
+      assert.equal(resList.resources[0].mimeType, "text/html;profile=mcp-app");
+
+      const resRead = await agyUiClient.request("resources/read", {
+        uri: "ui://agent-bridge/monitor.html",
+      });
+      assert.equal(resRead.contents[0].mimeType, "text/html;profile=mcp-app");
+      assert.match(resRead.contents[0].text, /<!doctype html>/i);
+      assert.match(resRead.contents[0].text, /Agent Bridge Monitor/);
+
+      // Non-Antigravity callers (codex/dsh) MUST NOT receive Antigravity UI/app-only tools
+      const codexNoUiClient = new McpTestClient({
+        AGENT_BRIDGE_DATA_DIR: tmpDataDir,
+        BRIDGE_CALLER: "codex",
+      });
+      try {
+        await codexNoUiClient.request("initialize", {
+          protocolVersion: "2025-06-18",
+          capabilities: {},
+          clientInfo: { name: "codex-noui", version: "1.7.0" },
+        });
+        const codexTools = await codexNoUiClient.request("tools/list", {});
+        assert.equal(codexTools.tools.length, 19);
+        assert.equal(codexTools.tools.some((t) => t.name === "app_monitor_snapshot"), false);
+        const codexResList = await codexNoUiClient.request("resources/list", {});
+        assert.equal(codexResList.resources.length, 0);
+      } finally {
+        codexNoUiClient.close();
+      }
+
+      // 11b: Wait-then-Promote! codex_run with wait_sec=1 promotes without killing slow worker
+      const promoted = await agyUiClient.callTool("codex_run", {
+        prompt: "SLOW_TASK",
+        cwd: tmpRoot,
+        sandbox: "read-only",
+        wait_sec: 1,
+        timeout_sec: 30,
+      });
+      assert.equal(promoted.isError, undefined, promoted.text);
+      assert.equal(promoted.json.ok, true);
+      assert.equal(promoted.json.promoted, true);
+      assert.ok(promoted.json.jobId);
+      const slowJobId = promoted.json.jobId;
+
+      // Live events should already contain thread.started / reasoning / command while running!
+      const liveEvts = await agyUiClient.callTool("job_events", { job_id: slowJobId, after_seq: 0 });
+      assert.ok(liveEvts.json.events.length >= 2, `Expected live events, got: ${liveEvts.text}`);
+      assert.equal(liveEvts.json.sessionId, "codex-mock-sess-42");
+
+      // Wait for promoted worker to finish in background
+      let slowFinal = null;
+      const slowDl = Date.now() + 15_000;
+      while (Date.now() < slowDl) {
+        slowFinal = (await agyUiClient.callTool("job_status", { job_id: slowJobId })).json;
+        if (slowFinal.status === "succeeded" || slowFinal.status === "failed") break;
+        await delay(200);
+      }
+      assert.equal(slowFinal.status, "succeeded", JSON.stringify(slowFinal));
+      assert.equal(slowFinal.sessionId, "codex-mock-sess-42");
+      const slowOut = await agyUiClient.callTool("job_result", { job_id: slowJobId });
+      assert.equal(slowOut.json.content, "CODEX_JSON_OK:SLOW_TASK");
+
+      // Incremental events cursor test
+      const allEvts = await agyUiClient.callTool("job_events", { job_id: slowJobId, after_seq: 0 });
+      assert.ok(allEvts.json.events.some((e) => e.kind === "reasoning"));
+      assert.ok(allEvts.json.events.some((e) => e.kind === "command"));
+      assert.ok(allEvts.json.events.some((e) => e.kind === "usage"));
+      const deltaEvts = await agyUiClient.callTool("job_events", {
+        job_id: slowJobId,
+        after_seq: allEvts.json.nextSeq,
+      });
+      assert.equal(deltaEvts.json.events.length, 0);
+
+      // 11c: Safe Codex session_id resume (enforces -c sandbox_mode, forbids -s/-C)
+      const resumed = await agyUiClient.callTool("codex_run", {
+        prompt: "FOLLOW_UP",
+        cwd: tmpRoot,
+        sandbox: "read-only",
+        session_id: "codex-mock-sess-42",
+      });
+      assert.equal(resumed.isError, undefined, resumed.text);
+      assert.equal(resumed.json.ok, true);
+      assert.equal(resumed.json.mode, "exec-resume");
+      assert.equal(resumed.json.response, "RESUMED_OK:codex-mock-sess-42:FOLLOW_UP");
+
+      // Combining session_id + worktree=true MUST fail
+      const badCombo = await agyUiClient.callTool("codex_run", {
+        prompt: "BAD",
+        cwd: gitRepo,
+        sandbox: "workspace-write",
+        worktree: true,
+        session_id: "codex-mock-sess-42",
+      });
+      assert.equal(badCombo.isError, true);
+      assert.match(badCombo.text, /Cannot combine session_id with worktree=true/);
+
+      // 11d: bridge_monitor + app_monitor_snapshot structuredContent
+      const monRes = await agyUiClient.callTool("bridge_monitor", {});
+      assert.equal(monRes.isError, undefined, monRes.text);
+      assert.ok(monRes.structuredContent?.jobs?.length >= 2);
+      const snapRes = await agyUiClient.callTool("app_monitor_snapshot", {
+        job_id: slowJobId,
+        after_seq: 0,
+        include_result: true,
+      });
+      assert.equal(snapRes.structuredContent?.selectedJobId, slowJobId);
+      assert.equal(snapRes.structuredContent?.result?.content, "CODEX_JSON_OK:SLOW_TASK");
+    } finally {
+      agyUiClient.close();
+    }
+
+    // 11e: Timeout preserves captured session_id -> app_job_resume continues the session seamlessly!
+    const timeoutClient = new McpTestClient({
+      AGENT_BRIDGE_DATA_DIR: tmpDataDir,
+      BRIDGE_CALLER: "antigravity",
+      AGENT_BRIDGE_CODEX_JS: fakeCodexScript,
+      FAKE_CODEX_MODE: "timeout",
+    });
+    try {
+      await timeoutClient.request("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "timeout-resume-test", version: "1.7.0" },
+      });
+      const toRes = await timeoutClient.callTool("codex_run", {
+        prompt: "WILL_TIMEOUT",
+        cwd: tmpRoot,
+        sandbox: "read-only",
+        timeout_sec: 5,
+      });
+      assert.equal(toRes.isError, true);
+      assert.equal(toRes.json.timedOut, true);
+      assert.equal(toRes.json.sessionId, "codex-timeout-sess-99");
+      assert.match(toRes.json.resumeHint || "", /codex-timeout-sess-99/);
+
+      const appResume = await timeoutClient.callTool("app_job_resume", {
+        job_id: toRes.json.jobId,
+        prompt: "CONTINUE_AFTER_TIMEOUT",
+      });
+      assert.equal(appResume.isError, undefined, appResume.text);
+      const resumedJobId = appResume.structuredContent?.jobId;
+      assert.ok(resumedJobId);
+      let resFinal = null;
+      const rdl = Date.now() + 15_000;
+      while (Date.now() < rdl) {
+        resFinal = (await timeoutClient.callTool("job_status", { job_id: resumedJobId })).json;
+        if (resFinal.status === "succeeded" || resFinal.status === "failed") break;
+        await delay(200);
+      }
+      assert.equal(resFinal.status, "succeeded", JSON.stringify(resFinal));
+      const resOut = await timeoutClient.callTool("job_result", { job_id: resumedJobId });
+      assert.equal(resOut.json.content, "RESUMED_OK:codex-timeout-sess-99:CONTINUE_AFTER_TIMEOUT");
+    } finally {
+      timeoutClient.close();
+    }
+    console.log("   [v1.7.0] Wait-then-Promote, events.jsonl, Codex --json/resume, timeout recovery & MCP App Monitor OK.");
+
     closeAllDbs();
-    console.log("\nALL 10 OFFLINE DETERMINISTIC V1.6.3 SUITES (I1-I7 + FIX/REL/ENG) PASSED!");
+    console.log("\nALL 11 OFFLINE DETERMINISTIC V1.7.0 SUITES (I1-I7 + FIX/REL/ENG + V1.7) PASSED!");
   } finally {
     for (const { repo, wt } of cleanupWorktrees) {
       spawnSync("git", ["worktree", "remove", "--force", wt], {

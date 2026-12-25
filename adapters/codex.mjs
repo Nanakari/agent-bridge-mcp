@@ -3,8 +3,10 @@ import os from "node:os";
 import path from "node:path";
 import { redactSecrets } from "../lib/paths.mjs";
 import { getAdapterConfig } from "../core/config.mjs";
+import { emitAgentEvent } from "../core/events.mjs";
 import {
   DEFAULT_SYNC_TIMEOUT_SEC,
+  MAX_STDOUT_BYTES,
   assertCallGuard,
   enforceSandboxPolicy,
   resolveWorkingDir,
@@ -19,6 +21,7 @@ import {
   finalizeWorktreeAfterRun,
   writeCallLog,
   truncateIfNeeded,
+  withCrossProcessSessionLock,
   getCallerInfo,
   createTempFilePath,
 } from "../core/execution.mjs";
@@ -101,7 +104,21 @@ function parseCodexStderrMeta(stderrHead, stderrTail) {
   return meta;
 }
 
-export async function runCodexExec(
+export async function runCodexExec(params, runtimeOpts = {}) {
+  const { deadlineMs } = computeDeadline(
+    params?.timeout_sec,
+    Boolean(runtimeOpts.allowLongTimeout)
+  );
+  return await withCrossProcessSessionLock(
+    "codex",
+    params?.session_id,
+    runtimeOpts.signal || null,
+    ({ signal }) => runCodexExecImpl(params, { ...runtimeOpts, signal, deadlineMs }),
+    { deadlineMs }
+  );
+}
+
+async function runCodexExecImpl(
   {
     prompt,
     cwd,
@@ -109,7 +126,8 @@ export async function runCodexExec(
     model,
     reasoning_effort,
     worktree = false,
-    ephemeral = true,
+    session_id,
+    ephemeral = false,
     skip_git_repo_check = true,
     output_schema,
     enable_bridge_mcp = false,
@@ -121,10 +139,20 @@ export async function runCodexExec(
   if (!prompt || typeof prompt !== "string" || !prompt.trim()) {
     throw new Error("`prompt` is required and must be a non-empty string.");
   }
+  const cleanSessionId =
+    session_id !== undefined && session_id !== null ? String(session_id).trim() : "";
+  if (session_id !== undefined && (!cleanSessionId || cleanSessionId.startsWith("-"))) {
+    throw new Error(`Invalid session_id "${session_id}": must be a non-empty ID without leading "-".`);
+  }
   const effectiveSandbox = enforceSandboxPolicy(sandbox);
   if (worktree && effectiveSandbox === "read-only") {
     throw new Error(
       `worktree=true is disallowed in read-only sandbox (creating a worktree writes Git metadata). Pass sandbox="workspace-write" when delegating edits.`
+    );
+  }
+  if (worktree && cleanSessionId) {
+    throw new Error(
+      `Cannot combine session_id with worktree=true. Pass the existing worktree directory as \`cwd\` when resuming a session.`
     );
   }
   const validEfforts = new Set(["low", "medium", "high", "xhigh"]);
@@ -140,15 +168,61 @@ export async function runCodexExec(
     throw new Error(`${entry.code}: ${entry.error}`);
   }
 
-  const { maxTimeout, clampedTimeoutSec, deadlineMs } = computeDeadline(
+  const { maxTimeout, clampedTimeoutSec, deadlineMs: localDeadlineMs } = computeDeadline(
     timeout_sec,
     Boolean(runtimeOpts.allowLongTimeout)
   );
+  const deadlineMs = runtimeOpts.deadlineMs || localDeadlineMs;
 
   let effectiveCwd = baseWorkdir;
   let createdWorktree = null;
   const outFile = createTempFilePath("codex-out", "txt");
   let schemaFile = null;
+
+  const parsed = {
+    sessionId: cleanSessionId || null,
+    lastAgentMessage: null,
+    usage: null,
+    errorMessage: null,
+    plainLines: [],
+    plainBytes: 0,
+  };
+
+  const onStdoutLine = (rawLine) => {
+    const line = rawLine.trim();
+    if (!line) return;
+    if (line.startsWith("{")) {
+      try {
+        const evt = JSON.parse(line);
+        emitAgentEvent(runtimeOpts, "codex", evt);
+        if (evt.type === "thread.started" && evt.thread_id) {
+          parsed.sessionId = String(evt.thread_id);
+        } else if (evt.type === "item.completed" && evt.item) {
+          const itType = evt.item.type || evt.item.item_type;
+          if (
+            (itType === "agent_message" || itType === "assistant_message") &&
+            typeof evt.item.text === "string"
+          ) {
+            parsed.lastAgentMessage =
+              Buffer.byteLength(evt.item.text, "utf8") <= MAX_STDOUT_BYTES
+                ? evt.item.text
+                : evt.item.text.slice(0, MAX_STDOUT_BYTES);
+          }
+        } else if (evt.type === "turn.completed" && evt.usage && typeof evt.usage === "object") {
+          parsed.usage = evt.usage;
+        } else if ((evt.type === "turn.failed" || evt.type === "error") && (evt.error || evt.message)) {
+          const msg = typeof evt.error === "object" ? evt.error?.message : evt.error || evt.message;
+          if (msg) parsed.errorMessage = String(msg).slice(0, 8192);
+        }
+        return;
+      } catch {}
+    }
+    const bytes = Buffer.byteLength(line, "utf8");
+    if (parsed.plainBytes + bytes <= MAX_STDOUT_BYTES) {
+      parsed.plainLines.push(line);
+      parsed.plainBytes += bytes;
+    }
+  };
 
   try {
     if (worktree) {
@@ -159,16 +233,32 @@ export async function runCodexExec(
       effectiveCwd = createdWorktree.path;
     }
 
-    const cliArgs = [
-      "exec",
-      "-s",
-      effectiveSandbox,
-      "-C",
-      effectiveCwd,
-      "-o",
-      outFile,
-      ...buildCodexTrimmedMcpFlags(Boolean(enable_bridge_mcp)),
-    ];
+    const cliArgs = cleanSessionId
+      ? [
+          "exec",
+          "resume",
+          "--json",
+          "-o",
+          outFile,
+          "-c",
+          `sandbox_mode=${JSON.stringify(effectiveSandbox)}`,
+          "-c",
+          'model_reasoning_summary="detailed"',
+          ...buildCodexTrimmedMcpFlags(Boolean(enable_bridge_mcp)),
+        ]
+      : [
+          "exec",
+          "--json",
+          "-s",
+          effectiveSandbox,
+          "-C",
+          effectiveCwd,
+          "-o",
+          outFile,
+          "-c",
+          'model_reasoning_summary="detailed"',
+          ...buildCodexTrimmedMcpFlags(Boolean(enable_bridge_mcp)),
+        ];
     if (ephemeral) cliArgs.push("--ephemeral");
     if (skip_git_repo_check) cliArgs.push("--skip-git-repo-check");
     if (model) cliArgs.push("-m", String(model));
@@ -180,7 +270,11 @@ export async function runCodexExec(
       fs.writeFileSync(schemaFile, JSON.stringify(output_schema, null, 2), "utf8");
       cliArgs.push("--output-schema", schemaFile);
     }
-    cliArgs.push("-");
+    if (cleanSessionId) {
+      cliArgs.push(cleanSessionId, "-");
+    } else {
+      cliArgs.push("-");
+    }
 
     const res = await runSubprocess({
       command: entry.executable,
@@ -193,18 +287,36 @@ export async function runCodexExec(
       deadlineMs,
       signal: runtimeOpts.signal || null,
       onSpawn: runtimeOpts.onSpawn || null,
+      onStdoutLine,
     });
 
     let finalMessage = "";
     if (fs.existsSync(outFile)) {
       finalMessage = fs.readFileSync(outFile, "utf8").trim();
     }
-    if (!finalMessage) {
-      finalMessage = (res.stdout || "").trim();
+    if (!finalMessage && parsed.lastAgentMessage) {
+      finalMessage = parsed.lastAgentMessage.trim();
+    }
+    if (!finalMessage && parsed.plainLines.length > 0) {
+      finalMessage = parsed.plainLines.join("\n").trim();
+    }
+    if (!finalMessage && parsed.errorMessage) {
+      finalMessage = parsed.errorMessage;
     }
 
     const ok = res.exitCode === 0 && !res.timedOut && !res.cancelled;
-    const meta = parseCodexStderrMeta(res.stderrHead, res.stderrTail);
+    const stderrMeta = parseCodexStderrMeta(res.stderrHead, res.stderrTail);
+    const meta = {
+      ...stderrMeta,
+      ...(model && !stderrMeta.model ? { model: String(model) } : {}),
+      ...(parsed.sessionId ? { sessionId: parsed.sessionId } : {}),
+      ...(parsed.usage ? { usage: parsed.usage } : {}),
+    };
+    if (!meta.tokensUsed && parsed.usage) {
+      const total =
+        Number(parsed.usage.input_tokens || 0) + Number(parsed.usage.output_tokens || 0);
+      if (total > 0) meta.tokensUsed = total.toLocaleString("en-US");
+    }
     const worktreeInfo = await finalizeWorktreeAfterRun(createdWorktree, ok);
     const { caller, depth } = getCallerInfo();
 
@@ -214,9 +326,11 @@ export async function runCodexExec(
       depth,
       tool: "codex_run",
       ok,
+      mode: cleanSessionId ? "exec-resume" : "exec-json",
       exitCode: res.exitCode,
       timedOut: res.timedOut,
       cancelled: res.cancelled,
+      stdoutOverflow: res.stdoutOverflow,
       durationMs: res.durationMs,
       cwd: effectiveCwd,
       requestedSandbox: sandbox,
@@ -235,9 +349,11 @@ export async function runCodexExec(
 
     return {
       ok,
+      mode: cleanSessionId ? "exec-resume" : "exec-json",
       exitCode: res.exitCode,
       timedOut: res.timedOut,
       cancelled: res.cancelled,
+      stdoutOverflow: res.stdoutOverflow,
       durationMs: res.durationMs,
       cwd: effectiveCwd,
       sandbox: effectiveSandbox,
@@ -249,7 +365,9 @@ export async function runCodexExec(
       totalChars: clipped.totalChars,
       logFile,
       response: clipped.text,
-      stderrTail: ok ? undefined : redactSecrets((res.stderrTail || "").trim().slice(-1200)),
+      stderrTail: ok
+        ? undefined
+        : redactSecrets((parsed.errorMessage || (res.stderrTail || "").trim()).slice(-1200)),
     };
   } catch (err) {
     if (createdWorktree) {
@@ -496,11 +614,11 @@ export const codexAdapter = {
   agentName: "codex",
   displayName: "OpenAI Codex CLI",
   kind: "native-cli-agent",
-  version: "1.6.0",
+  version: "1.7.0",
   processNames: ["node", "codex"],
   capabilities: {
-    streaming: false,
-    sessionResume: false,
+    streaming: true,
+    sessionResume: true,
     structuredOutput: true,
     fileEditing: true,
     worktree: true,
@@ -512,7 +630,7 @@ export const codexAdapter = {
     {
       name: "codex_run",
       description:
-        "Synchronously delegate a short task (<=150s) to local Codex CLI (`codex exec`). For heavy/high-reasoning tasks (>2 min), ALWAYS use `job_submit(target='codex_run', ...)` to avoid client MCP timeouts. Defaults to read-only sandbox, trims unnecessary nested MCPs, and uses Bridge-managed Git worktrees with baseCommit preservation when worktree=true.",
+        "Delegate a task to local Codex CLI (`codex exec --json` / `codex exec resume`). Runs inside a detached worker with Wait-then-Promote (auto-promotes to background if exceeding wait_sec without killing the process), streams live thinking/command/file events, and captures resumable `session_id` (default ephemeral=false).",
       supportsAsyncJob: true,
       inputSchema: {
         type: "object",
@@ -540,9 +658,15 @@ export const codexAdapter = {
             description:
               "Create an isolated Bridge-managed Git worktree (requires sandbox='workspace-write').",
           },
+          session_id: {
+            type: "string",
+            description:
+              "Existing Codex session/thread ID to resume via `codex exec resume` (sandbox enforced via `-c sandbox_mode`, serialized via SQLite Fencing lease).",
+          },
           ephemeral: {
             type: "boolean",
-            description: "Run without persisting Codex session files (default: true).",
+            description:
+              "Run without persisting Codex session files (default: false so sessions can be resumed if a run times out or needs follow-up).",
           },
           skip_git_repo_check: {
             type: "boolean",
@@ -556,12 +680,19 @@ export const codexAdapter = {
             type: "boolean",
             description: "Allow child Codex to access agent-bridge MCP (default: false).",
           },
+          wait_sec: {
+            type: "integer",
+            minimum: 1,
+            maximum: 150,
+            description:
+              "Foreground wait window in seconds before seamlessly promoting to background (default: 110s).",
+          },
           timeout_sec: {
             type: "integer",
             minimum: 5,
             maximum: 1800,
             description:
-              "Timeout in seconds (sync calls capped at 150s; async job_submit supports up to 1800s).",
+              "Total worker execution timeout in seconds (default: 600s, max: 1800s).",
           },
         },
         additionalProperties: false,
@@ -571,7 +702,7 @@ export const codexAdapter = {
     {
       name: "codex_review",
       description:
-        "Run a read-only code review using local Codex CLI on a Git repository (sync <=150s; use job_submit for deep/large reviews). Supports uncommitted, base, or commit (mutually exclusive, strict Git ref validated) plus optional custom focus prompt.",
+        "Run a read-only code review using local Codex CLI on a Git repository (Wait-then-Promote supported). Supports uncommitted, base, or commit (mutually exclusive, strict Git ref validated) plus optional custom focus prompt.",
       annotations: { readOnlyHint: true, openWorldHint: false },
       supportsAsyncJob: true,
       inputSchema: {
@@ -590,11 +721,17 @@ export const codexAdapter = {
             enum: ["low", "medium", "high", "xhigh"],
             description: "Optional reasoning effort override.",
           },
+          wait_sec: {
+            type: "integer",
+            minimum: 1,
+            maximum: 150,
+            description: "Foreground wait window in seconds before seamlessly promoting to background.",
+          },
           timeout_sec: {
             type: "integer",
             minimum: 5,
             maximum: 1800,
-            description: "Timeout in seconds (sync capped at 150s; async up to 1800s).",
+            description: "Total worker timeout in seconds (default: 600s, max: 1800s).",
           },
         },
         additionalProperties: false,

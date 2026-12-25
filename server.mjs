@@ -10,7 +10,6 @@ import {
   getWorktreesDir,
   getLogMode,
   cleanupStaleTmpFiles,
-  pruneOldJobFiles,
   parsePositiveIntEnv,
 } from "./lib/paths.mjs";
 import { closeAllDbs } from "./lib/db.mjs";
@@ -19,6 +18,7 @@ import {
   getCallerInfo,
   getSandboxPolicyInfo,
   getWorktreesSummary,
+  assertCallGuard,
 } from "./core/execution.mjs";
 import { getDefaultRegistry } from "./adapters/index.mjs";
 import {
@@ -47,23 +47,33 @@ import {
 
 const SERVER_INFO = {
   name: "agent-bridge",
-  version: "1.7.1",
+  version: "1.7.2",
 };
 
 const MONITOR_APP_URI = "ui://agent-bridge/monitor.html";
 const MONITOR_APP_MIME = "text/html;profile=mcp-app";
 
-// P1-08: Negotiate MCP Apps UI support from `initialize.params.capabilities.extensions["io.modelcontextprotocol/ui"]`
-// (with explicit AGENT_BRIDGE_ENABLE_UI=1|0 env override) so non-UI hosts like Antigravity CLI never see app-only tools!
+// P1-08 + P2-R13: Negotiate MCP Apps UI support once during initial `initialize`
+// from `capabilities.extensions["io.modelcontextprotocol/ui"]` (verifying mimeTypes if present).
 let clientAdvertisedUiExtension = false;
+
+function matchesMcpAppMime(uiExt) {
+  if (!uiExt || typeof uiExt !== "object") return false;
+  if (Array.isArray(uiExt.mimeTypes) && uiExt.mimeTypes.length > 0) {
+    return uiExt.mimeTypes.some(
+      (m) => typeof m === "string" && m.toLowerCase().startsWith("text/html")
+    );
+  }
+  return true;
+}
 
 function detectClientUiExtension(initParams) {
   const exts = initParams?.capabilities?.extensions;
-  if (exts && typeof exts === "object" && exts["io.modelcontextprotocol/ui"]) {
+  if (exts && typeof exts === "object" && matchesMcpAppMime(exts["io.modelcontextprotocol/ui"])) {
     return true;
   }
   const exp = initParams?.capabilities?.experimental;
-  if (exp && typeof exp === "object" && exp["io.modelcontextprotocol/ui"]) {
+  if (exp && typeof exp === "object" && matchesMcpAppMime(exp["io.modelcontextprotocol/ui"])) {
     return true;
   }
   return false;
@@ -731,10 +741,12 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
   }
 
   // Unified Wait-then-Promote execution for async-capable adapter tools;
-  // P2-09: preserve direct sync execution for external plugins with supportsAsyncJob === false!
+  // P1-NEW-03 + P2-09: Sync-only external plugins (supportsAsyncJob === false) MUST still
+  // pass unified config-health, recursion-depth, and self-call guards before executing!
   const adapterEntry = registry.getToolEntry(name);
   if (adapterEntry) {
     if (adapterEntry.tool.supportsAsyncJob === false) {
+      assertCallGuard(adapterEntry.adapter.agentName);
       return await registry.dispatchTool(name, args, { signal });
     }
     return await runToolWithPromote(name, args, { signal, onProgress });
@@ -919,8 +931,11 @@ async function handleRequest(msg) {
           sendError(id, -32602, "Invalid params for initialize: expected object.");
           return;
         }
-        connectionState = "INITIALIZED";
-        clientAdvertisedUiExtension = detectClientUiExtension(params);
+        // P2-R13: Only lock UI extension capability on the first initialize handshake
+        if (connectionState === "NEW") {
+          connectionState = "INITIALIZED";
+          clientAdvertisedUiExtension = detectClientUiExtension(params);
+        }
         const requestedVersion = params?.protocolVersion;
         const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
           ? requestedVersion
@@ -1120,9 +1135,8 @@ async function gracefulShutdown(reason) {
   process.exit(0);
 }
 
-// Startup maintenance
+// Startup maintenance (P1-NEW-01: artifact GC is SQLite-driven via `agent-bridge gc`, never blind mtime prune!)
 cleanupStaleTmpFiles();
-pruneOldJobFiles(200);
 try {
   migrateLegacyJsonBoardToSqlite();
 } catch (err) {

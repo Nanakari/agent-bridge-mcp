@@ -85,15 +85,15 @@ export async function runClaudeCodeHeadless(params, runtimeOpts = {}) {
     params?.timeout_sec,
     Boolean(runtimeOpts.allowLongTimeout)
   );
+  const sanitizedParams = { ...params };
+  if (cleanSid) sanitizedParams.session_id = cleanSid;
+  else delete sanitizedParams.session_id;
   return await withCrossProcessSessionLock(
     "claude-code",
     cleanSid,
     runtimeOpts.signal || null,
     ({ signal }) =>
-      runClaudeCodeImpl(
-        { ...params, ...(cleanSid ? { session_id: cleanSid } : {}) },
-        { ...runtimeOpts, signal, deadlineMs }
-      ),
+      runClaudeCodeImpl(sanitizedParams, { ...runtimeOpts, signal, deadlineMs }),
     { deadlineMs }
   );
 }

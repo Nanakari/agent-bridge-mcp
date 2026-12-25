@@ -9,12 +9,20 @@ const ACTIVE_STATUSES = new Set(["queued", "running", "cancelling", "cancel_fail
 const MAX_CACHED_JOBS = 20;
 const TOGGLE_AUX_PANE_RESULT_SCHEMA = z.object({ isError: z.boolean().optional() }).passthrough();
 
-function lruSet(map, key, val, max = MAX_CACHED_JOBS) {
+function lruSet(map, key, val, max = MAX_CACHED_JOBS, onEvict = null) {
   if (map.has(key)) map.delete(key);
   map.set(key, val);
   while (map.size > max) {
     const oldest = map.keys().next().value;
     map.delete(oldest);
+    if (onEvict) onEvict(oldest);
+  }
+}
+
+function evictExpandedForJob(jobId) {
+  const prefix = `${jobId}:`;
+  for (const k of state.expandedEvents) {
+    if (k.startsWith(prefix)) state.expandedEvents.delete(k);
   }
 }
 
@@ -55,7 +63,7 @@ const state = {
   deferredRender: false,
 };
 
-const app = new App({ name: "Agent Bridge Monitor", version: "1.7.1" }, {});
+const app = new App({ name: "Agent Bridge Monitor", version: "1.7.2" }, {});
 
 function esc(s) {
   return String(s ?? "")
@@ -194,7 +202,7 @@ function applySnapshot(snap) {
         }
       }
     }
-    lruSet(state.eventsByJob, jid, merged);
+    lruSet(state.eventsByJob, jid, merged, MAX_CACHED_JOBS, evictExpandedForJob);
     lruSet(state.nextSeqByJob, jid, Number(snap.events.nextSeq || 0));
   }
 
@@ -241,22 +249,26 @@ async function callServer(name, args) {
 
 async function pollOnce(opts = {}) {
   const { forceResult = false, forceDiff = false, resultOffset = 0 } = opts;
+  const targetJobId = opts.jobId ?? state.selectedJobId;
   if (!state.connected) return;
-  // P2-06: Never drop user-triggered refresh/tab/load-more polls while a poll is in flight
+  // P2-R02: Bind pendingPoll to targetJobId so switching jobs never leaks previous job's offset!
   if (state.polling) {
     if (forceResult || forceDiff || resultOffset > 0) {
+      const sameJob = state.pendingPoll && state.pendingPoll.jobId === targetJobId;
       state.pendingPoll = {
-        forceResult: Boolean(state.pendingPoll?.forceResult || forceResult),
-        forceDiff: Boolean(state.pendingPoll?.forceDiff || forceDiff),
-        resultOffset: resultOffset > 0 ? resultOffset : state.pendingPoll?.resultOffset || 0,
+        jobId: targetJobId,
+        forceResult: Boolean((sameJob ? state.pendingPoll.forceResult : false) || forceResult),
+        forceDiff: Boolean((sameJob ? state.pendingPoll.forceDiff : false) || forceDiff),
+        resultOffset:
+          resultOffset > 0 ? resultOffset : sameJob ? state.pendingPoll.resultOffset : 0,
       };
     }
     return;
   }
   state.polling = true;
   try {
-    const jid = state.selectedJobId;
-    const job = getSelectedJob();
+    const jid = targetJobId;
+    const job = jid ? state.jobs.find((j) => j.jobId === jid) || null : null;
     const afterSeq = jid ? state.nextSeqByJob.get(jid) || 0 : 0;
     const needResult =
       Boolean(jid) &&
@@ -290,7 +302,12 @@ async function pollOnce(opts = {}) {
     if (state.pendingPoll) {
       const next = state.pendingPoll;
       state.pendingPoll = null;
-      pollOnce(next);
+      // Only honor queued pagination if user is still on that same job
+      if (!next.jobId || next.jobId === state.selectedJobId) {
+        pollOnce(next);
+      } else {
+        pollOnce({ jobId: state.selectedJobId, forceResult: state.tab === "output", forceDiff: state.tab === "diff" });
+      }
     } else {
       schedulePoll();
     }
@@ -462,16 +479,30 @@ function renderOutput(job) {
     parts.push(`<div class="empty">${ACTIVE_STATUSES.has(job.status) ? "任务运行中，完成后将显示完整产出结果…" : "正在加载产出结果…"}</div>`);
     return parts.join("");
   }
+  // P2-R03: Surface nested result integrity / missing / expired errors explicitly!
+  if (res.ok === false || res.digestMismatch || res.resultMissing || res.resultExpired) {
+    const reason = res.digestMismatch
+      ? "结果文件 SHA-256 校验失败（文件可能已被篡改）"
+      : res.resultExpired
+        ? "结果文件已由 GC 过期清理"
+        : res.resultMissing
+          ? "已提交的结果文件在磁盘上缺失"
+          : res.error || "读取结果失败";
+    parts.push(`<div class="error-banner"><strong>结果读取异常：</strong>\n${esc(reason)}${res.error && res.error !== reason ? `\n${esc(res.error)}` : ""}</div>`);
+    return parts.join("");
+  }
   if (!res.resultCommitted) {
     parts.push(`<div class="empty">${ACTIVE_STATUSES.has(job.status) ? "任务仍在运行中，可在「执行过程」实时查看步骤。" : "该任务未提交结果文件。"}</div>`);
     return parts.join("");
   }
   const content = res.content || "(空输出)";
+  const loadedChars = content.length;
+  const totalChars = Number(res.totalChars || loadedChars);
   parts.push(`
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-      <span class="brand-sub">共 ${Number(res.totalChars || 0).toLocaleString()} 字符</span>
+      <span class="brand-sub">共 ${totalChars.toLocaleString()} 字符${res.hasMore ? `（当前已加载 ${loadedChars.toLocaleString()}）` : ""}${res.legacyUnverified ? " · 历史未校验" : ""}</span>
       <div style="display:flex;gap:6px;">
-        <button class="btn" data-copy-output="1">复制结果</button>
+        <button class="btn" data-copy-output="1">${res.hasMore ? "复制已加载部分" : "复制结果"}</button>
         ${res.hasMore ? `<button class="btn btn-primary" data-load-more="${Number(res.nextOffset || 0)}">加载更多</button>` : ""}
       </div>
     </div>
@@ -778,20 +809,30 @@ function bindEvents() {
 
   const copySid = document.querySelector("[data-copy-sid]");
   if (copySid) {
-    copySid.addEventListener("click", () => {
-      navigator.clipboard?.writeText(copySid.dataset.copySid).catch(() => {});
-      showToast("已复制 Session ID");
+    copySid.addEventListener("click", async () => {
+      try {
+        if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable");
+        await navigator.clipboard.writeText(copySid.dataset.copySid);
+        showToast("已复制 Session ID");
+      } catch {
+        showToast("复制失败：当前环境限制访问剪贴板");
+      }
     });
   }
 
   const copyOut = document.querySelector("[data-copy-output]");
   if (copyOut) {
-    copyOut.addEventListener("click", () => {
+    copyOut.addEventListener("click", async () => {
       const j = getSelectedJob();
       const res = j ? state.resultByJob.get(j.jobId) : null;
       if (res?.content) {
-        navigator.clipboard?.writeText(res.content).catch(() => {});
-        showToast("已复制产出结果");
+        try {
+          if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable");
+          await navigator.clipboard.writeText(res.content);
+          showToast(res.hasMore ? "已复制当前已加载分页内容" : "已复制完整产出结果");
+        } catch {
+          showToast("复制失败：当前环境限制访问剪贴板");
+        }
       }
     });
   }

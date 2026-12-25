@@ -14,7 +14,7 @@ import {
 } from "../lib/paths.mjs";
 import { inspectDbReadOnly, closeAllDbs } from "../lib/db.mjs";
 import { getBoardSummary } from "../lib/board.mjs";
-import { getJobsSummary } from "../lib/jobs.mjs";
+import { getJobsSummary, gcOldJobArtifacts } from "../lib/jobs.mjs";
 import { getSandboxPolicyInfo, getWorktreesSummary } from "../core/execution.mjs";
 import { loadBridgeConfig, getAdapterConfig, saveBridgeConfig } from "../core/config.mjs";
 import { validateAdapterContract } from "../core/registry.mjs";
@@ -34,6 +34,10 @@ function parseFlags(argv) {
     else if (a === "--reprobe") flags.reprobe = true;
     else if (a === "--config" && argv[i + 1]) {
       flags.config = argv[++i];
+    } else if (a === "--keep" && argv[i + 1]) {
+      flags.keep = Number(argv[++i]);
+    } else if (a === "--min-age-hours" && argv[i + 1]) {
+      flags.minAgeHours = Number(argv[++i]);
     } else if (a === "-h" || a === "--help") {
       flags.help = true;
     } else {
@@ -44,7 +48,7 @@ function parseFlags(argv) {
 }
 
 function printHelp() {
-  console.log(`Agent Bridge CLI v1.7.1 — Local-first Multi-Agent MCP Runtime
+  console.log(`Agent Bridge CLI v1.7.2 — Local-first Multi-Agent MCP Runtime
 
 Usage:
   agent-bridge init [--dry-run] [--write-clients] [--no-network] [--reprobe] [--config <path>] [--json]
@@ -129,7 +133,7 @@ function writeAtomicWithBackup(filePath, content) {
   return backupPath;
 }
 
-export function patchJsonMcpClient(filePath, caller, dryRun) {
+export function patchJsonMcpClient(filePath, caller, dryRun, extraEnv = {}) {
   const existed = fs.existsSync(filePath);
   let data = { mcpServers: {} };
   if (existed) {
@@ -166,6 +170,7 @@ export function patchJsonMcpClient(filePath, caller, dryRun) {
     env: {
       AGENT_BRIDGE_MAX_DEPTH: "2",
       ...prevEnv,
+      ...extraEnv,
       BRIDGE_CALLER: caller,
     },
   };
@@ -177,7 +182,7 @@ export function patchJsonMcpClient(filePath, caller, dryRun) {
   return { path: filePath, action: existed ? "updated" : "created", backupPath };
 }
 
-export function patchCodexToml(filePath, enabledToolNames, dryRun) {
+export function patchCodexToml(filePath, enabledToolNames, dryRun, extraEnv = {}) {
   if (!fs.existsSync(filePath)) {
     return { path: filePath, action: "skipped_not_found" };
   }
@@ -200,6 +205,9 @@ export function patchCodexToml(filePath, enabledToolNames, dryRun) {
     "[mcp_servers.agent-bridge.env]",
     'BRIDGE_CALLER = "codex"',
     'AGENT_BRIDGE_MAX_DEPTH = "2"',
+    ...Object.entries(extraEnv)
+      .filter(([k, v]) => /^[A-Z0-9_]+$/.test(k) && v !== undefined && v !== null)
+      .map(([k, v]) => `${k} = ${JSON.stringify(String(v))}`),
   ];
   for (const t of enabledToolNames) {
     if (t === "codex_run" || t === "codex_review") continue;
@@ -286,8 +294,9 @@ async function cmdInit(flags) {
   const clientActions = [];
   if (flags.writeClients) {
     const home = os.homedir();
+    const clientExtraEnv = flags.config ? { AGENT_BRIDGE_CONFIG_PATH: targetConfigPath } : {};
     const agyCfg = path.join(home, ".gemini", "config", "mcp_config.json");
-    clientActions.push(patchJsonMcpClient(agyCfg, "antigravity", Boolean(flags.dryRun)));
+    clientActions.push(patchJsonMcpClient(agyCfg, "antigravity", Boolean(flags.dryRun), clientExtraEnv));
 
     const codexHome = process.env.CODEX_HOME
       ? path.resolve(process.env.CODEX_HOME)
@@ -307,11 +316,11 @@ async function cmdInit(flags) {
       "board_update",
       ...probed.filter((p) => adaptersSection[p.id]?.enabled && p.probe?.ok).flatMap((p) => p.tools),
     ];
-    clientActions.push(patchCodexToml(codexCfg, enabledTools, Boolean(flags.dryRun)));
+    clientActions.push(patchCodexToml(codexCfg, enabledTools, Boolean(flags.dryRun), clientExtraEnv));
 
     const claudeCfg = path.join(home, ".claude.json");
     if (fs.existsSync(claudeCfg)) {
-      clientActions.push(patchJsonMcpClient(claudeCfg, "claude", Boolean(flags.dryRun)));
+      clientActions.push(patchJsonMcpClient(claudeCfg, "claude", Boolean(flags.dryRun), clientExtraEnv));
     }
   }
 
@@ -489,7 +498,7 @@ async function cmdDoctor(flags) {
   if (flags.json) {
     console.log(JSON.stringify(report, null, 2));
   } else {
-    console.log(`Agent Bridge v1.7.1 Doctor (${process.platform} / Node ${process.version})\n`);
+    console.log(`Agent Bridge v1.7.2 Doctor (${process.platform} / Node ${process.version})\n`);
     for (const c of checks) {
       const tag = c.status === "ok" ? "[OK]  " : c.status === "warn" ? "[WARN]" : "[FAIL]";
       console.log(`  ${tag} ${c.name.padEnd(26)} ${c.detail}`);
@@ -556,7 +565,7 @@ async function cmdAdapters(subcmd, flags) {
 async function cmdStatus(flags) {
   const registry = await createDefaultRegistry({ configPath: flags.config || null });
   const summary = {
-    version: "1.7.1",
+    version: "1.7.2",
     dataDir: getDataDir(),
     dbPath: getDbPath(),
     configPath: flags.config ? path.resolve(flags.config) : getConfigPath(),
@@ -593,6 +602,28 @@ async function cmdStatus(flags) {
   }
 }
 
+async function cmdGc(flags) {
+  const report = gcOldJobArtifacts({
+    keepRecent: Number.isFinite(flags.keep) ? flags.keep : 200,
+    minAgeHours: Number.isFinite(flags.minAgeHours) ? flags.minAgeHours : 24,
+    dryRun: Boolean(flags.dryRun),
+  });
+  closeAllDbs();
+  if (flags.json) {
+    console.log(JSON.stringify(report, null, 2));
+    return;
+  }
+  if (report.dryRun) {
+    console.log(
+      `[DRY-RUN] GC would expire ${report.eligibleCount} terminal job(s) (keepRecent=${report.keepRecent}, minAgeHours=${report.minAgeHours}).`
+    );
+  } else {
+    console.log(
+      `[OK] GC expired ${report.expiredCount} terminal job(s) and removed ${report.deletedFiles} artifact file(s).`
+    );
+  }
+}
+
 async function main() {
   const flags = parseFlags(process.argv.slice(2));
   const [cmd, sub] = flags._;
@@ -611,6 +642,9 @@ async function main() {
       break;
     case "adapters":
       await cmdAdapters(sub || "list", flags);
+      break;
+    case "gc":
+      await cmdGc(flags);
       break;
     case "status":
       await cmdStatus(flags);

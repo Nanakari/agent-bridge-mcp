@@ -163,15 +163,15 @@ export async function runDshHeadless(params, runtimeOpts = {}) {
     params?.timeout_sec,
     Boolean(runtimeOpts.allowLongTimeout)
   );
+  const sanitizedParams = { ...params };
+  if (cleanSid) sanitizedParams.session_id = cleanSid;
+  else delete sanitizedParams.session_id;
   return await withCrossProcessSessionLock(
     "dsh",
     cleanSid,
     runtimeOpts.signal || null,
     ({ signal }) =>
-      runDshHeadlessImpl(
-        { ...params, ...(cleanSid ? { session_id: cleanSid } : {}) },
-        { ...runtimeOpts, signal, deadlineMs }
-      ),
+      runDshHeadlessImpl(sanitizedParams, { ...runtimeOpts, signal, deadlineMs }),
     { deadlineMs }
   );
 }

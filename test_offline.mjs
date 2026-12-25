@@ -232,9 +232,9 @@ async function main() {
   let gitRepo = null;
 
   try {
-    console.log("1. [AB-015 / v1.7.1] Testing Node engine, MCP connection state machine, tools, agent_list & protocol error codes...");
+    console.log("1. [AB-015 / v1.7.2] Testing Node engine, MCP connection state machine, tools, agent_list & protocol error codes...");
     const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
-    assert.equal(pkg.version, "1.7.1");
+    assert.equal(pkg.version, "1.7.2");
     assert.equal(pkg.engines.node, ">=24.0.0");
 
     const client = new McpTestClient({
@@ -253,9 +253,9 @@ async function main() {
       const initRes = await client.request("initialize", {
         protocolVersion: "2025-06-18",
         capabilities: {},
-        clientInfo: { name: "offline-suite", version: "1.7.1" },
+        clientInfo: { name: "offline-suite", version: "1.7.2" },
       });
-      assert.equal(initRes.serverInfo.version, "1.7.1");
+      assert.equal(initRes.serverInfo.version, "1.7.2");
       client.notify("notifications/initialized", {});
 
       // P1-08: Without `io.modelcontextprotocol/ui` extension, even BRIDGE_CALLER=antigravity (CLI) gets 19 tools (no UI/app-only tools!)
@@ -1215,10 +1215,10 @@ export default {
     assert.equal(verifyRes.results.length, 5);
 
     const statusCli = runCli(["status", "--json"]);
-    assert.equal(statusCli.version, "1.7.1");
+    assert.equal(statusCli.version, "1.7.2");
     console.log("   [v1.6.3] CLI hardening, PluginManifest, Fail-Closed config & Invariants I1-I7 OK.");
 
-    console.log("11. [v1.7.1] Testing Wait-then-Promote, live events.jsonl, Codex --json & safe resume, P1/P2 fixes & MCP App Monitor...");
+    console.log("11. [v1.7.2] Testing Wait-then-Promote, live events.jsonl, Codex --json & safe resume, P1/P2 fixes & MCP App Monitor...");
     const fakeCodexScript = path.join(tmpRoot, "fake-codex-mock.mjs");
     fs.writeFileSync(
       fakeCodexScript,
@@ -1276,6 +1276,13 @@ if (hasJson) {
     },
   });
   emit({ type: "item.started", item: { id: "it_c", type: "command_execution", command: "git status", status: "in_progress" } });
+}
+
+if (mode === "error_only_exit0" && !isResume) {
+  if (hasJson) {
+    emit({ type: "error", message: "Stream error without turn.completed" });
+  }
+  process.exit(0);
 }
 
 if (mode === "turn_failed" && !isResume) {
@@ -1607,10 +1614,162 @@ export default {
     } finally {
       timeoutClient.close();
     }
-    console.log("   [v1.7.1] Wait-then-Promote, events.jsonl, Codex --json/resume, P1-01..P1-08, P2 fixes & MCP App Monitor OK.");
+    console.log("   [v1.7.2] Wait-then-Promote, events.jsonl, Codex --json/resume, P1-01..P1-08, P2 fixes & MCP App Monitor OK.");
+
+    console.log("12. [v1.7.2] Testing P0 PID cache kill safety (I8), SQLite GC (I9), Worktree resume guard (I10), atomic session key (I11), JSON redaction & sync plugin guard...");
+    const { queryProcessIdentity, clearProcessIdentityCache } = await import("./lib/proc.mjs");
+    const { gcOldJobArtifacts, resumeJobSession, getJobEventsFilePath } = await import("./lib/jobs.mjs");
+
+    // I8 (P0-NEW-01): Warming PID cache MUST NOT fool safeKillVerifiedProcessTree on PID reuse!
+    clearProcessIdentityCache();
+    const realSelfIdentity = await queryProcessIdentity(process.pid, { useCache: true });
+    assert.ok(realSelfIdentity, "Expected real identity for current node process");
+    let misKillCalled = false;
+    const reuseKillRes = await safeKillVerifiedProcessTree(process.pid, "node|1010101010101", {
+      isAliveFn: () => true,
+      killTreeFn: async () => {
+        misKillCalled = true;
+        return true;
+      },
+    });
+    assert.equal(misKillCalled, false, "P0-NEW-01: safeKillVerifiedProcessTree MUST NEVER kill reused PID!");
+    assert.equal(reuseKillRes.status, "pid_reused_skipped");
+
+    // P1-REM-03: JSON-aware redaction covers short passwords, spaces, commas, nested credentials, while sparing token_count
+    assert.doesNotMatch(redactSecrets('{"password":"abc"}'), /"abc"/);
+    assert.doesNotMatch(redactSecrets('{"password":"alpha beta222"}'), /beta222/);
+    assert.doesNotMatch(redactSecrets('{"password":"a,b,c,d"}'), /a,b,c,d/);
+    const credCheck = redactDeep({ credentials: { value: "dummy" }, token_count: 123456 });
+    assert.equal(credCheck.credentials, "[REDACTED]");
+    assert.equal(credCheck.token_count, 123456);
+
+    // P2-R01: Codex error-only JSON stream with exit 0 MUST fail!
+    const errOnlyClient = new McpTestClient({
+      AGENT_BRIDGE_DATA_DIR: tmpDataDir,
+      BRIDGE_CALLER: "antigravity",
+      AGENT_BRIDGE_CODEX_JS: fakeCodexScript,
+      FAKE_CODEX_MODE: "error_only_exit0",
+    });
+    try {
+      await errOnlyClient.request("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "err-only-test", version: "1.7.2" },
+      });
+      const eoRes = await errOnlyClient.callTool("codex_run", {
+        prompt: "ERR_ONLY",
+        cwd: tmpRoot,
+        sandbox: "read-only",
+      });
+      assert.equal(eoRes.isError, true);
+      assert.equal(eoRes.json.ok, false);
+    } finally {
+      errOnlyClient.close();
+    }
+
+    // P1-NEW-03: Sync-only plugin MUST be blocked when bridge config is corrupt (Fail-Closed)!
+    const syncCorruptClient = new McpTestClient({
+      AGENT_BRIDGE_DATA_DIR: tmpDataDir,
+      AGENT_BRIDGE_CONFIG_PATH: corruptCfgPath,
+      AGENT_BRIDGE_EXTRA_ADAPTERS: syncOnlyPlugin,
+    });
+    try {
+      await syncCorruptClient.request("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "sync-corrupt-test", version: "1.7.2" },
+      });
+      // When config is corrupt, pluginAdapters are disabled OR tool call fails closed
+      const scTools = await syncCorruptClient.request("tools/list", {});
+      if (scTools.tools.some((t) => t.name === "sync_ping")) {
+        const scRes = await syncCorruptClient.callTool("sync_ping", { msg: "BLOCK" });
+        assert.equal(scRes.isError, true);
+        assert.match(scRes.text, /CONFIG_CORRUPT/);
+      }
+    } finally {
+      syncCorruptClient.close();
+    }
+
+    // I10 (P1-NEW-02): Worktree job crashed before meta_json -> resumeJobSession MUST refuse main repo fallback!
+    const wtCrashJobId = "job-20261225-cc0011223344";
+    const nowIso12 = new Date().toISOString();
+    runInTransaction((db) => {
+      db.prepare(`
+        INSERT INTO jobs (
+          job_id, revision, cancel_epoch, target, status, caller, depth,
+          params_summary_json, progress_json, meta_json, result_state, created_at, updated_at, finished_at
+        ) VALUES (?, 1, 0, 'codex_run', 'interrupted', 'antigravity', 0, ?, ?, '{}', 'none', ?, ?, ?)
+      `).run(
+        wtCrashJobId,
+        JSON.stringify({ cwd: gitRepo, sandbox: "workspace-write", worktree: true, ephemeral: false }),
+        JSON.stringify({ sessionId: "wt-crash-sid-1", resumable: true, resumeTarget: "codex_run" }),
+        nowIso12,
+        nowIso12,
+        nowIso12
+      );
+    });
+    await assert.rejects(
+      () => resumeJobSession(wtCrashJobId),
+      /WORKTREE_MISSING/
+    );
+
+    // I11 (P1-REM-01): Database partial unique index idx_jobs_active_session prevents concurrent active session occupancy!
+    const activeSessJob1 = "job-20261225-dd0011223344";
+    const activeSessJob2 = "job-20261225-dd0011223345";
+    runInTransaction((db) => {
+      db.prepare(`
+        INSERT INTO jobs (
+          job_id, revision, cancel_epoch, target, status, caller, depth,
+          session_key, result_state, created_at, updated_at
+        ) VALUES (?, 1, 0, 'codex_run', 'running', 'antigravity', 0, 'codex:atomic-sid-1', 'none', ?, ?)
+      `).run(activeSessJob1, nowIso12, nowIso12);
+    });
+    assert.throws(() => {
+      runInTransaction((db) => {
+        db.prepare(`
+          INSERT INTO jobs (
+            job_id, revision, cancel_epoch, target, status, caller, depth,
+            session_key, result_state, created_at, updated_at
+          ) VALUES (?, 1, 0, 'codex_run', 'queued', 'antigravity', 0, 'codex:atomic-sid-1', 'none', ?, ?)
+        `).run(activeSessJob2, nowIso12, nowIso12);
+      });
+    }, /UNIQUE constraint failed/);
+
+    // P1-REM-04: Committed job without result_digest is explicitly flagged legacyUnverified
+    const legacyJobId = "job-20261225-ee0011223344";
+    const legacyResFile = getJobResultFilePath(legacyJobId);
+    fs.writeFileSync(legacyResFile, "LEGACY_OK", "utf8");
+    runInTransaction((db) => {
+      db.prepare(`
+        INSERT INTO jobs (
+          job_id, revision, cancel_epoch, target, status, caller, depth,
+          result_file, result_state, result_digest, total_chars, created_at, updated_at, finished_at
+        ) VALUES (?, 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, ?, 'committed', NULL, 9, ?, ?, ?)
+      `).run(legacyJobId, legacyResFile, "2020-01-01T00:00:00.000Z", "2020-01-01T00:00:00.000Z", "2020-01-01T00:00:00.000Z");
+    });
+    const legacyOut = await getJobResult(legacyJobId);
+    assert.equal(legacyOut.legacyUnverified, true);
+    assert.equal(legacyOut.content, "LEGACY_OK");
+
+    // I9 (P1-NEW-01): SQLite-driven GC preserves active jobs AND marks expired terminal jobs cleanly!
+    const activeEvFile = getJobEventsFilePath(activeSessJob1);
+    fs.writeFileSync(activeEvFile, '{"seq":1}\n', "utf8");
+    const gcDry = gcOldJobArtifacts({ keepRecent: 1, minAgeHours: 1, dryRun: true });
+    assert.equal(gcDry.eligibleJobIds.includes(activeSessJob1), false, "GC MUST NEVER target active jobs!");
+    assert.equal(gcDry.eligibleJobIds.includes(legacyJobId), true, "Old terminal job should be eligible for GC");
+
+    const gcReal = gcOldJobArtifacts({ keepRecent: 1, minAgeHours: 1, dryRun: false });
+    assert.ok(gcReal.expiredJobIds.includes(legacyJobId));
+    assert.equal(fs.existsSync(activeEvFile), true, "Active job events file MUST survive GC!");
+    assert.equal(fs.existsSync(legacyResFile), false, "Expired terminal job result file should be removed");
+    const expiredRead = await getJobResult(legacyJobId);
+    assert.equal(expiredRead.ok, false);
+    assert.equal(expiredRead.resultExpired, true);
+    assert.equal(expiredRead.content, "");
+    console.log("   [v1.7.2] I8 (PID cache), I9 (SQLite GC), I10 (Worktree resume), I11 (atomic session), I12 & JSON redaction OK.");
 
     closeAllDbs();
-    console.log("\nALL 11 OFFLINE DETERMINISTIC V1.7.1 SUITES (I1-I7 + FIX/REL/ENG + V1.7.1) PASSED!");
+    console.log("\nALL 12 OFFLINE DETERMINISTIC V1.7.2 SUITES (I1-I12 + FIX/REL/ENG + V1.7.2) PASSED!");
   } finally {
     for (const { repo, wt } of cleanupWorktrees) {
       spawnSync("git", ["worktree", "remove", "--force", wt], {

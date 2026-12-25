@@ -1,10 +1,10 @@
-# Agent Bridge MCP（本地优先插件化多智能体协作运行时 v1.7.1）
+# Agent Bridge MCP（本地优先插件化多智能体协作运行时 v1.7.2）
 
 本地零运行时外部依赖 MCP Server（Node.js 24+ ESM + 原生内置 `node:sqlite` WAL），采用**去中心化决策、单机共享事务状态 + 插件化 Adapter 架构 + 统一后台 Worker 执行层 + Antigravity 原生 MCP App 监视面板**，统一协调异构 AI 编程智能体与模型端点。
 
 > **定位说明**：本版本面向**可信本地开发环境**下的多智能体协作（单机 SQLite WAL + 本地 CLI/API 适配）。
 
-## 核心架构（v1.7.1）
+## 核心架构（v1.7.2）
 
 - **统一执行层与 Wait-then-Promote（`lib/jobs.mjs`、`lib/job_worker.mjs`、`server.mjs`）**：
   - 所有 Adapter 调用（无论直接调用 `codex_run`/`dsh_run`/`agy_run`/`claude_run`/`llm_run` 还是显式 `job_submit`）均在独立 detached Worker 中运行，同步与异步统一纳管；
@@ -13,7 +13,7 @@
 - **实时过程可见与 Antigravity MCP App 监视面板（`core/events.mjs`、`ui/`、`server.mjs`）**：
   - 统一事件流协议：Codex（`codex exec --json`）、DSH（`--json`）、Antigravity（`stream-json`）、Claude Code（`stream-json`）实时将思考过程（`reasoning`）、命令执行（`command`）、工具调用（`tool_call`/`tool_result`）、文件变更（`file_change`）与 Token 用量（`usage`）脱敏追加写入 `jobs/<jobId>.events.jsonl`，并节流同步至 SQLite `jobs.progress_json`；
   - 新增 `job_events(job_id, after_seq, limit)` 增量拉取过程事件，并支持 MCP 标准 `notifications/progress`；
-  - 面向 Antigravity（`BRIDGE_CALLER=antigravity`）暴露原生 MCP App 资源 `ui://agent-bridge/monitor.html` 与 `bridge_monitor`（`aux_pane` 侧边栏标签页 + `global` 入口），通过 `visibility: ["app"]` 内部工具零额外模型 Token 轮询展示**执行过程时间线、完整产出结果、Worktree Diff（点击文件直接在侧边栏打开）、一键取消与一键续聊**。非 Antigravity 客户端（Codex/DSH）自动隐藏 UI 工具。
+  - 面向支持 MCP Apps 扩展（`capabilities.extensions["io.modelcontextprotocol/ui"]`）的客户端暴露原生 MCP App 资源 `ui://agent-bridge/monitor.html` 与 `bridge_monitor`（`aux_pane` 侧边栏标签页 + `global` 入口），通过 `visibility: ["app"]` 内部工具零额外模型 Token 轮询展示**执行过程时间线、完整产出结果、Worktree Diff（点击文件直接在侧边栏打开）、一键取消与一键续聊**。无 UI 能力的客户端（Antigravity CLI / Codex / DSH）自动隐藏 UI 工具与资源。
 - **全链路会话续聊与超时保护（`adapters/codex.mjs`、`lib/jobs.mjs`）**：
   - `codex_run` 升级支持 `codex exec resume <session_id>`，默认 `ephemeral=false`，沙箱通过 `-c sandbox_mode="..."` 严格注入（不传入 resume 不支持的 `-s`/`-C`），工作目录通过进程 `cwd` 锁定，并受跨进程 SQLite Fencing 租约保护；
   - 所有流式 Adapter 在收到首个会话事件时即刻将 `sessionId` 持久化至 SQLite——即便任务因 `timeout_sec` 过短而超时，仍保留可续接的 `sessionId` 与 `resumeHint`，可在模型中传 `session_id` 或在监视面板点击「续聊此会话」直接接着跑。
@@ -21,8 +21,9 @@
   - 严格 Schema 校验 `bridge.config.json`，配置文件损坏时自动 Fail-Closed 拒绝执行型工具（保留 `bridge_status` / `doctor` 诊断）；
   - 文件策略与环境变量取最严格交集，客户端配置不会静默放大沙箱权限；
   - 默认 `AGENT_BRIDGE_LOG_MODE=metadata-only` 采用字段白名单，深层递归脱敏在超深时返回 `[REDACTED_MAX_DEPTH]`。
-- **SQLite Schema v4 闭环状态机与 7 条核心不变量（`lib/db.mjs`、`lib/jobs.mjs`、`lib/job_worker.mjs`）**：
-  - **I1–I7**：终态不回退、终态零 `pending` 通知、`cancel_failed` 持续占配额与幂等索引、单调递增 Fencing `generation`、SHA-256 结果校验、Worktree 正向干净证明。
+- **SQLite Schema v5 闭环状态机与 12 条核心不变量（`lib/db.mjs`、`lib/jobs.mjs`、`lib/job_worker.mjs`、`lib/proc.mjs`）**：
+  - **I1–I7**：终态不回退、终态零 `pending` 通知、`cancel_failed` 持续占配额与幂等索引、单调递增 Fencing `generation`、SHA-256 结果校验、Worktree 正向干净证明；
+  - **I8–I12（v1.7.2 新增）**：终止进程强制实时核验 PID 身份（禁止使用展示缓存）、SQLite 驱动安全 GC（永久保护活动任务并显式标记 `expired`）、Worktree 任务中断后续聊绝不静默回退主仓库、数据库部分唯一索引 `idx_jobs_active_session` 原子防同会话并发冲突、终态提交与 JSONL 最终事件严格一致。
 
 ## 常用命令
 
@@ -40,7 +41,10 @@ npm run doctor
 node bin/agent-bridge.mjs adapters list
 node bin/agent-bridge.mjs adapters verify
 
-# 离线确定性测试（11 个测试套件：I1-I7 + Wait-then-Promote + 事件流 + Codex resume + MCP App）
+# 安全清理旧终态任务产物（永久跳过活动任务，支持 --dry-run / --keep / --min-age-hours）
+node bin/agent-bridge.mjs gc --dry-run
+
+# 离线确定性测试（12 个测试套件：I1-I12 + Wait-then-Promote + 事件流 + Codex resume + MCP App）
 npm test
 
 # 真实三端端到端回归测试（需已登录 Codex / DSH / Antigravity）

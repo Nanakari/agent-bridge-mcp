@@ -200,6 +200,7 @@ async function runCodexExecImpl(
     lastAgentMessage: null,
     usage: null,
     errorMessage: null,
+    sawJsonEvent: false,
     turnFailed: false,
     sawTurnCompleted: false,
     plainLines: [],
@@ -221,6 +222,7 @@ async function runCodexExecImpl(
     if (line.startsWith("{")) {
       try {
         const evt = JSON.parse(line);
+        parsed.sawJsonEvent = true;
         emitAgentEvent(runtimeOpts, "codex", evt);
         if (evt.type === "thread.started" && evt.thread_id) {
           parsed.sessionId = String(evt.thread_id);
@@ -349,7 +351,17 @@ async function runCodexExecImpl(
       finalMessage = parsed.errorMessage;
     }
 
-    const ok = res.exitCode === 0 && !res.timedOut && !res.cancelled && !parsed.turnFailed;
+    // P2-R01: In JSONL mode, require clean completion:
+    // - fail if turn.failed occurred, OR
+    // - fail if an error event occurred without a subsequent turn.completed, OR
+    // - fail if JSONL stream emitted events but never reached turn.completed!
+    const jsonStreamClean =
+      !parsed.sawJsonEvent ||
+      (!parsed.turnFailed && parsed.sawTurnCompleted);
+    const ok = res.exitCode === 0 && !res.timedOut && !res.cancelled && jsonStreamClean;
+    if (!ok && !parsed.errorMessage && parsed.sawJsonEvent && !parsed.sawTurnCompleted && !res.timedOut && !res.cancelled) {
+      parsed.errorMessage = "Codex JSON stream ended before turn.completed.";
+    }
     const stderrMeta = parseCodexStderrMeta(res.stderrHead, res.stderrTail);
     const meta = {
       ...stderrMeta,

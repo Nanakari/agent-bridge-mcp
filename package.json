@@ -1,0 +1,21 @@
+{
+  "name": "agent-bridge-mcp",
+  "version": "1.6.3",
+  "private": true,
+  "type": "module",
+  "description": "Local-first plugin-based MCP coordination runtime for heterogeneous AI coding agents.",
+  "main": "server.mjs",
+  "bin": {
+    "agent-bridge": "./bin/agent-bridge.mjs"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "init": "node bin/agent-bridge.mjs init",
+    "doctor": "node bin/agent-bridge.mjs doctor",
+    "test": "node test_offline.mjs",
+    "test:live": "node test_bridge.mjs"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

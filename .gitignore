@@ -1,0 +1,13 @@
+data/
+logs/
+tmp/
+worktrees/
+jobs/
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+node_modules/
+ui/node_modules/
+.env
+.env.*

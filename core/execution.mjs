@@ -1,0 +1,1088 @@
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { StringDecoder } from "node:string_decoder";
+import { spawn } from "node:child_process";
+import {
+  getLogsDir,
+  getTmpDir,
+  getWorktreesDir,
+  getLogMode,
+  redactSecrets,
+  redactDeep,
+  pruneOldLogs,
+  parsePositiveIntEnv,
+} from "../lib/paths.mjs";
+import { getDb, runInTransaction } from "../lib/db.mjs";
+import { isPidAlive, killProcessTreeRaw } from "../lib/proc.mjs";
+import { loadBridgeConfig } from "./config.mjs";
+
+export const MAX_SYNC_TIMEOUT_SEC = parsePositiveIntEnv("AGENT_BRIDGE_SYNC_MAX_TIMEOUT_SEC", 150, {
+  min: 10,
+  max: 600,
+});
+export const MAX_JOB_TIMEOUT_SEC = 1800;
+export const DEFAULT_SYNC_TIMEOUT_SEC = Math.min(150, MAX_SYNC_TIMEOUT_SEC);
+export const DEFAULT_MAX_DEPTH = parsePositiveIntEnv("AGENT_BRIDGE_MAX_DEPTH", 2, {
+  min: 1,
+  max: 5,
+});
+
+export const MAX_STDOUT_BYTES = 8 * 1024 * 1024;
+export const MAX_NDJSON_LINE_BYTES = 2 * 1024 * 1024;
+export const MAX_DENIED_ACTIONS = 64;
+export const STDERR_HEAD_BYTES = 8 * 1024;
+export const STDERR_TAIL_BYTES = 64 * 1024;
+export const SESSION_LEASE_MS = 35_000;
+export const SESSION_WAIT_TIMEOUT_MS = 120_000;
+
+export function delay(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+export function getMaxInlineChars() {
+  return parsePositiveIntEnv("AGENT_BRIDGE_MAX_OUTPUT_CHARS", 24000, { min: 40, max: 200_000 });
+}
+
+export function getCallerInfo() {
+  const cfg = loadBridgeConfig();
+  const cfgMaxDepth = Number(cfg.policy?.maxDepth);
+  const effectiveMaxDepth =
+    process.env.AGENT_BRIDGE_MAX_DEPTH !== undefined
+      ? DEFAULT_MAX_DEPTH
+      : Number.isInteger(cfgMaxDepth) && cfgMaxDepth >= 1 && cfgMaxDepth <= 5
+        ? cfgMaxDepth
+        : DEFAULT_MAX_DEPTH;
+
+  const caller = (process.env.BRIDGE_CALLER || "unknown").trim() || "unknown";
+  const rawDepth = process.env.AGENT_BRIDGE_CALL_DEPTH;
+  let depth = 0;
+  if (rawDepth !== undefined && String(rawDepth).trim() !== "") {
+    const parsed = Number(rawDepth);
+    if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < 0) {
+      depth = effectiveMaxDepth;
+    } else {
+      depth = parsed;
+    }
+  }
+  return {
+    caller,
+    depth,
+    maxDepth: effectiveMaxDepth,
+  };
+}
+
+export function getSandboxPolicyInfo() {
+  const cfg = loadBridgeConfig();
+  const corruptConfig = Boolean(cfg._meta?.corruptConfig);
+  if (corruptConfig) {
+    return {
+      allowDangerous: false,
+      maxSandbox: "read-only",
+      invalidMaxSandboxConfig: true,
+      corruptConfig: true,
+      configError: cfg._meta?.loadError || "Corrupt bridge.config.json",
+      allowedRoots: [],
+    };
+  }
+
+  const validModes = new Set(["read-only", "workspace-write", "danger-full-access"]);
+  const rank = { "read-only": 0, "workspace-write": 1, "danger-full-access": 2 };
+
+  // Policy intersection (FIX-01 / AB16-002): env var can tighten a file policy, NEVER silently widen it!
+  const fileAllowDangerous = cfg._meta?.fileAllowDangerous;
+  const envAllowDangerous =
+    process.env.AGENT_BRIDGE_ALLOW_DANGEROUS !== undefined
+      ? process.env.AGENT_BRIDGE_ALLOW_DANGEROUS === "1"
+      : null;
+
+  let allowDangerous = false;
+  if (fileAllowDangerous === false) {
+    allowDangerous = false;
+  } else if (envAllowDangerous !== null) {
+    allowDangerous = envAllowDangerous;
+  } else if (fileAllowDangerous === true) {
+    allowDangerous = true;
+  }
+
+  const hasEnvMax = process.env.AGENT_BRIDGE_MAX_SANDBOX !== undefined;
+  const rawEnvMax = hasEnvMax ? process.env.AGENT_BRIDGE_MAX_SANDBOX.trim() : "";
+  const fileMax = cfg._meta?.fileMaxSandbox;
+
+  let maxSandbox;
+  let invalidMaxSandboxConfig = false;
+
+  if (hasEnvMax && rawEnvMax !== "" && !validModes.has(rawEnvMax)) {
+    maxSandbox = "read-only";
+    invalidMaxSandboxConfig = true;
+  } else {
+    const candidates = [];
+    if (fileMax && validModes.has(fileMax)) candidates.push(fileMax);
+    if (hasEnvMax && rawEnvMax !== "" && validModes.has(rawEnvMax)) candidates.push(rawEnvMax);
+    if (candidates.length === 0) {
+      maxSandbox = allowDangerous ? "danger-full-access" : "workspace-write";
+    } else {
+      // Take the most restrictive (lowest rank) policy across file and env
+      maxSandbox = candidates.reduce((a, b) => (rank[a] <= rank[b] ? a : b));
+    }
+  }
+
+  const envRoots = (process.env.AGENT_BRIDGE_ALLOWED_ROOTS || "")
+    .split(path.delimiter)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const cfgRoots = Array.isArray(cfg.policy?.allowedRoots)
+    ? cfg.policy.allowedRoots.map((s) => String(s).trim()).filter(Boolean)
+    : [];
+  const allowedRoots = envRoots.length > 0 ? envRoots : cfgRoots;
+
+  return {
+    allowDangerous,
+    maxSandbox,
+    invalidMaxSandboxConfig,
+    corruptConfig: false,
+    allowedRoots,
+  };
+}
+
+export function assertConfigHealthyForExecution() {
+  const cfg = loadBridgeConfig();
+  if (cfg._meta?.corruptConfig) {
+    throw new Error(
+      `CONFIG_CORRUPT: Refusing execution while bridge config "${cfg._meta.configPath}" is invalid (${cfg._meta.loadError}). Fix the config or run \`agent-bridge doctor\`.`
+    );
+  }
+}
+
+export function assertCallGuard(targetAgent) {
+  assertConfigHealthyForExecution();
+  const { caller, depth, maxDepth } = getCallerInfo();
+  if (depth >= maxDepth) {
+    throw new Error(
+      `Recursive agent call blocked: current AGENT_BRIDGE_CALL_DEPTH=${depth} reached limit (${maxDepth}). Finish the task directly or post a handoff to the shared board instead.`
+    );
+  }
+  if (caller === targetAgent) {
+    throw new Error(
+      `Self-call blocked: caller "${caller}" is not allowed to invoke "${targetAgent}" through agent-bridge.`
+    );
+  }
+}
+
+export function enforceSandboxPolicy(requestedSandbox) {
+  assertConfigHealthyForExecution();
+  const valid = ["read-only", "workspace-write", "danger-full-access"];
+  if (!valid.includes(requestedSandbox)) {
+    throw new Error(
+      `Invalid sandbox "${requestedSandbox}". Expected one of: ${valid.join(", ")}.`
+    );
+  }
+  const { allowDangerous, maxSandbox, invalidMaxSandboxConfig } = getSandboxPolicyInfo();
+  if (requestedSandbox === "danger-full-access" && !allowDangerous) {
+    throw new Error(
+      `Sandbox "danger-full-access" is disabled by Bridge policy. Use "read-only" or "workspace-write" (or set AGENT_BRIDGE_ALLOW_DANGEROUS=1 explicitly).`
+    );
+  }
+  const rank = { "read-only": 0, "workspace-write": 1, "danger-full-access": 2 };
+  const maxRank = rank[maxSandbox] ?? 0;
+  if (rank[requestedSandbox] > maxRank) {
+    throw new Error(
+      `Requested sandbox "${requestedSandbox}" exceeds AGENT_BRIDGE_MAX_SANDBOX="${maxSandbox}"${
+        invalidMaxSandboxConfig ? " (invalid env fell back to read-only)" : ""
+      }.`
+    );
+  }
+  return requestedSandbox;
+}
+
+export function assertPathWithinAllowedRoots(realTarget, label = "Working directory") {
+  const { allowedRoots } = getSandboxPolicyInfo();
+  if (allowedRoots.length === 0) return;
+  const caseInsensitive = process.platform === "win32";
+  const allowed = allowedRoots.some((root) => {
+    try {
+      const resolvedRoot = fs.realpathSync.native(path.resolve(root));
+      const normRoot = caseInsensitive ? resolvedRoot.toLowerCase() : resolvedRoot;
+      const normTarget = caseInsensitive ? realTarget.toLowerCase() : realTarget;
+      return normTarget === normRoot || normTarget.startsWith(normRoot + path.sep);
+    } catch {
+      return false;
+    }
+  });
+  if (!allowed) {
+    throw new Error(`${label} "${realTarget}" is outside AGENT_BRIDGE_ALLOWED_ROOTS.`);
+  }
+}
+
+export function resolveWorkingDir(cwd) {
+  const raw = cwd ? path.resolve(String(cwd)) : process.cwd();
+  if (!fs.existsSync(raw) || !fs.statSync(raw).isDirectory()) {
+    throw new Error(`Working directory does not exist: ${raw}`);
+  }
+  const realTarget = fs.realpathSync.native(raw);
+  assertPathWithinAllowedRoots(realTarget, "Working directory");
+  return realTarget;
+}
+
+export function buildChildEnv(targetCaller, extra = {}) {
+  const { depth } = getCallerInfo();
+  return {
+    ...process.env,
+    BRIDGE_CALLER: targetCaller,
+    AGENT_BRIDGE_CALL_DEPTH: String(depth + 1),
+    ...extra,
+  };
+}
+
+export function computeDeadline(timeoutSec, allowLongTimeout = false) {
+  const maxTimeout = allowLongTimeout ? MAX_JOB_TIMEOUT_SEC : MAX_SYNC_TIMEOUT_SEC;
+  const fallbackSec = allowLongTimeout ? 600 : DEFAULT_SYNC_TIMEOUT_SEC;
+  const clampedTimeoutSec = Math.max(
+    5,
+    Math.min(maxTimeout, Number(timeoutSec) || fallbackSec)
+  );
+  return {
+    maxTimeout,
+    clampedTimeoutSec,
+    deadlineMs: Date.now() + clampedTimeoutSec * 1000,
+  };
+}
+
+export function findExecutableInPath(names) {
+  const pathEnv = process.env.PATH || process.env.Path || "";
+  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    for (const name of names) {
+      const candidate = path.join(dir, name);
+      try {
+        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+          return candidate;
+        }
+      } catch {}
+    }
+  }
+  return null;
+}
+
+class ByteTailBuffer {
+  constructor(maxBytes) {
+    this.maxBytes = maxBytes;
+    this.chunks = [];
+    this.totalBytes = 0;
+  }
+  push(buf) {
+    if (!buf || buf.length === 0) return;
+    this.chunks.push(buf);
+    this.totalBytes += buf.length;
+    while (this.totalBytes > this.maxBytes && this.chunks.length > 1) {
+      const removed = this.chunks.shift();
+      this.totalBytes -= removed.length;
+    }
+    if (this.totalBytes > this.maxBytes && this.chunks.length === 1) {
+      this.chunks[0] = this.chunks[0].subarray(this.chunks[0].length - this.maxBytes);
+      this.totalBytes = this.chunks[0].length;
+    }
+  }
+  toString() {
+    if (this.chunks.length === 0) return "";
+    return Buffer.concat(this.chunks, this.totalBytes).toString("utf8");
+  }
+}
+
+class ByteHeadBuffer {
+  constructor(maxBytes) {
+    this.maxBytes = maxBytes;
+    this.chunks = [];
+    this.totalBytes = 0;
+    this.overflow = false;
+  }
+  push(buf) {
+    if (!buf || buf.length === 0) return;
+    if (this.totalBytes >= this.maxBytes) {
+      this.overflow = true;
+      return;
+    }
+    const remaining = this.maxBytes - this.totalBytes;
+    if (buf.length <= remaining) {
+      this.chunks.push(buf);
+      this.totalBytes += buf.length;
+    } else {
+      this.chunks.push(buf.subarray(0, remaining));
+      this.totalBytes += remaining;
+      this.overflow = true;
+    }
+  }
+  toString() {
+    if (this.chunks.length === 0) return "";
+    return Buffer.concat(this.chunks, this.totalBytes).toString("utf8");
+  }
+}
+
+export function runSubprocess({
+  command,
+  args,
+  cwd,
+  env,
+  stdinText = null,
+  timeoutSec = DEFAULT_SYNC_TIMEOUT_SEC,
+  maxTimeoutSec = MAX_SYNC_TIMEOUT_SEC,
+  deadlineMs = null,
+  signal = null,
+  onSpawn = null,
+  onStdoutLine = null,
+}) {
+  let clampedTimeoutMs =
+    Math.max(5, Math.min(maxTimeoutSec, Number(timeoutSec) || DEFAULT_SYNC_TIMEOUT_SEC)) *
+    1000;
+  if (typeof deadlineMs === "number" && Number.isFinite(deadlineMs)) {
+    const remainingMs = deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      return Promise.resolve({
+        exitCode: -1,
+        timedOut: true,
+        cancelled: false,
+        stdoutOverflow: false,
+        durationMs: 0,
+        stdout: "",
+        stderrHead: "",
+        stderrTail: "Deadline exceeded before subprocess start.",
+      });
+    }
+    clampedTimeoutMs = Math.min(clampedTimeoutMs, remainingMs);
+  }
+
+  return new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve({
+        exitCode: -1,
+        timedOut: false,
+        cancelled: true,
+        stdoutOverflow: false,
+        durationMs: 0,
+        stdout: "",
+        stderrHead: "",
+        stderrTail: "Cancelled before start.",
+      });
+      return;
+    }
+
+    const start = Date.now();
+    const stdoutBuf = new ByteHeadBuffer(MAX_STDOUT_BYTES);
+    const stderrHeadBuf = new ByteHeadBuffer(STDERR_HEAD_BYTES);
+    const stderrTailBuf = new ByteTailBuffer(STDERR_TAIL_BYTES);
+    const stdoutDecoder = onStdoutLine ? new StringDecoder("utf8") : null;
+    let lineRemainder = "";
+    let lineRemainderBytes = 0;
+    let droppingOversizedLine = false;
+    let stdoutLineOverflow = false;
+    let timedOut = false;
+    let cancelled = false;
+    let settled = false;
+    let killTimer = null;
+
+    const child = spawn(command, args, {
+      cwd,
+      env,
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+
+    if (onSpawn && child.pid) {
+      try {
+        onSpawn(child.pid);
+      } catch {}
+    }
+
+    const finish = (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      if (onStdoutLine) {
+        const trailing = stdoutDecoder ? stdoutDecoder.end() : "";
+        if (trailing && !droppingOversizedLine) {
+          lineRemainder += trailing;
+        }
+        if (lineRemainder.trim() && !droppingOversizedLine) {
+          try {
+            onStdoutLine(lineRemainder);
+          } catch {}
+        }
+        lineRemainder = "";
+        lineRemainderBytes = 0;
+      }
+      resolve({
+        exitCode: code ?? -1,
+        timedOut,
+        cancelled,
+        stdoutOverflow: stdoutBuf.overflow || stdoutLineOverflow,
+        durationMs: Date.now() - start,
+        stdout: stdoutBuf.toString(),
+        stderrHead: stderrHeadBuf.toString(),
+        stderrTail: stderrTailBuf.toString(),
+      });
+    };
+
+    const terminate = async (reason) => {
+      if (reason === "timeout") timedOut = true;
+      if (reason === "cancel") cancelled = true;
+      await killProcessTreeRaw(child.pid);
+      if (!settled && !killTimer) {
+        killTimer = setTimeout(() => {
+          stderrTailBuf.push(
+            Buffer.from(`\n[agent-bridge] Forced settlement after ${reason} cleanup.`, "utf8")
+          );
+          finish(-1);
+        }, 2000);
+      }
+    };
+
+    const timer = setTimeout(() => {
+      terminate("timeout");
+    }, clampedTimeoutMs);
+
+    const onAbort = () => {
+      terminate("cancel");
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    child.stdin.on("error", () => {});
+    child.stdout.on("error", () => {});
+    child.stderr.on("error", () => {});
+
+    child.stdout.on("data", (buf) => {
+      if (onStdoutLine) {
+        const decoded = stdoutDecoder.write(buf);
+        const parts = decoded.split(/\r?\n/);
+        for (let i = 0; i < parts.length; i++) {
+          const piece = parts[i];
+          const isLineEnd = i < parts.length - 1;
+          if (!droppingOversizedLine) {
+            const pieceBytes = Buffer.byteLength(piece, "utf8");
+            if (lineRemainderBytes + pieceBytes > MAX_NDJSON_LINE_BYTES) {
+              stdoutLineOverflow = true;
+              droppingOversizedLine = true;
+              lineRemainder = "";
+              lineRemainderBytes = 0;
+            } else {
+              lineRemainder += piece;
+              lineRemainderBytes += pieceBytes;
+            }
+          }
+          if (isLineEnd) {
+            if (!droppingOversizedLine && lineRemainder.length > 0) {
+              try {
+                onStdoutLine(lineRemainder);
+              } catch {}
+            }
+            lineRemainder = "";
+            lineRemainderBytes = 0;
+            droppingOversizedLine = false;
+          }
+        }
+      } else {
+        stdoutBuf.push(buf);
+      }
+    });
+
+    child.stderr.on("data", (buf) => {
+      stderrHeadBuf.push(buf);
+      stderrTailBuf.push(buf);
+    });
+
+    child.on("error", (err) => {
+      stderrTailBuf.push(Buffer.from(`\nSpawn error: ${err.message}`, "utf8"));
+      finish(-1);
+    });
+
+    child.on("close", (code) => {
+      finish(code);
+    });
+
+    try {
+      if (stdinText !== null && stdinText !== undefined) {
+        child.stdin.write(stdinText, "utf8");
+      }
+      child.stdin.end();
+    } catch {}
+  });
+}
+
+export async function runGitAsync(args, cwd, { timeoutSec = 20, signal = null } = {}) {
+  return await runSubprocess({
+    command: "git",
+    args,
+    cwd,
+    env: process.env,
+    stdinText: null,
+    timeoutSec,
+    maxTimeoutSec: 60,
+    signal,
+  });
+}
+
+export async function inspectGitSummary(cwd, signal = null) {
+  const statusRes = await runGitAsync(["status", "--porcelain"], cwd, { signal });
+  if (statusRes.exitCode !== 0 || statusRes.timedOut || statusRes.cancelled) {
+    return null;
+  }
+  const staged = [];
+  const unstaged = [];
+  const untracked = [];
+  const uniqueFiles = new Set();
+  for (const rawLine of (statusRes.stdout || "").split(/\r?\n/)) {
+    const line = rawLine.trimEnd();
+    if (!line || line.length < 4) continue;
+    const x = line[0];
+    const y = line[1];
+    const file = line.slice(3);
+    uniqueFiles.add(file);
+    if (x === "?" && y === "?") {
+      untracked.push(file);
+    } else {
+      if (x !== " " && x !== "?") staged.push(`${x} ${file}`);
+      if (y !== " " && y !== "?") unstaged.push(`${y} ${file}`);
+    }
+  }
+  const diffStatRes = await runGitAsync(["diff", "HEAD", "--stat"], cwd, { signal });
+  const branchRes = await runGitAsync(["rev-parse", "--abbrev-ref", "HEAD"], cwd, { signal });
+  const headRes = await runGitAsync(["rev-parse", "HEAD"], cwd, { signal });
+  const changedFiles = [...staged, ...unstaged, ...untracked.map((f) => `?? ${f}`)];
+  return {
+    branch: branchRes.exitCode === 0 ? (branchRes.stdout || "").trim() : null,
+    headCommit: headRes.exitCode === 0 ? (headRes.stdout || "").trim() : null,
+    staged: staged.slice(0, 50),
+    unstaged: unstaged.slice(0, 50),
+    untracked: untracked.slice(0, 50),
+    changedFiles: changedFiles.slice(0, 50),
+    changedFileCount: uniqueFiles.size,
+    diffStat: diffStatRes.exitCode === 0 ? (diffStatRes.stdout || "").trim() : "",
+  };
+}
+
+export async function resolveStrictGitCommitRef(ref, workdir, label, signal = null) {
+  if (typeof ref !== "string" || !ref.trim()) {
+    throw new Error(`Invalid Git ${label}: must be a non-empty string.`);
+  }
+  const clean = ref.trim();
+  if (clean.startsWith("-") || !/^[A-Za-z0-9._/~^@{}+-]+$/.test(clean) || clean.includes("..")) {
+    throw new Error(
+      `Invalid Git ${label} "${clean}": must be a valid branch/tag/commit ref without flags or ranges.`
+    );
+  }
+  const check = await runGitAsync(["rev-parse", "--verify", "--quiet", `${clean}^{commit}`], workdir, {
+    signal,
+  });
+  if (check.exitCode !== 0) {
+    throw new Error(`Git ${label} "${clean}" did not resolve to a valid commit in "${workdir}".`);
+  }
+  const sha = (check.stdout || "").trim();
+  if (!/^[0-9a-f]{40}$/i.test(sha)) {
+    throw new Error(`Unexpected resolved SHA for ${label} "${clean}".`);
+  }
+  return { original: clean, sha };
+}
+
+export async function createManagedWorktree(repoDir, prefix, { signal = null, jobId = null } = {}) {
+  const topRes = await runGitAsync(["rev-parse", "--show-toplevel"], repoDir, { signal });
+  if (topRes.exitCode !== 0) {
+    throw new Error(
+      `worktree=true requires a Git repository, but "${repoDir}" is not inside one.`
+    );
+  }
+  const headRes = await runGitAsync(["rev-parse", "HEAD"], repoDir, { signal });
+  if (headRes.exitCode !== 0) {
+    throw new Error(`Failed to resolve HEAD commit for worktree creation.`);
+  }
+  const baseCommit = (headRes.stdout || "").trim();
+  const commonDirRes = await runGitAsync(["rev-parse", "--git-common-dir"], repoDir, { signal });
+  if (commonDirRes.exitCode !== 0 || !(commonDirRes.stdout || "").trim()) {
+    throw new Error(
+      `Failed to resolve Git common directory for "${repoDir}": ${(commonDirRes.stderrTail || "").trim()}`
+    );
+  }
+  const repoRoot = fs.realpathSync.native((topRes.stdout || "").trim());
+  assertPathWithinAllowedRoots(repoRoot, "Derived Git repository root");
+
+  const gitCommonDir = fs.realpathSync.native(
+    path.resolve(repoDir, (commonDirRes.stdout || "").trim())
+  );
+  assertPathWithinAllowedRoots(gitCommonDir, "Derived Git common dir");
+
+  const stamp = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
+  const rand = crypto.randomBytes(3).toString("hex");
+  const branch = `collab/${prefix}-${stamp}-${rand}`;
+  const wtBase = getWorktreesDir();
+  const wtPath = path.join(wtBase, `${prefix}-${stamp}-${rand}`);
+
+  const addRes = await runGitAsync(["worktree", "add", "-b", branch, wtPath, baseCommit], repoRoot, {
+    signal,
+  });
+  if (addRes.exitCode !== 0) {
+    throw new Error(
+      `Failed to create Git worktree: ${(addRes.stderrTail || addRes.stdout || "").trim()}`
+    );
+  }
+
+  const wt = {
+    path: wtPath,
+    branch,
+    repoRoot,
+    gitCommonDir,
+    baseCommit,
+    sharedGitCommonDir: true,
+  };
+
+  const now = new Date().toISOString();
+  const { caller } = getCallerInfo();
+  try {
+    runInTransaction((db) => {
+      db.prepare(`
+        INSERT OR REPLACE INTO worktrees
+          (path, branch, repo_root, base_commit, owner_job_id, owner_caller, status, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
+      `).run(wtPath, branch, repoRoot, baseCommit, jobId, caller, now, now);
+    });
+  } catch (dbErr) {
+    await safeCleanupEmptyWorktree(wt);
+    throw new Error(`Failed to register worktree in SQLite: ${dbErr?.message || String(dbErr)}`);
+  }
+
+  return wt;
+}
+
+export function updateWorktreeRecordStatus(wtPath, status) {
+  try {
+    runInTransaction((db) => {
+      db.prepare(`UPDATE worktrees SET status = ?, updated_at = ? WHERE path = ?`).run(
+        status,
+        new Date().toISOString(),
+        wtPath
+      );
+    });
+  } catch {}
+}
+
+export async function safeCleanupEmptyWorktree(
+  wt,
+  { inspectGitSummaryFn = inspectGitSummary, runGitFn = runGitAsync } = {}
+) {
+  if (!wt) return { cleaned: false, reason: "no_worktree" };
+  try {
+    const summary = await inspectGitSummaryFn(wt.path);
+    // Strict positive proof (FIX-06 / I7): HEAD AND branch MUST BOTH be resolved and verified!
+    if (!summary || !wt.baseCommit || !summary.headCommit || !summary.branch) {
+      updateWorktreeRecordStatus(wt.path, "cleanup_required");
+      return {
+        cleaned: false,
+        cleanupRequired: true,
+        reason: "clean_state_not_proven",
+        ...(summary ? { summary } : {}),
+      };
+    }
+
+    const hasNewCommits = summary.headCommit !== wt.baseCommit;
+    if (hasNewCommits || summary.changedFileCount > 0) {
+      updateWorktreeRecordStatus(wt.path, "preserved");
+      return {
+        cleaned: false,
+        preserved: true,
+        hasNewCommits,
+        summary,
+        reason: hasNewCommits ? "new_commits_preserved" : "working_tree_changes_preserved",
+      };
+    }
+
+    if (wt.branch && summary.branch !== wt.branch) {
+      updateWorktreeRecordStatus(wt.path, "cleanup_required");
+      return {
+        cleaned: false,
+        cleanupRequired: true,
+        summary,
+        reason: "branch_mismatch",
+      };
+    }
+
+    const rmRes = await runGitFn(["worktree", "remove", wt.path], wt.repoRoot);
+    if (rmRes.exitCode !== 0) {
+      updateWorktreeRecordStatus(wt.path, "cleanup_required");
+      return {
+        cleaned: false,
+        cleanupRequired: true,
+        reason: "worktree_remove_failed",
+        detail: (rmRes.stderrTail || "").trim(),
+      };
+    }
+
+    const brRes = await runGitFn(["branch", "-d", wt.branch], wt.repoRoot);
+    if (brRes.exitCode !== 0) {
+      updateWorktreeRecordStatus(wt.path, "cleanup_required");
+      return {
+        cleaned: false,
+        cleanupRequired: true,
+        reason: "branch_delete_failed",
+        detail: (brRes.stderrTail || "").trim(),
+      };
+    }
+
+    updateWorktreeRecordStatus(wt.path, "cleaned");
+    return { cleaned: true, branch: wt.branch };
+  } catch (err) {
+    updateWorktreeRecordStatus(wt.path, "cleanup_required");
+    return {
+      cleaned: false,
+      cleanupRequired: true,
+      reason: "exception",
+      detail: err?.message || String(err),
+    };
+  }
+}
+
+export async function finalizeWorktreeAfterRun(createdWorktree, ok) {
+  if (!createdWorktree) return undefined;
+  if (!ok) {
+    const cleanup = await safeCleanupEmptyWorktree(createdWorktree);
+    return cleanup.cleaned
+      ? { cleaned: true, branch: createdWorktree.branch }
+      : {
+          path: createdWorktree.path,
+          branch: createdWorktree.branch,
+          repoRoot: createdWorktree.repoRoot,
+          baseCommit: createdWorktree.baseCommit,
+          sharedGitCommonDir: true,
+          preserved: Boolean(cleanup.preserved),
+          cleanupRequired: Boolean(cleanup.cleanupRequired),
+          cleanupReason: cleanup.reason,
+          ...(cleanup.summary || (await inspectGitSummary(createdWorktree.path)) || {}),
+        };
+  }
+  updateWorktreeRecordStatus(createdWorktree.path, "preserved");
+  return {
+    path: createdWorktree.path,
+    branch: createdWorktree.branch,
+    repoRoot: createdWorktree.repoRoot,
+    baseCommit: createdWorktree.baseCommit,
+    sharedGitCommonDir: true,
+    ...((await inspectGitSummary(createdWorktree.path)) || {}),
+  };
+}
+
+export function getWorktreesSummary() {
+  try {
+    const db = getDb();
+    const rows = db.prepare(`SELECT status, COUNT(*) AS cnt FROM worktrees GROUP BY status`).all();
+    const counts = { active: 0, preserved: 0, cleaned: 0, cleanup_required: 0 };
+    let total = 0;
+    for (const r of rows) {
+      if (counts[r.status] !== undefined) counts[r.status] = Number(r.cnt);
+      total += Number(r.cnt);
+    }
+    return { total, counts };
+  } catch {
+    return { total: 0, counts: {} };
+  }
+}
+
+const SAFE_METADATA_LOG_KEYS = [
+  "timestamp",
+  "caller",
+  "depth",
+  "tool",
+  "ok",
+  "executionStatus",
+  "verificationStatus",
+  "exitCode",
+  "httpStatus",
+  "timedOut",
+  "cancelled",
+  "stdoutOverflow",
+  "durationMs",
+  "cwd",
+  "requestedSandbox",
+  "effectiveSandbox",
+  "isolation",
+  "provider",
+  "model",
+  "effort",
+  "mode",
+  "sessionId",
+  "status",
+  "sawFinal",
+  "numTurns",
+  "usage",
+  "tokensUsed",
+  "totalCostUsd",
+  "worktree",
+];
+
+export function writeCallLog(record) {
+  try {
+    const logsDir = getLogsDir();
+    const cfg = loadBridgeConfig();
+    const logMode = getLogMode(cfg.policy?.logMode);
+    const stamp = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
+    const rand = crypto.randomBytes(3).toString("hex");
+    const logFile = path.join(logsDir, `call-${stamp}-${record.tool}-${rand}.json`);
+    const { promptPreview, fullText, stderrTail } = record;
+
+    // Explicit field whitelist in default metadata-only mode (FIX-07 / AB16-015):
+    // NO stderrTail, NO promptPreview, NO fullText, NO raw endpoint URL!
+    const safeMeta = {};
+    for (const k of SAFE_METADATA_LOG_KEYS) {
+      if (record[k] !== undefined) {
+        safeMeta[k] = redactDeep(record[k]);
+      }
+    }
+
+    const payload = {
+      logMode,
+      ...safeMeta,
+      promptChars:
+        typeof record.promptChars === "number"
+          ? record.promptChars
+          : (promptPreview || "").length,
+      responseChars: (fullText || "").length,
+    };
+    if (logMode === "redacted-preview") {
+      payload.promptPreview = redactSecrets((promptPreview || "").slice(0, 240));
+      payload.responsePreview = redactSecrets((fullText || "").slice(0, 500));
+      payload.stderrTail = redactSecrets((stderrTail || "").slice(0, 500));
+    } else if (logMode === "full-debug") {
+      payload.promptPreview = redactSecrets(promptPreview || "");
+      payload.fullText = redactSecrets(fullText || "");
+      payload.stderrTail = redactSecrets(stderrTail || "");
+    }
+
+    fs.writeFileSync(logFile, JSON.stringify(payload, null, 2) + "\n", "utf8");
+
+    const auditLine = JSON.stringify(
+      redactDeep({
+        ts: record.timestamp,
+        caller: record.caller,
+        depth: record.depth,
+        tool: record.tool,
+        ok: record.ok,
+        exitCode: record.exitCode,
+        timedOut: record.timedOut,
+        cancelled: Boolean(record.cancelled),
+        durationMs: record.durationMs,
+        model: record.model || null,
+        sessionId: record.sessionId || null,
+        cwd: record.cwd || null,
+        responseChars: (fullText || "").length,
+        logMode,
+        logFile,
+      })
+    );
+    fs.appendFileSync(path.join(logsDir, "audit.jsonl"), auditLine + "\n", "utf8");
+    pruneOldLogs(200);
+    return logFile;
+  } catch {
+    return null;
+  }
+}
+
+export function truncateIfNeeded(text, logFile, maxCharsOverride = null) {
+  const maxChars = maxCharsOverride ?? getMaxInlineChars();
+  const str = typeof text === "string" ? text : "";
+  if (str.length <= maxChars) {
+    return { text: str, truncated: false, totalChars: str.length };
+  }
+  const notice = `\n...[truncated ${str.length} chars${logFile ? `; log: ${logFile}` : ""}]...\n`;
+  if (maxChars <= notice.length + 16) {
+    const sliceLen = Math.max(0, maxChars - 3);
+    return {
+      text: str.slice(0, sliceLen) + "...",
+      truncated: true,
+      totalChars: str.length,
+    };
+  }
+  const budget = maxChars - notice.length;
+  const headLen = Math.floor(budget * 0.75);
+  const tailLen = budget - headLen;
+  const result = str.slice(0, headLen) + notice + (tailLen > 0 ? str.slice(-tailLen) : "");
+  return {
+    text: result,
+    truncated: true,
+    totalChars: str.length,
+  };
+}
+
+export async function withCrossProcessSessionLock(
+  adapterId,
+  sessionId,
+  externalSignal,
+  fn,
+  {
+    leaseMs = SESSION_LEASE_MS,
+    renewIntervalMs = 10_000,
+    waitTimeoutMs = SESSION_WAIT_TIMEOUT_MS,
+    deadlineMs = null,
+  } = {}
+) {
+  if (!sessionId) {
+    return await fn({
+      signal: externalSignal || null,
+      generation: 0,
+      isLeaseLost: () => false,
+      assertLeaseCurrent: () => {},
+    });
+  }
+  const compositeKey = `${adapterId}:${sessionId}`;
+  const ownerToken = `${process.pid}-${crypto.randomBytes(6).toString("hex")}`;
+  const effectiveDeadline =
+    typeof deadlineMs === "number" && Number.isFinite(deadlineMs)
+      ? Math.min(Date.now() + waitTimeoutMs, deadlineMs)
+      : Date.now() + waitTimeoutMs;
+
+  let acquired = false;
+  let generation = 1;
+
+  while (!acquired) {
+    if (externalSignal?.aborted) {
+      throw new Error(`Cancelled while waiting for session lock "${compositeKey}".`);
+    }
+    if (Date.now() >= effectiveDeadline) {
+      throw new Error(`Timed out waiting for session lock "${compositeKey}".`);
+    }
+    const now = Date.now();
+    const res = runInTransaction((db) => {
+      const existing = db
+        .prepare(`SELECT * FROM session_locks WHERE session_id = ?`)
+        .get(compositeKey);
+      if (existing) {
+        const expired = Number(existing.expires_at) <= now;
+        const deadOwner = !isPidAlive(Number(existing.owner_pid));
+        if (!expired && !deadOwner) {
+          return { ok: false, generation: 0 };
+        }
+        db.prepare(`DELETE FROM session_locks WHERE session_id = ?`).run(compositeKey);
+      }
+
+      // Strictly monotonic persistent Fencing generation (REL-04 / I5): never resets on release!
+      const genRow = db
+        .prepare(`SELECT generation FROM session_generations WHERE session_id = ?`)
+        .get(compositeKey);
+      const nextGen = Math.max(Number(genRow?.generation || 0), Number(existing?.generation || 0)) + 1;
+      db.prepare(`
+        INSERT INTO session_generations (session_id, generation) VALUES (?, ?)
+        ON CONFLICT(session_id) DO UPDATE SET generation = excluded.generation
+      `).run(compositeKey, nextGen);
+
+      db.prepare(`
+        INSERT INTO session_locks (session_id, owner_token, owner_pid, generation, acquired_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(compositeKey, ownerToken, process.pid, nextGen, now, now + leaseMs);
+      return { ok: true, generation: nextGen };
+    });
+    if (res.ok) {
+      acquired = true;
+      generation = res.generation;
+    } else {
+      await delay(150);
+    }
+  }
+
+  const leaseController = new AbortController();
+  let leaseLost = false;
+  let leaseLostReason = null;
+
+  const assertLeaseCurrent = () => {
+    const now = Date.now();
+    const row = getDb()
+      .prepare(
+        `SELECT owner_token, generation, expires_at FROM session_locks WHERE session_id = ?`
+      )
+      .get(compositeKey);
+    if (
+      !row ||
+      row.owner_token !== ownerToken ||
+      Number(row.generation) !== generation ||
+      Number(row.expires_at) <= now
+    ) {
+      leaseLost = true;
+      leaseLostReason = `Session lease "${compositeKey}" (gen=${generation}) is no longer held or expired.`;
+      if (!leaseController.signal.aborted) {
+        leaseController.abort(new Error(leaseLostReason));
+      }
+      throw new Error(`SESSION_LEASE_LOST: ${leaseLostReason}`);
+    }
+  };
+
+  const onExternalAbort = () => {
+    if (!leaseController.signal.aborted) {
+      leaseController.abort(new Error("External abort"));
+    }
+  };
+  if (externalSignal) {
+    if (externalSignal.aborted) onExternalAbort();
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  const renewTimer = setInterval(() => {
+    try {
+      const now = Date.now();
+      const nextExp = now + leaseMs;
+      const updated = runInTransaction((db) => {
+        // Require lease STILL unexpired when renewing (REL-04)
+        const r = db
+          .prepare(
+            `UPDATE session_locks SET expires_at = ?
+             WHERE session_id = ? AND owner_token = ? AND generation = ? AND expires_at > ?`
+          )
+          .run(nextExp, compositeKey, ownerToken, generation, now);
+        return r.changes;
+      });
+      if (updated === 0) {
+        leaseLost = true;
+        leaseLostReason = `Session lease "${compositeKey}" (gen=${generation}) was lost, expired, or superseded.`;
+        if (!leaseController.signal.aborted) {
+          leaseController.abort(new Error(leaseLostReason));
+        }
+      }
+    } catch (err) {
+      leaseLost = true;
+      leaseLostReason = `Session lease renewal failed for "${compositeKey}": ${err?.message || String(err)}`;
+      if (!leaseController.signal.aborted) {
+        leaseController.abort(new Error(leaseLostReason));
+      }
+    }
+  }, Math.max(50, renewIntervalMs));
+
+  try {
+    const out = await fn({
+      signal: leaseController.signal,
+      generation,
+      isLeaseLost: () => leaseLost,
+      assertLeaseCurrent,
+    });
+    // Final fencing verification BEFORE accepting/returning result (REL-04 / I5)
+    assertLeaseCurrent();
+    return out;
+  } catch (err) {
+    if (leaseLost) {
+      throw new Error(`SESSION_LEASE_LOST: ${leaseLostReason}`);
+    }
+    throw err;
+  } finally {
+    clearInterval(renewTimer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+    try {
+      runInTransaction((db) => {
+        db.prepare(
+          `DELETE FROM session_locks WHERE session_id = ? AND owner_token = ? AND generation = ?`
+        ).run(compositeKey, ownerToken, generation);
+      });
+    } catch {}
+  }
+}
+
+export function createTempFilePath(prefix, ext) {
+  return path.join(getTmpDir(), `${prefix}-${process.pid}-${crypto.randomBytes(4).toString("hex")}.${ext}`);
+}

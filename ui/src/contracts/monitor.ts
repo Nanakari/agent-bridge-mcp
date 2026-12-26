@@ -1,0 +1,447 @@
+export type MainTab = "overview" | "board" | "members" | "graph" | "delivery";
+export type DetailTab = "timeline" | "output" | "diff" | "summary";
+export type ThemePreference = "auto" | "light" | "dark";
+export type FontScale = "compact" | "normal" | "large";
+
+export const ACTIVE_STATUSES = new Set<string>(["queued", "running", "cancelling", "cancel_failed"]);
+export const TERMINAL_STATUSES = new Set<string>(["succeeded", "failed", "timed_out", "interrupted", "cancelled"]);
+
+export interface UsageTotals {
+  inputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+}
+
+export interface JobUsage extends UsageTotals {
+  source: "reported" | "estimated" | "unknown";
+}
+
+export interface GroupUsageAggregate {
+  knownTotals: UsageTotals;
+  reportedTotals: UsageTotals;
+  estimatedTotals: UsageTotals;
+  reportedJobCount: number;
+  estimatedJobCount: number;
+  unknownJobCount: number;
+  completeness: "unknown" | "partial" | "complete";
+}
+
+export interface BudgetLimits {
+  maxResumeAttempts?: number;
+  maxGroupJobs?: number;
+  maxCumulativeExecutionSec?: number;
+  maxGroupWallClockSec?: number;
+}
+
+export interface BudgetUsage {
+  groupId: string;
+  limits: BudgetLimits | null;
+  jobCount: number;
+  chargedExecutionMs: number;
+  firstStartedMs: number | null;
+  wallDeadlineMs: number | null;
+  remainingExecutionMs: number | null;
+  remainingWallMs: number | null;
+}
+
+export interface GroupStats {
+  groupId: string;
+  latestAt?: string | null;
+  budget: BudgetLimits;
+  budgetUsage?: BudgetUsage;
+  jobCount: number;
+  activeCount: number;
+  completedCount: number;
+  statusCounts: Record<string, number>;
+  cumulativeMs: number;
+  wallClockMs: number;
+  resumeCount: number;
+  failureCount: number;
+  usage: GroupUsageAggregate;
+}
+
+export interface ChainStats {
+  rootJobId: string;
+  jobCount: number;
+  activeCount: number;
+  completedCount: number;
+  statusCounts: Record<string, number>;
+  cumulativeMs: number;
+  wallClockMs: number;
+  resumeCount: number;
+  failureCount: number;
+  usage: GroupUsageAggregate;
+}
+
+export interface JobResultSummary {
+  executionStatus: string;
+  changedFiles: number | null;
+  verification: { status: string; source: string };
+  delivery: { status: string; worktreePath: string | null };
+  warnings: string[];
+  nextAction: string;
+}
+
+export interface MonitorJob {
+  jobId: string;
+  groupId: string | null;
+  deadlineMs: number | null;
+  rootJobId: string;
+  parentJobId: string | null;
+  resumeOf: string | null;
+  attempt: number;
+  revision: number;
+  cancelEpoch: number;
+  target: string;
+  status: string;
+  origin: string;
+  caller: string;
+  agentId?: string;
+  adapterId?: string;
+  agentDisplayName?: string;
+  displayTitle?: string;
+  linkedBoardTitle?: string | null;
+  linkedBoardStatus?: string | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  updatedAt: string;
+  lastHeartbeatAt: string | null;
+  heartbeatAgeMs?: number | null;
+  elapsedMs: number;
+  sessionId: string | null;
+  resumable: boolean;
+  resumeTarget: string;
+  hasWorktree: boolean;
+  baseline?: {
+    baseCommit?: string | null;
+    targetDirty?: boolean | "unknown";
+    warning?: string | null;
+    truncated?: boolean;
+    totalCount?: number;
+  };
+  summary?: JobResultSummary;
+  usage?: JobUsage;
+  resultState: string;
+  totalChars: number;
+  eventCount: number;
+  lastEventAt: string | null;
+  progress?: {
+    model?: string | null;
+    lastEventKind?: string | null;
+    lastEventTitle?: string | null;
+    lastEventStatus?: string | null;
+    lastEventAt?: string | null;
+    stepCount?: number;
+    droppedEventCount?: number;
+    overflowed?: boolean;
+    truncated?: boolean;
+  };
+  paramsSummary?: {
+    model?: string | null;
+    sandbox?: string | null;
+    timeout_sec?: number;
+    worktree?: boolean;
+    worktree_path?: string;
+  };
+  meta?: {
+    model?: string | null;
+    effectiveSandbox?: string | null;
+    worktree?: {
+      path?: string;
+      branch?: string;
+      cleaned?: boolean;
+      preserved?: boolean;
+      changedFileCount?: number;
+    };
+  };
+  boardItemId: string | null;
+  boardLinkedItemId: string | null;
+  error: string | null;
+}
+
+export interface MemberInstance {
+  jobId: string;
+  groupId: string | null;
+  rootJobId: string;
+  attempt: number;
+  target: string;
+  title: string;
+  status: string;
+  model: string | null;
+  sandbox: string | null;
+  worktreeBranch: string | null;
+  worktreePath: string | null;
+  stepCount: number;
+  lastEventTitle: string | null;
+  lastEventAt: string | null;
+  heartbeatAgeMs: number | null;
+  elapsedMs: number;
+  resumable: boolean;
+  hasWorktree: boolean;
+}
+
+export interface MemberSummary {
+  agentId: string;
+  adapterId: string;
+  displayName: string;
+  activeCount: number;
+  queuedCount: number;
+  cancelFailedCount: number;
+  completedCount: number;
+  topRank: number;
+  instances: MemberInstance[];
+}
+
+export interface AttentionItem {
+  id: string;
+  severity: "urgent" | "high" | "medium";
+  kind: string;
+  title: string;
+  detail: string;
+  jobId?: string;
+  groupId?: string;
+  boardItemId?: string;
+  action?: string;
+}
+
+export interface DeliverySummary {
+  reviewPending: number;
+  active: number;
+  applied: number;
+  cleanupRequired: number;
+  cleaned: number;
+  total: number;
+}
+
+export interface MonitorPolicy {
+  applyApproval: "auto_after_verify" | "require_human";
+  maxSandbox: string;
+  corruptConfig: boolean;
+  invalidApplyApproval: boolean;
+}
+
+export interface MonitorScope {
+  kind: "recent" | "group" | "ungrouped";
+  groupId: string | null;
+  scopeConflict?: boolean;
+}
+
+export interface OverviewSnapshot {
+  apiVersion: 2;
+  server: { name: string; version: string };
+  generatedAt: string;
+  scope: MonitorScope;
+  selectedJobId: string | null;
+  jobs: MonitorJob[];
+  groups: GroupStats[];
+  chains: ChainStats[];
+  page: { nextCursor: string | null; hasMore: boolean };
+  members: MemberSummary[];
+  attention: AttentionItem[];
+  deliverySummary: DeliverySummary;
+  summary: Record<string, number>;
+  policy: MonitorPolicy;
+  capabilities: {
+    board: boolean;
+    replay: boolean;
+    delivery: boolean;
+  };
+}
+
+export interface GroupListResult {
+  groups: GroupStats[];
+  ungroupedCount: number;
+  totalGroups: number;
+  nextCursor: string | null;
+  hasMore: boolean;
+}
+
+export interface JobEventItem {
+  seq: number;
+  ts: string;
+  source?: string;
+  kind: string;
+  title: string;
+  status?: string;
+  text?: string;
+  data?: unknown;
+}
+
+export interface JobEventsPayload {
+  jobId: string;
+  status: string;
+  eventsExpired?: boolean;
+  totalEvents: number;
+  persistedEventCount: number;
+  droppedEventCount: number;
+  overflowed: boolean;
+  afterSeq: number;
+  nextSeq: number;
+  byteOffset: number;
+  nextByteOffset: number;
+  hasMore: boolean;
+  events: JobEventItem[];
+}
+
+export interface JobResultPayload {
+  ok?: boolean;
+  jobId: string;
+  resultCommitted?: boolean;
+  digestMismatch?: boolean;
+  resultMissing?: boolean;
+  resultExpired?: boolean;
+  legacyUnverified?: boolean;
+  error?: string;
+  content?: string;
+  offset?: number;
+  limit?: number;
+  totalChars?: number;
+  hasMore?: boolean;
+  nextOffset?: number;
+}
+
+export interface WorktreeDiffFile {
+  code: string;
+  relPath: string;
+  openable?: boolean;
+  absPath: string | null;
+}
+
+export interface WorktreeDiffPayload {
+  available: boolean;
+  reason?: string;
+  path?: string;
+  branch?: string;
+  repoRoot?: string;
+  baseCommit?: string;
+  files?: WorktreeDiffFile[];
+  totalFileCount?: number;
+  filesTruncated?: boolean;
+  diff?: string;
+  truncated?: boolean;
+  diffTruncated?: boolean;
+}
+
+export type JobDetailResult =
+  | { part: "summary"; jobId: string; job: MonitorJob; chain: ChainStats; budgetUsage: BudgetUsage | null }
+  | { part: "timeline"; jobId: string; events: JobEventsPayload }
+  | { part: "output"; jobId: string; result: JobResultPayload }
+  | { part: "diff"; jobId: string; worktreeDiff: WorktreeDiffPayload | null };
+
+export interface CancelResult {
+  jobId?: string;
+  status: string;
+  message?: string;
+}
+
+export interface ResumeResult {
+  jobId?: string;
+  status?: string;
+  sessionId?: string;
+}
+
+export interface UserPreferences {
+  theme: ThemePreference;
+  fontScale: FontScale;
+  reduceMotion: boolean;
+}
+
+export function fmtDuration(ms: number | null | undefined): string {
+  const n = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  if (n < 60) return `${n}s`;
+  const m = Math.floor(n / 60);
+  const s = n % 60;
+  if (m < 60) return `${m}m${String(s).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return `${h}h${String(rm).padStart(2, "0")}m`;
+}
+
+export function fmtClock(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toTimeString().slice(0, 8);
+}
+
+export function fmtTokens(usage: UsageTotals | JobUsage | null | undefined): string {
+  const n = (v: number | null | undefined) => (v == null ? "未知" : v.toLocaleString());
+  if (!usage) return "Token 未知";
+  if ("source" in usage && usage.source === "unknown") return "Token 未知";
+  const parts: string[] = [];
+  if (usage.totalTokens != null) parts.push(`${n(usage.totalTokens)} tok`);
+  if (usage.inputTokens != null || usage.outputTokens != null) {
+    parts.push(`入 ${n(usage.inputTokens)} / 出 ${n(usage.outputTokens)}`);
+  }
+  return parts.join(" · ") || "Token 未知";
+}
+
+export function statusLabel(status: string): string {
+  const map: Record<string, string> = {
+    queued: "排队中",
+    running: "运行中",
+    cancelling: "取消中",
+    cancel_failed: "取消未确认",
+    succeeded: "已成功",
+    failed: "失败",
+    timed_out: "超时",
+    interrupted: "中断",
+    cancelled: "已取消",
+  };
+  return map[status] || status;
+}
+
+export function kindLabel(kind: string): string {
+  const map: Record<string, string> = {
+    status: "状态",
+    reasoning: "思考",
+    command: "命令",
+    tool_call: "工具",
+    tool_result: "返回",
+    file_change: "改动",
+    message: "回复",
+    usage: "用量",
+    worktree_baseline: "基线",
+    raw: "原始",
+  };
+  return map[kind] || kind;
+}
+
+export function deliveryLabel(status: string | null | undefined): string {
+  const map: Record<string, string> = {
+    none: "无 Worktree",
+    active: "执行中",
+    preserved: "待审阅",
+    reviewing: "审阅中",
+    applied: "已应用",
+    cleaned: "已清理",
+    unknown: "状态未知",
+  };
+  return map[status || "none"] || String(status);
+}
+
+export function toSafeFileUri(absPath: string): string {
+  const raw = String(absPath || "").trim();
+  if (!raw || raw.includes("\0")) {
+    throw new Error("Invalid file path.");
+  }
+  const norm = raw.replace(/\\/g, "/");
+  const isWin = /^[A-Za-z]:\//.test(norm);
+  const isPosix = norm.startsWith("/") && !norm.startsWith("//");
+  if (!isWin && !isPosix) {
+    throw new Error("Expected an absolute local file path.");
+  }
+  const parts = norm.split("/");
+  if (parts.some((seg) => seg === "." || seg === "..")) {
+    throw new Error("Refusing path traversal segments in file URI.");
+  }
+  const segs = parts.map((seg, idx) => (isWin && idx === 0 ? seg : encodeURIComponent(seg)));
+  const encoded = segs.join("/");
+  return encoded.startsWith("/") ? `file://${encoded}` : `file:///${encoded}`;
+}
+
+export function jobHasWorktree(job: MonitorJob | null | undefined): boolean {
+  if (!job) return false;
+  return Boolean(job.hasWorktree || (job.meta?.worktree?.path && !job.meta?.worktree?.cleaned));
+}

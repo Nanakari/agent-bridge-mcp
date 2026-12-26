@@ -1,6 +1,6 @@
 # Agent Bridge MCP 系统架构文档（Architecture）
 
-- **对应基线**：`v1.9.0`（SQLite Schema v12）
+- **对应基线**：`v1.12.0`（SQLite Schema v13）
 - **配套文档**：[PRD.md](./PRD.md) · [THREAT_MODEL.md](./THREAT_MODEL.md) · [ROADMAP.md](./ROADMAP.md) · [REFERENCE.md](./REFERENCE.md)
 
 ---
@@ -35,7 +35,7 @@ flowchart TD
     end
 
     subgraph Store["Local Persistent State"]
-        DB["SQLite WAL Schema v12 (lib/db.mjs)"]
+        DB["SQLite WAL Schema v13 (lib/db.mjs)"]
         Art["Artifacts: payloads / results / events.jsonl / logs"]
     end
 
@@ -74,7 +74,8 @@ flowchart TD
 | `jobs` 表 | 作业全生命周期、谱系、心跳、Outbox 终态事件 | `server.mjs`（提交/取消/对账）、`job_worker.mjs`（运行/心跳/终态） | 下一次 `server.mjs` 启动或读取时经 `reconcileAllStaleActiveJobs` 核验 PID 身份并收敛 |
 | `session_locks` / `session_generations` | 外部会话跨进程排他租约与单调世代号 | `withCrossProcessSessionLock`（Worker 内） | 租约到期（35s）或持有者失活后由新世代抢占，旧持有者因 `leaseLost` 不可逆中止 |
 | `worktrees` 表 | 受管工作区元信息、交付快照摘要与互斥操作令牌 | `core/execution.mjs`、`lib/worktrees.mjs`、`lib/jobs.mjs`、`lib/job_worker.mjs` | 过期或孤儿操作锁经活跃作业核验后回收；异常目录标记 `cleanup_required` |
-| `board_items` 表 | 协作事项、乐观锁版本、原子认领者、历史关联报告 | `lib/board.mjs`、`lib/jobs.mjs`、`lib/job_worker.mjs` | 事务提交原子性保证，终态联动以 `linked_job_id` 与 supersede 检查防旧写覆盖 |
+| `board_items` / `board_events` / `app_idempotency` 表 | 协作事项、乐观锁版本、原子认领者、持久化单调 `#seq` 协同事件流与 App 发帖幂等记录 | `lib/board.mjs`、`lib/jobs.mjs`、`lib/job_worker.mjs`、`lib/monitor/commands.mjs` | 事务提交原子性保证，v12 及以前旧事项自动回填 `historical=1` 基线快照；终态联动以 `linked_job_id` 与 supersede 检查防旧写覆盖 |
+| `lib/monitor/*` 查询投影与审阅层 | 轻量零 Git 概览投影、分页组目录、协同板关联聚合、关系图回放合成、短期跨请求 `review_id` 审阅快照与受控写命令 | `server.mjs`（仅在客户端声明 MCP Apps UI 能力时暴露 `app_*`） | `review_id` 仅做跨请求快照防漂移绑定（重启失效需重新预检），绝不替代 `require_human` CLI 人工审批 |
 | `jobs/<id>.events.jsonl` & `result` 文件 | 流式事件日志（4 MiB 上限）与完整产出文本（SHA-256 校验） | Worker 追加事件与落盘结果；Outbox 补写终态事件 | 部分写入尾行自动换行修复；终态事件由 `terminal_event_claim_token` 幂等补写（注：认领后写文件前崩溃的 stale claim 回收为已知待补缺口） |
 
 ---
@@ -240,7 +241,7 @@ stateDiagram-v2
 | 结果已被 GC 清理 | 明确返回 `RESULT_EXPIRED` 与过期时间，不返回虚假空结果 | 决定重新执行或查阅日志/Worktree 产物 |
 | 配置文件语法或 Schema 损坏 | 启动与调用立即 Fail-Closed 拒绝执行型工具，返回 `CONFIG_CORRUPT` 并保持 `bridge_status` / `doctor` 可用 | 修复 `bridge.config.json` 后重试 |
 | 预算耗尽 | 拒绝新的受限提交或续聊，返回预算超限错误码与汇总统计 | 人类调整预算上限或结束任务 |
-| 审批后代码发生漂移（`Proposed` v1.x） | 使原审批快照失效并拒绝应用 | 重新审阅最新 Diff 后再次确认 |
+| 审批或预检后代码发生漂移（`v1.9–v1.12`） | 在交付锁内立即永久作废原 `approval_token`（`APPROVAL_STALE`）与 `review_id`（`REVIEW_STALE` / `REVIEW_INVALID`）并拒绝应用，防止回滚文件复活旧快照 | 重新审阅最新 Diff、重新预检并在需要时签发新令牌 |
 
 ---
 

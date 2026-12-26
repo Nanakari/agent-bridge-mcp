@@ -8,11 +8,13 @@ const distDir = path.join(__dirname, "dist");
 fs.mkdirSync(distDir, { recursive: true });
 
 const built = await esbuild.build({
-  entryPoints: [path.join(__dirname, "monitor.js")],
+  entryPoints: [path.join(__dirname, "src", "main.tsx")],
   bundle: true,
   minify: true,
   format: "iife",
   target: ["es2022"],
+  jsx: "automatic",
+  jsxImportSource: "preact",
   write: false,
 });
 
@@ -36,5 +38,9 @@ const html = `<!doctype html>
 
 const outFile = path.join(distDir, "monitor.html");
 fs.writeFileSync(outFile, html, "utf8");
-const kb = (Buffer.byteLength(html, "utf8") / 1024).toFixed(1);
+const bytes = Buffer.byteLength(html, "utf8");
+const kb = (bytes / 1024).toFixed(1);
 console.log(`Built ${outFile} (${kb} KiB)`);
+if (bytes > 850 * 1024) {
+  throw new Error(`Bundle budget exceeded: ${kb} KiB > 850 KiB (Phase 3 limit).`);
+}

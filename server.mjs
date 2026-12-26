@@ -22,6 +22,22 @@ import {
   assertCallGuard,
 } from "./core/execution.mjs";
 import { monitorStats } from "./lib/job_observation.mjs";
+import {
+  buildOverviewSnapshot,
+  listMonitorGroups,
+  getMonitorJobDetail,
+} from "./lib/monitor/queries.mjs";
+import { listMonitorBoardItems, readMonitorBoardItem } from "./lib/monitor/board_queries.mjs";
+import { appBoardPost, appBoardUpdate } from "./lib/monitor/commands.mjs";
+import { buildGraphTimeline } from "./lib/monitor/replay.mjs";
+import {
+  listMonitorWorktrees,
+  inspectMonitorWorktree,
+  applyMonitorWorktree,
+  integrateMonitorWorktrees,
+  returnMonitorWorktree,
+  cleanupMonitorWorktree,
+} from "./lib/monitor/delivery.mjs";
 import { BUILTIN_ADAPTERS, getDefaultRegistry } from "./adapters/index.mjs";
 import {
   migrateLegacyJsonBoardToSqlite,
@@ -146,7 +162,7 @@ const MAX_CONCURRENT_SYNC_CALLS = 16;
 const CONTROL_RESERVE = 4;
 const CONTROL_TOOLS = new Set([
   "job_cancel", "app_job_cancel", "job_status", "bridge_status", "job_list",
-  "job_events", "job_result", "app_monitor_snapshot", "bridge_monitor",
+  "job_events", "job_result", "app_monitor_snapshot", "app_group_list", "bridge_monitor",
 ]);
 
 class ProtocolError extends Error {
@@ -767,7 +783,7 @@ const UI_TOOLS = [
   {
     name: "app_monitor_snapshot",
     description:
-      "App-only polling endpoint for the Agent Bridge Monitor UI (hidden from model, zero model token overhead).",
+      "App-only polling endpoint for the Agent Bridge Monitor UI (hidden from model, zero model token overhead). Supports mode='overview' (zero-Git lightweight SQLite projection) and mode='legacy' (default for backward compatibility).",
     annotations: { readOnlyHint: true, openWorldHint: false },
     _meta: {
       ui: { visibility: ["app"] },
@@ -775,14 +791,247 @@ const UI_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        mode: { type: "string", enum: ["legacy", "overview"], description: "Snapshot projection mode (default: legacy)." },
+        group_id: { type: "string", pattern: GROUP_PATTERN, description: "Filter by exact case-sensitive group_id (overview mode)." },
+        ungrouped: { type: "boolean", description: "Show only jobs without a group_id (mutually exclusive with group_id)." },
+        cursor: { type: "string", description: "Keyset pagination cursor returned by previous overview snapshot." },
         job_id: { type: "string", description: "Currently selected job ID." },
-        after_seq: { type: "integer", minimum: 0, description: "Incremental event cursor." },
-        byte_offset: { type: "integer", minimum: 0, description: "Incremental JSONL byte cursor." },
+        after_seq: { type: "integer", minimum: 0, description: "Incremental event cursor (legacy mode)." },
+        byte_offset: { type: "integer", minimum: 0, description: "Incremental JSONL byte cursor (legacy mode)." },
         limit: { type: "integer", minimum: 1, maximum: 100, description: "Recent jobs limit." },
-        include_result: { type: "boolean", description: "Include paginated result for selected job." },
-        result_offset: { type: "integer", minimum: 0, description: "Result pagination offset." },
-        result_limit: { type: "integer", minimum: 100, maximum: 48000, description: "Result page size." },
-        include_diff: { type: "boolean", description: "Include managed worktree git diff." },
+        include_result: { type: "boolean", description: "Include paginated result for selected job (legacy mode)." },
+        result_offset: { type: "integer", minimum: 0, description: "Result pagination offset (legacy mode)." },
+        result_limit: { type: "integer", minimum: 100, maximum: 48000, description: "Result page size (legacy mode)." },
+        include_diff: { type: "boolean", description: "Include managed worktree git diff (legacy mode)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_group_list",
+    description: "App-only paginated group directory with full group metrics and budget projections.",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+    inputSchema: {
+      type: "object",
+      properties: {
+        cursor: { type: "string", description: "Keyset pagination cursor." },
+        limit: { type: "integer", minimum: 1, maximum: 100, description: "Page size (default: 30)." },
+        query: { type: "string", description: "Optional case-insensitive group_id filter." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_job_detail",
+    description: "App-only on-demand job detail endpoint (part: summary | timeline | output | diff).",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+    inputSchema: {
+      type: "object",
+      required: ["job_id", "part"],
+      properties: {
+        job_id: { type: "string", description: "Target job ID." },
+        part: { type: "string", enum: ["summary", "timeline", "output", "diff"], description: "Detail slice to fetch." },
+        after_seq: { type: "integer", minimum: 0, description: "Incremental event cursor (timeline)." },
+        byte_offset: { type: "integer", minimum: 0, description: "Incremental JSONL byte cursor (timeline)." },
+        offset: { type: "integer", minimum: 0, description: "Character offset (output)." },
+        limit: { type: "integer", minimum: 1, maximum: 48000, description: "Page size (events or output chars)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_board_list",
+    description: "App-only Shared Board list with group linkage union, search, filters, and persistent seq watermark.",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } },
+    inputSchema: {
+      type: "object",
+      properties: {
+        group_id: { type: "string", pattern: GROUP_PATTERN },
+        from: { type: "string" },
+        to: { type: "string" },
+        status: { type: "string", enum: ["open", "in_progress", "blocked", "done"] },
+        kind: { type: "string", enum: ["task", "handoff", "review", "report", "note"] },
+        workspace: { type: "string" },
+        query: { type: "string" },
+        include_archived: { type: "boolean" },
+        after_seq: { type: "integer", minimum: 0 },
+        cursor: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_board_read",
+    description: "App-only Shared Board item reader with full content, comments, board_events history, and linked jobs.",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } },
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: {
+        id: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_board_post",
+    description: "App-only idempotent Shared Board post command with strict parameter allowlist.",
+    _meta: { ui: { visibility: ["app"] } },
+    inputSchema: {
+      type: "object",
+      required: ["title", "content", "request_key"],
+      properties: {
+        title: { type: "string" },
+        content: { type: "string" },
+        to: { type: "string", enum: AGENT_RECIPIENTS },
+        kind: { type: "string", enum: ["task", "handoff", "review", "report", "note"] },
+        tags: { type: "array", items: { type: "string" } },
+        workspace: { type: "string" },
+        job_id: { type: "string" },
+        request_key: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_board_update",
+    description: "App-only Shared Board update command requiring expected_revision optimistic lock.",
+    _meta: { ui: { visibility: ["app"] } },
+    inputSchema: {
+      type: "object",
+      required: ["id", "expected_revision"],
+      properties: {
+        id: { type: "string" },
+        expected_revision: { type: "integer", minimum: 1 },
+        comment: { type: "string" },
+        status: { type: "string", enum: ["open", "in_progress", "blocked", "done"] },
+        to: { type: "string", enum: AGENT_RECIPIENTS },
+        claim: { type: "boolean" },
+        release_claim: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_graph_timeline",
+    description: "App-only factual collaboration graph and deterministic replay event timeline.",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } },
+    inputSchema: {
+      type: "object",
+      properties: {
+        group_id: { type: "string", pattern: GROUP_PATTERN },
+        root_job_id: { type: "string" },
+        job_id: { type: "string" },
+        until: { type: "string" },
+        offset: { type: "integer", minimum: 0 },
+        limit: { type: "integer", minimum: 1, maximum: 500 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_worktree_list",
+    description: "App-only zero-Git metadata projection of managed worktrees with delivery counts and policy summary.",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } },
+    inputSchema: {
+      type: "object",
+      properties: {
+        group_id: { type: "string", pattern: GROUP_PATTERN },
+        ungrouped: { type: "boolean" },
+        status: { type: "string", enum: ["review_pending", "active", "preserved", "reviewing", "applied", "cleanup_required", "cleaned"] },
+        cursor: { type: "string" },
+        limit: { type: "integer", minimum: 1, maximum: 100 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_worktree_inspect",
+    description: "App-only explicit managed worktree inspection returning diffs, commits, untracked previews, preflight, and cleanup review_id.",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    _meta: { ui: { visibility: ["app"] } },
+    inputSchema: {
+      type: "object",
+      required: ["worktree_path"],
+      properties: {
+        worktree_path: { type: "string" },
+        include_patch: { type: "boolean" },
+        include_untracked: { type: "boolean" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_worktree_apply",
+    description: "App-only preflight (dry_run=true -> issues review_id) or formal delivery (dry_run=false -> enforces review_id & policy.applyApproval).",
+    _meta: { ui: { visibility: ["app"] } },
+    inputSchema: {
+      type: "object",
+      required: ["worktree_path"],
+      properties: {
+        worktree_path: { type: "string" },
+        strategy: { type: "string", enum: ["auto", "merge", "patch"] },
+        dry_run: { type: "boolean" },
+        review_id: { type: "string" },
+        approval_token: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_worktree_integrate",
+    description: "App-only ordered multi-worktree integration dry-run preview (issues review_id) or formal Integration Worktree assembly (not yet applied to target).",
+    _meta: { ui: { visibility: ["app"] } },
+    inputSchema: {
+      type: "object",
+      required: ["worktree_paths"],
+      properties: {
+        worktree_paths: { type: "array", items: { type: "string" }, minItems: 1 },
+        strategy: { type: "string", enum: ["auto", "merge", "patch"] },
+        dry_run: { type: "boolean" },
+        review_id: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_worktree_return",
+    description: "App-only atomic review return: records review comment on linked Board item (with expected_revision) and resumes session in original worktree.",
+    _meta: { ui: { visibility: ["app"] } },
+    inputSchema: {
+      type: "object",
+      required: ["job_id", "comment", "request_key"],
+      properties: {
+        job_id: { type: "string" },
+        comment: { type: "string" },
+        request_key: { type: "string" },
+        expected_revision: { type: "integer", minimum: 1 },
+        timeout_sec: { type: "integer", minimum: 5, maximum: 1800 },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_worktree_cleanup",
+    description: "App-only safe managed worktree cleanup (strictly force=false, requires review_id).",
+    _meta: { ui: { visibility: ["app"] } },
+    inputSchema: {
+      type: "object",
+      required: ["worktree_path", "review_id"],
+      properties: {
+        worktree_path: { type: "string" },
+        review_id: { type: "string" },
       },
       additionalProperties: false,
     },
@@ -1162,12 +1411,13 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
     case "worktree_cleanup":
       return await cleanupManagedWorktree(args);
     case "bridge_monitor": {
-      const snap = await buildMonitorSnapshot({
-        job_id: args.job_id,
-        limit: args.limit ?? 30,
-        include_result: true,
-        result_limit: 16000,
-      });
+      const snap = buildOverviewSnapshot(
+        {
+          job_id: args.job_id,
+          limit: args.limit ?? 30,
+        },
+        { serverInfo: SERVER_INFO, registry }
+      );
       const activeCnt = snap.jobs.filter((j) =>
         ["queued", "running", "cancelling", "cancel_failed"].includes(j.status)
       ).length;
@@ -1181,6 +1431,20 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
       };
     }
     case "app_monitor_snapshot": {
+      if (args.mode === "overview") {
+        const snap = buildOverviewSnapshot(args, { serverInfo: SERVER_INFO, registry });
+        return {
+          _mcpStructured: {
+            text: JSON.stringify({
+              apiVersion: snap.apiVersion,
+              scope: snap.scope,
+              jobCount: snap.jobs.length,
+              groupCount: snap.groups.length,
+            }),
+            structuredContent: snap,
+          },
+        };
+      }
       const snap = await buildMonitorSnapshot(args);
       return {
         _mcpStructured: {
@@ -1190,6 +1454,127 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
             eventCount: snap.events?.events?.length || 0,
           }),
           structuredContent: snap,
+        },
+      };
+    }
+    case "app_group_list": {
+      const out = listMonitorGroups(args);
+      return {
+        _mcpStructured: {
+          text: JSON.stringify({
+            groupCount: out.groups.length,
+            totalGroups: out.totalGroups,
+            ungroupedCount: out.ungroupedCount,
+          }),
+          structuredContent: out,
+        },
+      };
+    }
+    case "app_job_detail": {
+      const out = await getMonitorJobDetail(args, { registry });
+      return {
+        _mcpStructured: {
+          text: JSON.stringify({ part: out.part, jobId: out.jobId }),
+          structuredContent: out,
+        },
+      };
+    }
+    case "app_board_list": {
+      const out = listMonitorBoardItems(args);
+      return {
+        _mcpStructured: {
+          text: JSON.stringify({ itemCount: out.items.length, watermark: out.watermark }),
+          structuredContent: out,
+        },
+      };
+    }
+    case "app_board_read": {
+      const out = readMonitorBoardItem(args.id);
+      return {
+        _mcpStructured: {
+          text: JSON.stringify({ id: out.item.id, revision: out.item.revision }),
+          structuredContent: out,
+        },
+      };
+    }
+    case "app_board_post": {
+      const out = appBoardPost(args);
+      return {
+        _mcpStructured: {
+          text: JSON.stringify({ id: out.item.id, deduplicated: out.deduplicated }),
+          structuredContent: out,
+        },
+      };
+    }
+    case "app_board_update": {
+      const out = appBoardUpdate(args);
+      return {
+        _mcpStructured: {
+          text: JSON.stringify({ id: out.item.id, revision: out.item.revision }),
+          structuredContent: out,
+        },
+      };
+    }
+    case "app_graph_timeline": {
+      const out = buildGraphTimeline(args, { registry });
+      return {
+        _mcpStructured: {
+          text: JSON.stringify({ events: out.events.length, totalEvents: out.page.totalEvents }),
+          structuredContent: out,
+        },
+      };
+    }
+    case "app_worktree_list": {
+      const out = listMonitorWorktrees(args);
+      return {
+        _mcpStructured: {
+          text: JSON.stringify({ count: out.items.length, reviewPending: out.counts.reviewPending }),
+          structuredContent: out,
+        },
+      };
+    }
+    case "app_worktree_inspect": {
+      const out = await inspectMonitorWorktree(args);
+      return {
+        _mcpStructured: {
+          text: JSON.stringify({ path: out.path, status: out.status, commitCount: out.commitCount }),
+          structuredContent: out,
+        },
+      };
+    }
+    case "app_worktree_apply": {
+      const out = await applyMonitorWorktree(args);
+      return {
+        _mcpStructured: {
+          text: JSON.stringify({ applied: Boolean(out.applied), dryRun: Boolean(out.dryRun), status: out.status }),
+          structuredContent: out,
+        },
+      };
+    }
+    case "app_worktree_integrate": {
+      const out = await integrateMonitorWorktrees(args);
+      return {
+        _mcpStructured: {
+          text: JSON.stringify({ ok: out.ok !== false, dryRun: Boolean(out.dryRun), appliedToTarget: false }),
+          structuredContent: out,
+        },
+      };
+    }
+    case "app_worktree_return": {
+      const out = await returnMonitorWorktree(args);
+      return {
+        _mcpStructured: {
+          text: JSON.stringify({ ok: true, jobId: out.jobId, boardCommentRecorded: out.boardCommentRecorded }),
+          structuredContent: out,
+        },
+      };
+    }
+    case "app_worktree_cleanup": {
+      const out = await cleanupMonitorWorktree(args);
+      return {
+        _mcpStructured: {
+          text: JSON.stringify({ cleaned: Boolean(out.cleaned), path: out.path }),
+          structuredContent: out,
         },
       };
     }
@@ -1548,8 +1933,9 @@ rl.on("line", (line) => {
   let parsed;
   try {
     parsed = JSON.parse(trimmed);
-  } catch (err) {
-    process.stderr.write(`[agent-bridge] Failed to parse JSON line: ${err.message}\n`);
+  } catch {
+    // P1-03: Never log raw JSON.parse error message (may echo sensitive approval_token fragments)
+    process.stderr.write(`[agent-bridge] Failed to parse JSON line (bytes=${Buffer.byteLength(trimmed, "utf8")})\n`);
     sendError(null, -32700, "Parse error");
     return;
   }

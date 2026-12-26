@@ -1,10 +1,10 @@
 # Agent Bridge MCP 产品需求文档（PRD）
 
-- **文档版本**：v1.9.0 已落地基线 + v1.x 后续演进规划
-- **对应代码基线**：`agent-bridge-mcp` `main` (`v1.9.0`, SQLite Schema v12)
+- **文档版本**：v1.12.0 已落地基线 + v1.x 后续演进规划
+- **对应代码基线**：`agent-bridge-mcp` `main` (`v1.12.0`, SQLite Schema v13)
 - **目标受众与定位**：个人主力高频多智能体协作工具 + 顺带开源分享（以真实多 Agent 并行工作流为核心，兼顾外部开发者易上手）
 - **状态标记约定**：
-  - `Implemented`：已在 `v1.9.0` 实现并纳入离线测试门禁
+  - `Implemented`：已在 `v1.12.0` 实现并纳入离线测试门禁
   - `Partial`：已有基础能力，但闭环、体验或契约尚有缺口（在 `v1.x` 后续补齐）
   - `Proposed`：已确认纳入 `v1.x` 后续演进规划，尚未实现
   - `Deferred`：暂缓观察项（`v1.9` 不做，按后续真实使用痛点再决定是否引入）
@@ -34,7 +34,7 @@
 | **Worktree 代码基线** | 默认从干净 `HEAD` 派生并显式返回脏态警告（列出未提交改动）；未来提供显式 opt-in 参数按需带入未提交改动 |
 | **并行 Fan-in 原语** | `job_wait(any/all)` + 轻量级 `group_id`（支持一次等待多任务、按组查看/取消/汇总），不做 DAG 编排 |
 | **合入控制权** | **策略分级**：默认主控在**验证通过后允许合入**，高危动作（强制丢弃未交付变更、超预算继续等）须人工确认；支持通过配置切换为“所有合入须人工批准” |
-| **Monitor UI 定位** | **监看 + 关键处置台**：`v1.9` 补齐按 `group_id` 分组与耗时/Token 汇总；`v1.x` 后续增加绑定快照校验的「应用变更 / 附批注打回 / 废弃清理」 |
+| **Monitor UI 定位** | **监看 + 关键处置台（Monitor v2, `v1.12.0` 已落地）**：5-Tab 工作台（概览 / 协同板 / 成员 / 关系图回放 / 交付台 + 单任务抽屉），内置锁内 `review_id` 快照校验、本机 CLI `require_human` 审批衔接、事务化「附批注打回」与严格 `force=false` 安全清理 |
 | **预算与防跑飞** | **执行硬护栏 + 诚实用量观测**：限制最大续聊次数、单组最大任务数、累计执行时间与组墙钟时间；聚合展示 Token/耗时并区分 `reported / estimated / unknown`，不做美元账单 |
 | **看板终态默认约定** | **区分任务性质**：写入/编码类任务默认仅 `append_report`（经验证与交付后再标 `done`）；只读调研/评审类可按需显式指定 `mark_done` |
 | **v1.9 Agent 体验聚焦** | 优先落地**紧凑结果摘要**；跨会话现场恢复聚合视图、`job_list` 多维过滤与可选工具 Profile 列为 `Deferred`，保持 `v1.9` 聚焦 |
@@ -162,7 +162,7 @@
 - **验收标准**：受管 Worktree 不会因直接传 `cwd` 绕过操作互斥锁；主仓库存在未提交改动时主控可立即收到明确文件清单警告。
 
 ### FR-06：成果验证、策略分级审批与安全交付闭环
-- **状态**：单/多 Worktree 连续集成交付、暂存区分歧保护与策略分级审批（含本机 CLI 快照绑定一次性令牌）`Implemented`（`v1.9.0`）；Monitor UI 跨请求审批交互按钮为 `Proposed`（v1.x 后续）
+- **状态**：单/多 Worktree 连续集成交付、暂存区分歧保护、策略分级审批（含本机 CLI 快照绑定一次性令牌）及 Monitor v2 交付台跨请求 `review_id` 闭环均已 `Implemented`（`v1.9.0–v1.12.0`）
 - **适用角色**：Orchestrator Agent、Human Operator
 - **行为契约**：
   - **语义分离**：区分 `Execution`（执行退出）、`Verification`（测试/检查验证）、`Delivery`（合入目标仓库）、`Acceptance`（业务验收），不将进程退出码为 0 等同于任务验收通过。
@@ -182,7 +182,7 @@
 - **验收标准**：多 Agent 并发认领与更新不产生丢写或旧状态覆盖；编码类子任务不会仅因进程退出 0 而误将业务看板标为已完成。
 
 ### FR-08：实时过程观测、紧凑摘要与关键处置台
-- **状态**：事件流、紧凑结果摘要、诚实用量观测与 Monitor 按 `group_id` 分组折叠 `Implemented`（`v1.9.0`）；Monitor UI 审批/打回处置按钮为 `Proposed`（v1.x 后续）；多维过滤与现场恢复聚合视图为 `Deferred`
+- **状态**：事件流、紧凑结果摘要、诚实用量观测、Monitor v2 五大主视图（概览 / 协同板 / 成员 / 关系图回放 / 交付台与事务化打回/安全清理）均已 `Implemented`（`v1.9.0–v1.12.0`）；多维过滤与现场恢复聚合视图为 `Deferred`
 - **适用角色**：Human Operator、Orchestrator Agent
 - **行为契约**：
   - 流式 CLI Adapter 将思考、命令、工具调用、文件变更、用量脱敏写入 JSONL 事件流（`openai-compatible` 为 `streaming=false`，不承诺过程流）。
@@ -208,7 +208,7 @@
 - **状态**：插件注册与契约校验 `Implemented`；可选工具 Profile 为 `Deferred`
 - **适用角色**：Adapter Developer、Orchestrator Agent
 - **行为契约**：
-  - 插件须通过 `validateAdapterContract`（规范 ID、`kind`、`probe`、`capabilities`、`tools[]`），禁止覆盖 `CORE_RESERVED_TOOL_NAMES`（22 个保留核心/UI 工具名），支持 `agent-bridge adapters list/verify`。
+  - 插件须通过 `validateAdapterContract`（规范 ID、`kind`、`probe`、`capabilities`、`tools[]`），禁止覆盖 `CORE_RESERVED_TOOL_NAMES`（37 个保留核心/UI 工具名）与 `FORBIDDEN_PLUGIN_TOOL_NAMES`（如 `app_worktree_approve`），支持 `agent-bridge adapters list/verify`。
   - 可选工具 Profile（`minimal` / `developer` / `orchestrator` / `full`）列为 `Deferred`，待观察 `v1.9` 实际选工具错误率与上下文开销后再决定是否引入。
 - **验收标准**：非法插件被拒绝加载并记录诊断错误，不影响核心工具与正常 Adapter 启动。
 

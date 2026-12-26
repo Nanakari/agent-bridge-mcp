@@ -1,7 +1,7 @@
-# Agent Bridge MCP 演进路线图（Roadmap: v1.8 → v1.9 → v2.0）
+# Agent Bridge MCP 演进路线图（Roadmap: v1.8 → v1.9 → v1.12 → v2.0）
 
-- **当前基线**：`v1.9.0` 已完整落地全部 5 项 P0 与 4 项 P1（SQLite Schema v12，18 套离线测试门禁），打通并行提交 → 归组等待 → 硬预算防跑飞 → 基线透明 → 多成果集成交付 → 策略分级审批与诚实用量观测闭环。
-- **后续演进重心**：在 `v1.x` 后续版本中按需补全 Monitor UI 关键处置按钮与隐私增强，并基于真实使用数据决定 `v2.0` 是否收敛接口。
+- **当前基线**：`v1.12.0`（SQLite Schema v13，21 套后端离线测试 + 10 套前端单测/静态门禁），在 `v1.9.0` 并行协作与安全交付闭环之上，已完整交付三期 **Monitor v2（5-Tab Swarm/Agent-Flow 融合工作台：`v1.10` 监看底座 → `v1.11` 协同板与关系图回放 → `v1.12` 交付台、跨请求 `review_id` 与事务化打回闭环）**。
+- **后续演进重心**：按需扩展 `HttpSidecarTransport` 复用同一套前端作为常驻 Sidecar UI 插件、显式 opt-in 未提交基线带入与隐私增强，并基于真实使用数据决定 `v2.0` 接口收敛。
 
 ---
 
@@ -115,10 +115,16 @@
 
 ---
 
-## 3. v1.x 后续演进：人机处置闭环与可选增强
+## 3. v1.10–v1.12：Monitor v2 协作可视化与人机处置闭环（全部 `Implemented`）
 
-### 已确认后续演进项（排在 v1.9 核心闭环之后）
-- **Monitor UI 关键处置台与完整跨请求审批流**：在 `bridge_monitor` 中新增「**应用变更（附策略与风险摘要）**」「**附批注打回（基于原会话 Resume）**」「**废弃成果（明示将丢失内容）**」，并落盘完整的跨请求审批快照绑定契约 `(源 Worktree 快照摘要 + 目标仓库 HEAD + 交付策略 + 审批动作)`，任一条件漂移则原审批自动失效。
+- **Phase 1 (`v1.10`，Suite 19)**：Preact + TypeScript + `esbuild` 单文件打包、`Transport` / `HostBridge` 抽象、`QueryScheduler`、`app_monitor_snapshot(mode="overview")` 零 Git 投影、`app_group_list`、`app_job_detail`、64 KiB 分块事件扫描、三态主题（跟随宿主 + 手动浅/深色）、原创 16×16 像素徽章，上线 **概览 / 成员 / 全局单任务抽屉**。
+- **Phase 2 (`v1.11`，Suite 20，Schema v13)**：新增 `board_events`（持久化单调 `#seq` 与历史快照回填）与 `app_idempotency`，新增 `app_board_list / read / post / update` 与 `app_graph_timeline`，上线 **协同板**（搜索/筛选/Follow/乐观锁批注/发帖/验收）与 **关系图三模式（成员连线动态脉冲光点 / 任务分组 / 任务流程）+ 检查点本地回放播放器**。
+- **Phase 3 (`v1.12`，Suite 21)**：新增跨请求 `review_id` 快照绑定（交付锁内复检防漂移）与 `app_worktree_list / inspect / apply / integrate / return / cleanup`，上线 **交付台**完整闭环（显式 Diff 审阅、`require_human` 临时 DOM 审批输入、事务化附批注打回、有序多 Worktree 集成预演与组装、严格 `force=false` 安全清理与废弃风险指引）。
+
+## 4. v1.x 后续可选演进
+
+### 已确认后续演进项
+- **Sidecar UI 插件载体（`HttpSidecarTransport`）**：复用 `ui/src/` 同一套核心组件，按需封装为 Antigravity 辅助侧栏常驻插件。
 - **显式 opt-in 未提交基线带入**：允许主控显式传参将指定的未提交改动快照带入新 Worktree。
 - **生态与隐私增强**：插件兼容性验证工具、单任务彻底擦除、思考过程最小化留存配置。
 

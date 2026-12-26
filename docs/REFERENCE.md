@@ -1,12 +1,12 @@
-# Agent Bridge MCP 技术参考手册（Reference, v1.9.0）
+# Agent Bridge MCP 技术参考手册（Reference, v1.12.0）
 
-> 本文档严格对应 `v1.9.0`（SQLite Schema v12）代码契约，提供工具清单、推荐调用路径、Adapter 能力矩阵、默认配置、错误码与 CLI 速查。
+> 本文档严格对应 `v1.12.0`（SQLite Schema v13）代码契约，提供工具清单、推荐调用路径、Adapter 能力矩阵、默认配置、错误码与 CLI 速查。
 
 ---
 
 ## 1. MCP 工具面总览
 
-全部内置 Adapter 启用时，Server 暴露 **26 个基础工具**（20 个核心协调工具 + 6 个内置 Adapter 工具）；当客户端在 `initialize` 握手阶段声明支持 MCP Apps 扩展（`capabilities.extensions["io.modelcontextprotocol/ui"]`）时，额外暴露 **4 个 UI 工具**（1 个模型可见 + 3 个 `visibility: ["app"]` 内部工具）与资源 `ui://agent-bridge/monitor.html`。
+全部内置 Adapter 启用时，Server 暴露 **26 个基础工具**（20 个核心协调工具 + 6 个内置 Adapter 工具）；当客户端在 `initialize` 握手阶段声明支持 MCP Apps 扩展（`capabilities.extensions["io.modelcontextprotocol/ui"]`）时，额外暴露 **17 个 UI 工具**（1 个模型可见 `bridge_monitor` + 16 个 `visibility: ["app"]` 内部工具，总计 43 个）与资源 `ui://agent-bridge/monitor.html`。
 
 ### 1.1 按意图推荐的调用路径
 
@@ -21,16 +21,17 @@
 | 显式中止后台作业 | `job_cancel({ job_id })` 或 `job_cancel({ group_id })` | 实时核验 PID 身份后终止；未确认退出时返回 `cancel_failed` |
 | 检查与交付隔离 Worktree 改动 | `worktree_list` → `worktree_inspect` → `worktree_apply(dry_run=true/false)` → `worktree_cleanup` | 覆盖冲突预检、未跟踪/二进制安全处理、防未交付代码误删 |
 | 多 Agent 共享看板接力 | `board_post` / `board_list` / `board_read` / `board_update` / `board_archive` | 支持 `expected_revision` 乐观锁与 `claim=true` / `release_claim` 原子认领 |
-| 人类可视化实时监看（Antigravity） | `bridge_monitor` | 内部使用 `app_monitor_snapshot` / `app_job_cancel` / `app_job_resume`，零额外模型 Token 轮询 |
+| 人类可视化实时监看与受控交付（Antigravity） | `bridge_monitor` | 5-Tab Monitor v2（概览/协同板/成员/关系图/交付台 + 详情抽屉），内部使用 16 个 `app_*` 工具，零额外模型 Token 轮询 |
 
-### 1.2 保留核心工具名（`CORE_RESERVED_TOOL_NAMES`，24 个）
+### 1.2 保留核心工具名（`CORE_RESERVED_TOOL_NAMES`，37 个）
 
 以下名称受 `core/registry.mjs` 保护，外部插件不可注册同名工具：
 - 诊断：`bridge_status`、`agent_list`
 - 作业：`job_submit`、`job_resume`、`job_wait`、`job_status`、`job_events`、`job_result`、`job_cancel`、`job_list`
 - 工作区：`worktree_list`、`worktree_inspect`、`worktree_integrate`、`worktree_apply`、`worktree_cleanup`
 - 看板：`board_post`、`board_list`、`board_read`、`board_update`、`board_archive`
-- UI 监视面板：`bridge_monitor`、`app_monitor_snapshot`、`app_job_cancel`、`app_job_resume`
+- UI 监视面板（Monitor v2）：`bridge_monitor`、`app_monitor_snapshot`、`app_group_list`、`app_job_detail`、`app_board_list`、`app_board_read`、`app_board_post`、`app_board_update`、`app_graph_timeline`、`app_worktree_list`、`app_worktree_inspect`、`app_worktree_apply`、`app_worktree_integrate`、`app_worktree_return`、`app_worktree_cleanup`、`app_job_cancel`、`app_job_resume`
+- 永久禁止插件注册（`FORBIDDEN_PLUGIN_TOOL_NAMES`）：`app_worktree_approve`（合入审批令牌只能由本机人类 CLI `agent-bridge worktree approve` 签发，禁止内置或外部插件暴露同名工具）
 
 ### 1.3 组、等待与预算
 
@@ -168,6 +169,9 @@
 | `APPROVAL_REQUIRED` | `false` | — | `require_human` 策略下正式 `worktree_apply` 缺少令牌 → 请人类运行 `details.command` 中的 `agent-bridge worktree approve` |
 | `APPROVAL_STALE` | `false` | — | 审批签发后源 Worktree 或目标仓库 `HEAD` 已变化（原令牌已作废）→ 重新审阅并签发新令牌 |
 | `APPROVAL_INVALID` | `false` | — | 审批令牌无效、过期、已消费或与当前工作区/策略不匹配 → 重新签发 |
+| `REVIEW_INVALID` | `false` | — | Monitor 交付台跨请求 `review_id` 缺失、过期、已消费或不匹配操作/策略 → 重新执行预检或审阅 |
+| `REVIEW_STALE` | `false` | — | 预检后源 Worktree 或目标仓库发生漂移（原 `review_id` 已在交付锁内永久作废）→ 重新审阅并预检 |
+| `BOARD_SUPERSEDED` | `false` | — | 协同板事项已绑定更新的任务，拒绝旧任务回写或覆盖 → 刷新交付台并针对最新任务操作 |
 | `UNSUPPORTED_OPERATION` | `false` | — | 外部异步插件未声明 `capabilities.budgetEnforced: true`，请使用支持预算的执行器 |
 | `RESUME_LIMIT_EXCEEDED` | `false` | — | 谱系续聊次数已满，人工复核 |
 | `GROUP_JOB_LIMIT_EXCEEDED` | `false` | — | 组任务数已满，人工复核 |
@@ -223,8 +227,10 @@ node bin/agent-bridge.mjs gc --dry-run [--keep <N>] [--min-age-hours <H>]
 # 重新打包 Monitor UI 单文件 HTML（仅修改 ui/ 时执行）
 npm run build:ui
 
-# 离线确定性回归与门禁测试（18 套，含 I1-I12、G01-G20、v1.9 全部 P0/P1 契约）
+# 离线确定性回归与门禁测试（21 套后端测试 + 14 项 UI 单元测试，覆盖 I1-I12、G01-G20、v1.9 P0/P1、v1.10-v1.12 Monitor v2）
 npm test
+npm --prefix ui run typecheck
+npm --prefix ui run test
 
 # 真实多端集成测试（需本机已登录 Codex / DSH / Antigravity）
 npm run test:live

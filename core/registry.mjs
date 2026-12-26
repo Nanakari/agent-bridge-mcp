@@ -30,9 +30,26 @@ export const CORE_RESERVED_TOOL_NAMES = Object.freeze(
     "board_archive",
     "bridge_monitor",
     "app_monitor_snapshot",
+    "app_group_list",
+    "app_job_detail",
+    "app_board_list",
+    "app_board_read",
+    "app_board_post",
+    "app_board_update",
+    "app_graph_timeline",
+    "app_worktree_list",
+    "app_worktree_inspect",
+    "app_worktree_apply",
+    "app_worktree_integrate",
+    "app_worktree_return",
+    "app_worktree_cleanup",
     "app_job_cancel",
     "app_job_resume",
   ])
+);
+
+export const FORBIDDEN_PLUGIN_TOOL_NAMES = Object.freeze(
+  new Set(["app_worktree_approve"])
 );
 
 export function validateAdapterContract(adapter) {
@@ -73,7 +90,9 @@ export function validateAdapterContract(adapter) {
         errors.push("Every adapter tool must have a string `name`.");
       } else {
         if (CORE_RESERVED_TOOL_NAMES.has(tool.name)) {
-          errors.push(`Tool name "${tool.name}" collides with reserved core tool name.`);
+          errors.push(`Tool name "${tool.name}" collides with reserved core tool.`);
+        } else if (FORBIDDEN_PLUGIN_TOOL_NAMES.has(tool.name)) {
+          errors.push(`Tool name "${tool.name}" is forbidden for adapter plugins.`);
         }
         if (seenInAdapter.has(tool.name)) {
           errors.push(`Duplicate tool name "${tool.name}" inside adapter "${adapter.id}".`);

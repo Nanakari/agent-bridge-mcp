@@ -12,6 +12,7 @@ export const CORE_RESERVED_TOOL_NAMES = Object.freeze(
     "agent_list",
     "job_submit",
     "job_resume",
+    "job_wait",
     "job_status",
     "job_events",
     "job_result",
@@ -59,6 +60,8 @@ export function validateAdapterContract(adapter) {
   }
   if (!adapter.capabilities || typeof adapter.capabilities !== "object") {
     errors.push("Adapter must declare capabilities object.");
+  } else if (adapter.capabilities.budgetEnforced !== undefined && typeof adapter.capabilities.budgetEnforced !== "boolean") {
+    errors.push("capabilities.budgetEnforced must be a boolean.");
   }
   if (!Array.isArray(adapter.tools) || adapter.tools.length === 0) {
     errors.push("Adapter must expose at least one tool in tools[].");

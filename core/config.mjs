@@ -6,6 +6,24 @@ import { getConfigPath } from "../lib/paths.mjs";
 const VALID_SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
 const VALID_LOG_MODES = new Set(["metadata-only", "redacted-preview", "full-debug"]);
 
+export const BUDGET_FIELDS = Object.freeze({
+  maxResumeAttempts: { default: 32, minimum: 0, env: "AGENT_BRIDGE_MAX_RESUME_ATTEMPTS" },
+  maxGroupJobs: { default: 256, minimum: 1, env: "AGENT_BRIDGE_MAX_GROUP_JOBS" },
+  maxCumulativeExecutionSec: { default: 86400, minimum: 1, env: "AGENT_BRIDGE_MAX_CUMULATIVE_EXECUTION_SEC" },
+  maxGroupWallClockSec: { default: 86400, minimum: 1, env: "AGENT_BRIDGE_MAX_GROUP_WALL_CLOCK_SEC" },
+});
+
+export function validateBudget(budget) {
+  if (!budget || typeof budget !== "object" || Array.isArray(budget)) return "Expected a budget object.";
+  for (const [key, value] of Object.entries(budget)) {
+    if (!Object.hasOwn(BUDGET_FIELDS, key)) return `Unknown budget field "${key}".`;
+    const { minimum } = BUDGET_FIELDS[key];
+    if (!Number.isInteger(value) || value < minimum || value > 31536000) {
+      return `${key} must be an integer between ${minimum} and 31536000.`;
+    }
+  }
+}
+
 const DEFAULT_CONFIG = Object.freeze({
   schemaVersion: "1.7",
   policy: {
@@ -15,6 +33,7 @@ const DEFAULT_CONFIG = Object.freeze({
     logMode: "metadata-only",
     maxDepth: 2,
     maxConcurrentJobs: 8,
+    ...Object.fromEntries(Object.entries(BUDGET_FIELDS).map(([k, v]) => [k, v.default])),
     syncWaitSec: 110,
   },
   adapters: {
@@ -44,6 +63,11 @@ function validateFileConfig(parsed) {
       errors.push("`policy` must be an object.");
     } else {
       const p = parsed.policy;
+      for (const key of Object.keys(BUDGET_FIELDS)) {
+        if (p[key] === undefined) continue;
+        const error = validateBudget({ [key]: p[key] });
+        if (error) errors.push(`policy.${error}`);
+      }
       if (p.maxSandbox !== undefined && !VALID_SANDBOXES.has(p.maxSandbox)) {
         errors.push(`Invalid policy.maxSandbox "${p.maxSandbox}".`);
       }

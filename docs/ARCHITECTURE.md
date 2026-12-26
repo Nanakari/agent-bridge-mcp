@@ -1,6 +1,6 @@
 # Agent Bridge MCP 系统架构文档（Architecture）
 
-- **对应基线**：`v1.8.0`（SQLite Schema v9）
+- **对应基线**：`v1.8.0` + v1.9 第一阶段（SQLite Schema v10）
 - **配套文档**：[PRD.md](./PRD.md) · [THREAT_MODEL.md](./THREAT_MODEL.md) · [ROADMAP.md](./ROADMAP.md) · [REFERENCE.md](./REFERENCE.md)
 
 ---
@@ -35,7 +35,7 @@ flowchart TD
     end
 
     subgraph Store["Local Persistent State"]
-        DB["SQLite WAL Schema v9 (lib/db.mjs)"]
+        DB["SQLite WAL Schema v10 (lib/db.mjs)"]
         Art["Artifacts: payloads / results / events.jsonl / logs"]
     end
 
@@ -69,6 +69,7 @@ flowchart TD
 
 | 模块 / 存储 | 状态所有权 | 允许写入者 | 崩溃后恢复责任 |
 |---|---|---|---|
+| `job_groups` 表 | 组标识、创建者、创建时间、首启动毫秒时间戳与持久化预算 | `lib/job_budget.mjs` 在提交及认领事务内维护，同库调用者共享 |
 | `jobs` 表 | 作业全生命周期、谱系、心跳、Outbox 终态事件 | `server.mjs`（提交/取消/对账）、`job_worker.mjs`（运行/心跳/终态） | 下一次 `server.mjs` 启动或读取时经 `reconcileAllStaleActiveJobs` 核验 PID 身份并收敛 |
 | `session_locks` / `session_generations` | 外部会话跨进程排他租约与单调世代号 | `withCrossProcessSessionLock`（Worker 内） | 租约到期（35s）或持有者失活后由新世代抢占，旧持有者因 `leaseLost` 不可逆中止 |
 | `worktrees` 表 | 受管工作区元信息、交付快照摘要与互斥操作令牌 | `core/execution.mjs`、`lib/worktrees.mjs`、`lib/jobs.mjs`、`lib/job_worker.mjs` | 过期或孤儿操作锁经活跃作业核验后回收；异常目录标记 `cleanup_required` |
@@ -81,7 +82,7 @@ flowchart TD
 
 ```mermaid
 erDiagram
-    JOB_GROUP ||--o{ JOB : "groups (Proposed v1.9)"
+    JOB_GROUP |o--o{ JOB : "group_id"
     JOB ||--o{ JOB : "resume_of / parent_job_id / root_job_id"
     JOB }o--o| SESSION : "serializes via session_key"
     JOB }o--o| WORKTREE : "owns or inherits worktree_id"
@@ -97,10 +98,20 @@ erDiagram
 | `jobId` | `Implemented` | 单次执行的唯一记录 | 是（直至历史清理） |
 | `sessionId` / `sessionKey` | `Implemented` | 外部 Agent 会话标识（`adapter:sessionId`），用于续聊与并发互斥 | 是（跨多次 `job_resume` 复用） |
 | `rootJobId` | `Implemented` | 单条续聊链的根作业 ID（`attempt = 1, 2, ...`） | 是 |
-| `groupId` | `Proposed` (v1.9) | 同一批并行委派（Fan-out）的任务组标识，用于批量等待/取消/预算汇总 | 是 |
+| `groupId` | `Implemented` | 同一批并行委派（Fan-out）的任务组标识，用于批量等待/取消/预算汇总 | 是 |
 | `boardItemId` | `Implemented` | 人类与多 Agent 共同跟踪的业务协作事项 | 是（独立于单次执行） |
 
 > **设计红线**：绝不将 `Board Item`、`Session`、`Job Group` 强行合并为单一实体——一个业务事项可能经历多组并行任务，一条续聊链只对应一个外部会话。
+
+### 2.2 组准入与执行结算
+
+Schema v10 在迁移事务中增加 `jobs.group_id`、`resume_limit`、`reserved_ms`、`deadline_ms`，建立组与会话历史索引，并从可用元数据补齐旧终态会话键。v9 任务保持未归组，原幂等指纹与结果文件不变。
+
+1. `submitJob` 在同一个 `BEGIN IMMEDIATE` 中先查幂等，再按原 Job 或 Adapter 会话键确定父任务。同一 `session_key` 的多个历史根共享续聊次数和最严 `resume_limit`，以根集合统计所有分支的续聊行，历史初始根不计，也不改写旧 ID 或指纹。按组统计全部已创建行。外部异步插件必须声明 `capabilities.budgetEnforced: true` 才可归组或显式设置预算。预算检查、限额收紧、预留和插入一起提交或回滚。
+2. 活动态按预留与已运行时长的较大值占用累计预算。认领事务首次写入 `first_started_ms`，把组墙钟终点与启动时间加预留时长取较早值写入 `deadline_ms`。Worker 使用独立定时器和 Adapter 截止时间，每 200 ms 检查组内后续收紧，断连不影响执行。`BUDGET_TIMEOUT` 随 Abort Signal 穿过会话锁，CLI 在工作区收尾前区分超时和手动取消，HTTP 映射为 `DEADLINE_EXCEEDED`。
+3. 终态事务按启动至结束的毫秒数结算并释放预留。未启动任务结算为零，`cancel_failed` 保留占位。延迟发现进程已退出时，`interrupted` 以及从 `cancelling` / `cancel_failed` 收敛的 `cancelled` 均以 `min(finished_at, max(deadline_ms, last_heartbeat_at))` 封顶，实时取消按实际时间结算。若已确认 Worker 消失且过期子进程仍在运行，对账通过 `safeKillVerifiedProcessTree` 再次实时核验身份。成功终止后按实际时间结算为 `timed_out`，未确认则保持 `cancel_failed`。无常驻调度器，孤儿处置依赖下次对账。
+4. `job_wait` 与组取消读取一次有序成员列表。等待以 200 ms 为间隔轮询未结束任务。心跳超过 45 秒、已过执行截止时间或 Worker PID 已消失时，按 Job 共享后台身份核验，前次核验结束 2 秒后才可再次触发。普通请求最多占 12 个槽位，`bridge_monitor` 等控制查询与普通请求合计最多 16 个。
+5. Windows 的 `taskkill /T` 与启动器退出分别确认。判定前等待杀树结果。杀树失败后，Worker 可通过自有句柄停止直接子进程，仍持久化 `meta.treeUnconfirmed` 并保留占位。后续 PID 消失或复用不能证明后代退出。
 
 ---
 
@@ -126,6 +137,9 @@ stateDiagram-v2
     cancelling --> cancelled : "Child exit confirmed"
     cancelling --> cancel_failed : "Termination unconfirmed (holds quota)"
     cancel_failed --> cancelling : "Subsequent job_cancel retry"
+    cancel_failed --> cancelled : "Reconciled exit without unresolved tree"
+    cancel_failed --> timed_out : "Expired orphan tree stopped"
+    cancelling --> timed_out : "Expired orphan tree stopped"
     succeeded --> [*]
     failed --> [*]
     timed_out --> [*]
@@ -207,7 +221,7 @@ stateDiagram-v2
 | 目标仓库存在未提交改动时调用 `apply` | 拒绝写入并返回 `WORKTREE_DIRTY_TARGET`，防止污染未提交工作 | 先提交或执行 `git stash -u`（仅 `git add` 仍不通过干净检查），或采用 `v1.9` 的 Commit-first / 独立 Integration Worktree 集成路径 |
 | 结果已被 GC 清理 | 明确返回 `RESULT_EXPIRED` 与过期时间，不返回虚假空结果 | 决定重新执行或查阅日志/Worktree 产物 |
 | 配置文件语法或 Schema 损坏 | 启动与调用立即 Fail-Closed 拒绝执行型工具，返回 `CONFIG_CORRUPT` 并保持 `bridge_status` / `doctor` 可用 | 修复 `bridge.config.json` 后重试 |
-| 预算耗尽（`Proposed` v1.9） | 拒绝新的受限提交或续聊，返回预算超限错误码与汇总统计 | 人类调整预算上限或结束任务 |
+| 预算耗尽 | 拒绝新的受限提交或续聊，返回预算超限错误码与汇总统计 | 人类调整预算上限或结束任务 |
 | 审批后代码发生漂移（`Proposed` v1.x） | 使原审批快照失效并拒绝应用 | 重新审阅最新 Diff 后再次确认 |
 
 ---
@@ -218,7 +232,7 @@ stateDiagram-v2
 
 | 应当稳定承诺（外部契约） | 应当保留演进空间（内部实现） |
 |---|---|
-| Job 终态不可逆语义与活跃态占位规则 | SQLite 具体表结构与 Schema 版本号（当前 v9） |
+| Job 终态不可逆语义与活跃态占位规则 | SQLite 具体表结构与 Schema 版本号（当前 v10） |
 | 同一会话并发互斥语义 | Fencing 租约轮询间隔与内部表设计 |
 | 主控断连不杀后台 Worker | Detached Worker 启动方式与心跳周期（当前 15s） |
 | `request_key` 幂等作用域（活动 + 成功） | 内部索引与指纹哈希算法 |

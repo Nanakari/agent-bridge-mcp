@@ -13,14 +13,15 @@ import {
   parsePositiveIntEnv,
 } from "./lib/paths.mjs";
 import { closeAllDbs } from "./lib/db.mjs";
-import { loadBridgeConfig, getAdapterConfig } from "./core/config.mjs";
+import { GROUP_PATTERN } from "./lib/job_budget.mjs";
+import { BUDGET_FIELDS, loadBridgeConfig, getAdapterConfig } from "./core/config.mjs";
 import {
   getCallerInfo,
   getSandboxPolicyInfo,
   getWorktreesSummary,
   assertCallGuard,
 } from "./core/execution.mjs";
-import { getDefaultRegistry } from "./adapters/index.mjs";
+import { BUILTIN_ADAPTERS, getDefaultRegistry } from "./adapters/index.mjs";
 import {
   migrateLegacyJsonBoardToSqlite,
   getBoardSummary,
@@ -37,6 +38,8 @@ import {
   getJobResult,
   getJobWorktreeDiff,
   cancelJob,
+  cancelJobs,
+  waitForJobs,
   listJobs,
   getJobsSummary,
   reconcileAllStaleActiveJobs,
@@ -138,6 +141,11 @@ function loadMonitorHtml() {
 
 const MAX_STDIN_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_CONCURRENT_SYNC_CALLS = 16;
+const CONTROL_RESERVE = 4;
+const CONTROL_TOOLS = new Set([
+  "job_cancel", "app_job_cancel", "job_status", "bridge_status", "job_list",
+  "job_events", "job_result", "app_monitor_snapshot", "bridge_monitor",
+]);
 
 class ProtocolError extends Error {
   constructor(code, message) {
@@ -151,6 +159,7 @@ class ProtocolError extends Error {
 // Sending `notifications/initialized` while in NEW is ignored (never bypasses `initialize`!).
 let connectionState = "NEW";
 const activeSyncRequests = new Map();
+let activeGeneralSyncCount = 0;
 
 function isAcceptingRpc() {
   return connectionState === "INITIALIZED" || connectionState === "READY";
@@ -171,6 +180,19 @@ const registry = await getDefaultRegistry();
 const ASYNC_TARGETS = registry.getAsyncTargetNames();
 const AGENT_RECIPIENTS = [...registry.getValidAgentNames(), "all"];
 
+const GROUP_ID = {
+  type: "string", pattern: GROUP_PATTERN,
+  description: "Explicit, case-sensitive local group. Resumes inherit the original group.",
+};
+const JOB_OPTIONS = {
+  group_id: GROUP_ID,
+  budget: {
+    type: "object", additionalProperties: false,
+    description: "Tighten execution limits. Accepted limits persist for the group or resume lineage.",
+    properties: Object.fromEntries(Object.entries(BUDGET_FIELDS).map(([key, field]) =>
+      [key, { type: "integer", minimum: field.minimum, maximum: 31536000 }])),
+  },
+};
 const CORE_TOOLS = [
   {
     name: "bridge_status",
@@ -202,6 +224,7 @@ const CORE_TOOLS = [
       type: "object",
       required: ["target", "params"],
       properties: {
+        ...JOB_OPTIONS,
         target: {
           type: "string",
           enum: ASYNC_TARGETS,
@@ -254,6 +277,7 @@ const CORE_TOOLS = [
       type: "object",
       required: ["job_id"],
       properties: {
+        ...JOB_OPTIONS,
         job_id: { type: "string", description: "Source terminal job ID with captured session_id." },
         prompt: {
           type: "string",
@@ -307,6 +331,22 @@ const CORE_TOOLS = [
           description:
             "If true, do not inherit the parent job's linked board_item_id (useful if the old board item was archived).",
         },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "job_wait",
+    description: "Wait for any/all terminal states in job_ids or a frozen group snapshot. Returns summaries only. Timeout or disconnect never cancels jobs.",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      oneOf: [{ required: ["job_ids"] }, { required: ["group_id"] }],
+      properties: {
+        job_ids: { type: "array", items: { type: "string" }, minItems: 1 },
+        group_id: GROUP_ID,
+        mode: { type: "string", enum: ["all", "any"], default: "all" },
+        wait_sec: { type: "integer", minimum: 1, maximum: 150, default: 90 },
       },
       additionalProperties: false,
     },
@@ -384,11 +424,12 @@ const CORE_TOOLS = [
   {
     name: "job_cancel",
     description:
-      "Safely cancel an active (or cancel_failed) asynchronous job: verifies process identity before killing to prevent PID-reuse mis-kills, and reports truthful `cancelled` or `cancel_failed` status.",
+      "Cancel one job or a group snapshot with per-job results and partial failures. For each job, verifies process identity before killing to prevent PID-reuse mis-kills, and reports truthful `cancelled` or `cancel_failed` status.",
     inputSchema: {
       type: "object",
-      required: ["job_id"],
+      oneOf: [{ required: ["job_id"] }, { required: ["group_id"] }],
       properties: {
+        group_id: GROUP_ID,
         job_id: { type: "string", description: "Job ID to cancel." },
       },
       additionalProperties: false,
@@ -397,11 +438,12 @@ const CORE_TOOLS = [
   {
     name: "job_list",
     description:
-      "List recent and active asynchronous background jobs with optional status/target filters.",
+      "List recent and active asynchronous background jobs with optional status/target and exact group_id filters.",
     annotations: { readOnlyHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",
       properties: {
+        group_id: GROUP_ID,
         status: {
           type: "string",
           enum: [
@@ -749,6 +791,8 @@ const UI_TOOLS = [
       type: "object",
       required: ["job_id"],
       properties: {
+        ...JOB_OPTIONS,
+        request_key: { type: "string" },
         job_id: { type: "string", description: "Source job ID with captured session_id." },
         prompt: { type: "string", description: "Optional continuation prompt." },
         timeout_sec: { type: "integer", minimum: 5, maximum: 1800, description: "Optional timeout override." },
@@ -758,10 +802,16 @@ const UI_TOOLS = [
   },
 ];
 
-const BASE_TOOLS = [...CORE_TOOLS, ...registry.getAllToolDefinitions()];
+// These controls belong to the bridge, never to the adapter payload.
+const RUNNER_TOOLS = registry.getAllToolDefinitions().map((tool) => {
+  if (!BUILTIN_ADAPTERS.includes(registry.getToolEntry(tool.name).adapter)) return tool;
+  const schema = tool.inputSchema;
+  return { ...tool, inputSchema: { ...schema, properties: { ...schema.properties, ...JOB_OPTIONS } } };
+});
+const BASE_TOOLS = [...CORE_TOOLS, ...RUNNER_TOOLS];
 
 function getActiveTools() {
-  return isUiAppEnabled() ? [...CORE_TOOLS, ...UI_TOOLS, ...registry.getAllToolDefinitions()] : BASE_TOOLS;
+  return isUiAppEnabled() ? [...CORE_TOOLS, ...UI_TOOLS, ...RUNNER_TOOLS] : BASE_TOOLS;
 }
 
 function getActiveTool(name) {
@@ -992,7 +1042,7 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
   validateArgsAgainstSchema(tool, args);
 
   if (name === "job_submit") {
-    const targetTool = getActiveTool(args.target);
+    const targetTool = registry.getToolEntry(args.target)?.tool;
     if (!targetTool) {
       throw new ProtocolError(-32602, `Invalid job_submit target: ${args.target}`);
     }
@@ -1067,6 +1117,8 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
         signal,
         onProgress,
       });
+    case "job_wait":
+      return await waitForJobs(args, { signal });
     case "job_status":
       return await getJobStatus(args.job_id);
     case "job_events":
@@ -1074,7 +1126,7 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
     case "job_result":
       return await getJobResult(args.job_id, args);
     case "job_cancel":
-      return await cancelJob(args.job_id);
+      return await cancelJobs(args);
     case "job_list":
       return { jobs: await listJobs(args) };
     case "worktree_list":
@@ -1305,12 +1357,21 @@ async function handleRequest(msg) {
           sendError(id, -32600, `Duplicate in-flight request id: ${String(id)}`);
           return;
         }
+        // Reserve at admission, before dispatch, including Wait-then-Promote
+        // and any blocking plugin. Control calls may use all 16 slots.
+        const generalLimit = MAX_CONCURRENT_SYNC_CALLS - CONTROL_RESERVE;
+        const general = !CONTROL_TOOLS.has(toolName);
+        if (general && activeGeneralSyncCount >= generalLimit) {
+          sendError(id, -32000, `${toolName} overloaded: general sync capacity (${generalLimit}) reached. ${CONTROL_RESERVE} slots reserved for control requests. Retry later.`);
+          return;
+        }
         if (activeSyncRequests.size >= MAX_CONCURRENT_SYNC_CALLS) {
           sendError(id, -32000, `Server overloaded: max concurrent sync calls (${MAX_CONCURRENT_SYNC_CALLS}) reached.`);
           return;
         }
         const controller = new AbortController();
         activeSyncRequests.set(reqKey, controller);
+        if (general) activeGeneralSyncCount++;
         const progressToken = params?._meta?.progressToken;
         const onProgress =
           progressToken !== undefined && progressToken !== null
@@ -1399,6 +1460,7 @@ async function handleRequest(msg) {
           });
         } finally {
           activeSyncRequests.delete(reqKey);
+          if (general) activeGeneralSyncCount--;
         }
         return;
       }

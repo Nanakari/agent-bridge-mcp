@@ -159,10 +159,11 @@ function buildDshHeadlessPatch(dshHome, { provider, model } = {}) {
 
 export async function runDshHeadless(params, runtimeOpts = {}) {
   const cleanSid = params?.session_id ? String(params.session_id).trim() : "";
-  const { deadlineMs } = computeDeadline(
+  const { deadlineMs: localDeadline } = computeDeadline(
     params?.timeout_sec,
     Boolean(runtimeOpts.allowLongTimeout)
   );
+  const deadlineMs = Math.min(localDeadline, runtimeOpts.deadlineMs ?? Infinity);
   const sanitizedParams = { ...params };
   if (cleanSid) sanitizedParams.session_id = cleanSid;
   else delete sanitizedParams.session_id;
@@ -390,6 +391,7 @@ async function runDshHeadlessImpl(
       childExitConfirmed: res.childExitConfirmed,
       terminationStatus: res.terminationStatus,
       ...(res.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
+      ...(res.treeUnconfirmed ? { treeUnconfirmed: true } : {}),
       durationMs: res.durationMs,
       cwd: effectiveCwd,
       sandbox: effectiveSandbox,

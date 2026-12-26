@@ -120,10 +120,11 @@ export async function runCodexExec(params, runtimeOpts = {}) {
     params?.session_id !== undefined && params?.session_id !== null
       ? normalizeCodexSessionId(params.session_id)
       : "";
-  const { deadlineMs } = computeDeadline(
+  const { deadlineMs: localDeadline } = computeDeadline(
     params?.timeout_sec,
     Boolean(runtimeOpts.allowLongTimeout)
   );
+  const deadlineMs = Math.min(localDeadline, runtimeOpts.deadlineMs ?? Infinity);
   return await withCrossProcessSessionLock(
     "codex",
     cleanSessionId,
@@ -435,6 +436,7 @@ async function runCodexExecImpl(
       childExitConfirmed: res.childExitConfirmed,
       terminationStatus: res.terminationStatus,
       ...(res.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
+      ...(res.treeUnconfirmed ? { treeUnconfirmed: true } : {}),
       durationMs: res.durationMs,
       cwd: effectiveCwd,
       sandbox: effectiveSandbox,
@@ -583,6 +585,7 @@ export async function runCodexReview(
       childExitConfirmed: execRes.childExitConfirmed,
       terminationStatus: execRes.terminationStatus,
       ...(execRes.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
+      ...(execRes.treeUnconfirmed ? { treeUnconfirmed: true } : {}),
       durationMs: execRes.durationMs,
       cwd: workdir,
       effectiveSandbox: "read-only",
@@ -647,7 +650,7 @@ export async function runCodexReview(
     stdinText,
     timeoutSec: clampedTimeoutSec,
     maxTimeoutSec: maxTimeout,
-    deadlineMs,
+    deadlineMs: Math.min(deadlineMs, runtimeOpts.deadlineMs ?? Infinity),
     signal: runtimeOpts.signal || null,
     onSpawn: runtimeOpts.onSpawn || null,
   });
@@ -689,6 +692,7 @@ export async function runCodexReview(
     childExitConfirmed: res.childExitConfirmed,
     terminationStatus: res.terminationStatus,
     ...(res.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
+    ...(res.treeUnconfirmed ? { treeUnconfirmed: true } : {}),
     durationMs: res.durationMs,
     cwd: workdir,
     ...meta,

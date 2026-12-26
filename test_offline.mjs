@@ -5,12 +5,13 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { spawn, spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.join(__dirname, "server.mjs");
 
 const STRIPPED_BRIDGE_ENV_KEYS = [
+  "BRIDGE_CALLER",
   "AGENT_BRIDGE_DATA_DIR",
   "AGENT_BRIDGE_DB_PATH",
   "AGENT_BRIDGE_LOGS_DIR",
@@ -21,6 +22,10 @@ const STRIPPED_BRIDGE_ENV_KEYS = [
   "AGENT_BRIDGE_ALLOW_DANGEROUS",
   "AGENT_BRIDGE_MAX_DEPTH",
   "AGENT_BRIDGE_MAX_CONCURRENT_JOBS",
+  "AGENT_BRIDGE_MAX_RESUME_ATTEMPTS",
+  "AGENT_BRIDGE_MAX_GROUP_JOBS",
+  "AGENT_BRIDGE_MAX_CUMULATIVE_EXECUTION_SEC",
+  "AGENT_BRIDGE_MAX_GROUP_WALL_CLOCK_SEC",
   "AGENT_BRIDGE_LOG_MODE",
   "AGENT_BRIDGE_ENABLE_UI",
   "AGENT_BRIDGE_SYNC_WAIT_SEC",
@@ -282,6 +287,597 @@ process.exit(0);
   return scriptPath;
 }
 
+// Deterministic Windows success fixture. Sandboxed Windows can deny taskkill
+// even for a child we spawned. Only emulate /T for this exact mock CLI, which
+// never creates descendants, and acknowledge it only after its real exit.
+// Production code, non-fixture PIDs and failure-path tests use no such hook.
+function mockLeafTreeEnv(dir, script) {
+  if (process.platform !== "win32") return {};
+  const preload = path.join(dir, "mock-leaf-tree.mjs");
+  fs.writeFileSync(preload, `
+    import cp from "node:child_process";
+    import { EventEmitter } from "node:events";
+    import { syncBuiltinESMExports } from "node:module";
+    import path from "node:path";
+    if (path.basename(process.argv[1] || "") === "job_worker.mjs") {
+      const original = cp.spawn;
+      const leaves = new Map();
+      cp.spawn = (command, args, options) => {
+        if (command === "taskkill" && leaves.has(Number(args[1]))) {
+          const leaf = leaves.get(Number(args[1]));
+          const result = new EventEmitter();
+          leaf.once("exit", () => result.emit("close", 0));
+          if (!leaf.kill("SIGKILL")) queueMicrotask(() => result.emit("close", 1));
+          return result;
+        }
+        const child = original(command, args, options);
+        if (command === process.execPath && args[0] === ${JSON.stringify(script)}) {
+          leaves.set(child.pid, child);
+          child.once("exit", () => leaves.delete(child.pid));
+        }
+        return child;
+      };
+      syncBuiltinESMExports();
+    }
+  `);
+  return { NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` };
+}
+
+async function testJobGroups(tmpRoot) {
+  const { getDb, closeAllDbs } = await import("./lib/db.mjs");
+  const { getBudgetPolicy } = await import("./core/execution.mjs");
+  const { waitForJobs, cancelJobs, reconcileStaleActiveJob } = await import("./lib/jobs.mjs");
+  const { isPidAlive } = await import("./lib/proc.mjs");
+  const dir = path.join(tmpRoot, "suite16");
+  fs.mkdirSync(dir);
+  const script = path.join(dir, "codex.mjs");
+  fs.writeFileSync(script, `
+    import { randomUUID } from "node:crypto";
+    let prompt = "";
+    for await (const chunk of process.stdin) prompt += chunk;
+    const args = process.argv.slice(2);
+    const sid = args.includes("resume") ? args.at(-2) : randomUUID();
+    const emit = (event) => console.log(JSON.stringify(event));
+    emit({ type: "thread.started", thread_id: sid });
+    if (prompt.includes("hang")) await new Promise(resolve => setTimeout(resolve, 30000));
+    emit({ type: "item.completed", item: { id: "a", type: "agent_message", text: "PRIVATE_RESULT_BODY" } });
+    emit({ type: "turn.completed", usage: {} });
+  `);
+  const env = createIsolatedBridgeEnv(dir, { AGENT_BRIDGE_CODEX_JS: script });
+  const leafEnv = mockLeafTreeEnv(dir, script);
+  const clients = [];
+  const oldEnv = { ...process.env };
+  const init = async (override = {}) => {
+    const c = new McpTestClient({ ...env, ...leafEnv, ...override });
+    clients.push(c);
+    await c.request("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } } },
+      clientInfo: { name: "suite16", version: "1" },
+    });
+    return c;
+  };
+  try {
+    Object.assign(process.env, env);
+    const file = { maxResumeAttempts: 9, maxGroupJobs: 16, maxCumulativeExecutionSec: 80, maxGroupWallClockSec: 70 };
+    fs.writeFileSync(env.AGENT_BRIDGE_CONFIG_PATH, JSON.stringify({ policy: file }));
+    const envLimits = {
+      AGENT_BRIDGE_MAX_RESUME_ATTEMPTS: "12", AGENT_BRIDGE_MAX_GROUP_JOBS: "14",
+      AGENT_BRIDGE_MAX_CUMULATIVE_EXECUTION_SEC: "90", AGENT_BRIDGE_MAX_GROUP_WALL_CLOCK_SEC: "50",
+    };
+    Object.assign(process.env, envLimits);
+    assert.deepEqual(getBudgetPolicy({ ...file, maxResumeAttempts: 11, maxCumulativeExecutionSec: 60 }), {
+      maxResumeAttempts: 9, maxGroupJobs: 14, maxCumulativeExecutionSec: 60, maxGroupWallClockSec: 50,
+    });
+    assert.throws(() => getBudgetPolicy({ maxGroupJobs: -1 }), /INVALID_ARGUMENTS/);
+    for (const k of Object.keys(envLimits)) delete process.env[k];
+
+    // Reopen a populated v9 layout. Existing rows and request fingerprints survive.
+    let db = getDb();
+    const legacy = "job-20261226-ace000000001";
+    const legacyB = "job-20261226-ace000000002";
+    db.prepare(`INSERT INTO jobs(job_id,target,status,caller,depth,created_at,updated_at,request_fingerprint)
+      VALUES (?, 'codex_run','succeeded','codex',0,'2026-12-01','2026-12-01','legacy-fp')`).run(legacy);
+    db.prepare("UPDATE jobs SET meta_json = ? WHERE job_id = ?").run(JSON.stringify({ sessionId: "legacy-sid" }), legacy);
+    db.prepare("UPDATE jobs SET root_job_id = job_id WHERE job_id = ?").run(legacy);
+    db.prepare(`INSERT INTO jobs(job_id, root_job_id, session_key, meta_json, target, status, caller, depth,
+                 created_at, updated_at, request_fingerprint)
+      VALUES (?, ?, 'codex:legacy-sid', '{"sessionId":"legacy-sid"}', 'codex_run','succeeded','codex',0,
+              '2026-12-02','2026-12-02','legacy-fp-B')`).run(legacyB, legacyB);
+    db.exec(`
+      DROP INDEX idx_jobs_group;
+      DROP INDEX idx_jobs_session_history;
+      DROP TABLE job_groups;
+      ALTER TABLE jobs DROP COLUMN group_id;
+      ALTER TABLE jobs DROP COLUMN resume_limit;
+      ALTER TABLE jobs DROP COLUMN reserved_ms;
+      ALTER TABLE jobs DROP COLUMN deadline_ms;
+      PRAGMA user_version = 9;
+    `);
+    closeAllDbs();
+    db = getDb();
+    const row = (id) => db.prepare("SELECT * FROM jobs WHERE job_id = ?").get(id);
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 10);
+    assert.equal(row(legacy).group_id, null);
+    assert.equal(row(legacy).request_fingerprint, "legacy-fp");
+    assert.equal(row(legacy).session_key, "codex:legacy-sid");
+    const [client, ...others] = await Promise.all(Array.from({ length: 4 }, init));
+    const call = async (name, args = {}) => {
+      const result = await client.callTool(name, args);
+      assert.ok(!result.isError && result.json, result.text);
+      return result.json;
+    };
+    const error = async (name, args, code) => {
+      const res = await client.callTool(name, args);
+      assert.equal(res.structuredContent?.error?.code, code, res.text);
+      assert.equal(res.structuredContent.error.retryable, false);
+      return res.structuredContent.error.details;
+    };
+    const params = { prompt: "quick", cwd: dir, timeout_sec: 20 };
+    const submit = { target: "codex_run", params };
+    const tools = (await client.request("tools/list")).tools;
+    for (const name of ["job_submit", "job_resume", "app_job_resume", "codex_run", "codex_review", "agy_run", "claude_run", "dsh_run", "llm_run"]) {
+      const props = tools.find((t) => t.name === name).inputSchema.properties;
+      assert.ok(props.group_id && props.budget, name);
+    }
+    assert.equal(tools.find((t) => t.name === "job_wait").annotations.readOnlyHint, true);
+    for (const group_id of ["", "../bad", " hi", "a b", "a".repeat(65)]) {
+      await error("job_submit", { ...submit, group_id }, "INVALID_ARGUMENTS");
+    }
+    for (const args of [{}, { job_ids: [] }, { group_id: "empty" }, { job_ids: ["bad"] },
+      { job_ids: [legacy], group_id: "g" }]) {
+      await error("job_wait", args, "INVALID_ARGUMENTS");
+    }
+    for (const args of [{}, { job_id: legacy, group_id: "g" }]) {
+      await error("job_cancel", args, "INVALID_ARGUMENTS");
+    }
+    await assert.rejects(client.callTool("job_wait", { job_ids: [legacy], wait_sec: 0 }), { code: -32602 });
+
+    let serial = 0;
+    function fixture(status, group = "states", worker = null) {
+      const id = "job-20261226-" + (++serial).toString(16).padStart(12, "0");
+      const ts = new Date().toISOString();
+      db.prepare(`INSERT INTO jobs(job_id,target,status,caller,depth,created_at,updated_at,group_id,worker_pid,error)
+        VALUES (?, 'codex_run', ?, 'codex', 0, ?, ?, ?, ?, ?)`)
+        .run(id, status, ts, ts, group, worker, status === "failed" ? "E".repeat(700) : null);
+      return id;
+    }
+    const terminal = ["failed", "interrupted", "timed_out", "cancelled", "succeeded"].map((s) => fixture(s));
+    const active = fixture("cancel_failed", "states", process.pid);
+    const missing = "job-20261226-aaaaaaaaaaaa";
+    const all = await call("job_wait", { job_ids: [terminal[1], ...terminal, terminal[0]] });
+    assert.equal(all.conditionMet, true);
+    assert.deepEqual(all.finished.map((j) => j.jobId), [terminal[1], terminal[0], ...terminal.slice(2)]);
+    assert.equal(all.finished[1].error.length, 512);
+    for (const id of terminal) {
+      const any = await call("job_wait", { job_ids: [active, id, missing], mode: "any" });
+      assert.equal(any.conditionMet, true);
+      assert.equal(any.pending[0].status, "cancel_failed");
+      assert.deepEqual(any.missing, [missing]);
+    }
+    const incomplete = await call("job_wait", { job_ids: [missing, active, terminal[0], missing] });
+    assert.deepEqual(incomplete.missing, [missing]);
+    assert.equal(incomplete.conditionMet, false);
+    assert.equal(incomplete.waitExpired, false);
+    const snapshotId = fixture("running", "snapshot", process.pid);
+    const waiting = waitForJobs({ group_id: "snapshot", wait_sec: 2 });
+    const extra = fixture("running", "snapshot", process.pid);
+    db.prepare("UPDATE jobs SET status='succeeded' WHERE job_id=?").run(snapshotId);
+    const frozen = await waiting;
+    assert.equal(frozen.conditionMet, true);
+    assert.deepEqual(frozen.finished.map((j) => j.jobId), [snapshotId]);
+    const controller = new AbortController();
+    const aborting = waitForJobs({ job_ids: [extra] }, { signal: controller.signal });
+    controller.abort();
+    await assert.rejects(aborting, { name: "AbortError" });
+    assert.equal(row(extra).status, "running");
+
+    // The 13th blocking call must fail at tools/call while cancellation and reads work.
+    const waitingIds = Array.from({ length: 12 }, () => client.sendRawRequest("tools/call", {
+      name: "job_wait", arguments: { job_ids: [active], wait_sec: 30 },
+    }));
+    await assert.rejects(client.callTool("job_wait", { job_ids: [active] }), /-32000.*job_wait.*reserved/);
+    await assert.rejects(client.callTool("codex_run", params), /-32000.*reserved/);
+    assert.equal((await call("job_status", { job_id: active })).status, "cancel_failed");
+    assert.equal((await call("bridge_status")).activeSyncCalls, 13);
+    assert.equal((await call("job_list", { group_id: "states", detail: "minimal" })).jobs.length, 6);
+    assert.equal((await call("job_cancel", { job_id: legacy })).alreadyTerminal, true);
+    for (const requestId of waitingIds) client.notify("notifications/cancelled", { requestId });
+    await delay(100);
+    assert.equal((await call("bridge_status")).activeSyncCalls, 1);
+    assert.equal(row(active).status, "cancel_failed");
+
+    const waitUntil = async (predicate) => {
+      const end = Date.now() + 15000;
+      while (!predicate() && Date.now() < end) await delay(50);
+      assert.ok(predicate(), "Expected worker state was not reached");
+    };
+    // One pipe write runs through the admission checks before Promise continuations.
+    // Four Monitor reads and twelve waits must all fit. The 17th request must not.
+    const mixedCalls = [
+      ...Array.from({ length: 4 }, () => ({ name: "bridge_monitor", arguments: { limit: 1 } })),
+      ...Array.from({ length: 12 }, () => ({ name: "job_wait", arguments: { job_ids: [active], wait_sec: 1 } })),
+      { name: "bridge_status", arguments: {} },
+    ];
+    const batchReplies = new Map();
+    const onReply = (line) => {
+      const msg = JSON.parse(line);
+      if (String(msg.id).startsWith("mixed-")) batchReplies.set(msg.id, msg);
+    };
+    client.rl.on("line", onReply);
+    try {
+      client.child.stdin.write(mixedCalls.map((params, i) =>
+        JSON.stringify({ jsonrpc: "2.0", id: "mixed-" + i, method: "tools/call", params })
+      ).join("\n") + "\n");
+      await waitUntil(() => batchReplies.size === mixedCalls.length);
+      for (let i = 0; i < 16; i++) {
+        const msg = batchReplies.get("mixed-" + i);
+        assert.ok(msg.result && !msg.result.isError, JSON.stringify(msg));
+      }
+      assert.match(batchReplies.get("mixed-16").error.message, /max concurrent sync calls/);
+    } finally {
+      client.rl.off("line", onReply);
+    }
+
+    // A live but reused worker PID cannot keep job_wait pending forever.
+    const old = Date.now() - 3600_000;
+    const stale = new Date(old).toISOString();
+    const reused = fixture("running", "reused", process.pid);
+    db.prepare("UPDATE jobs SET worker_identity='other|101', created_at=?, last_heartbeat_at=? WHERE job_id=?")
+      .run(stale, stale, reused);
+    const reusedWait = await call("job_wait", { job_ids: [reused], wait_sec: 10 });
+    assert.equal(reusedWait.finished[0]?.status, "interrupted");
+    assert.ok(isPidAlive(process.pid));
+
+    for (const status of ["cancel_failed", "cancelling"]) {
+      const delayed = fixture(status, "delayed");
+      const hb = new Date(old + (status === "cancel_failed" ? 3000 : 6500)).toISOString();
+      db.prepare(`UPDATE jobs SET started_at=?, last_heartbeat_at=?, reserved_ms=5000, deadline_ms=?
+        WHERE job_id=?`).run(stale, hb, old + 5000, delayed);
+      const result = await reconcileStaleActiveJob(row(delayed));
+      assert.equal(result.row.status, "cancelled");
+      assert.equal(result.row.duration_ms, status === "cancel_failed" ? 5000 : 6500);
+      assert.equal(result.row.reserved_ms, 0);
+    }
+
+    // The worker is gone, but a real independently sleeping leaf remains.
+    // Exercise the live identity check and actual process exit, including a
+    // refusal for an unknown identity before a successful verified retry.
+    const { queryProcessIdentity } = await import("./lib/proc.mjs");
+    const orphan = spawn(process.execPath, ["-e", "setTimeout(()=>{}, 30000)"],
+      { windowsHide: true, stdio: "ignore" });
+    try {
+      const orphanId = fixture("running", "orphan");
+      const identity = await queryProcessIdentity(orphan.pid);
+      assert.ok(identity);
+      db.prepare(`UPDATE jobs SET child_pid=?, child_identity='node|unknown', started_at=?,
+                  deadline_ms=?, reserved_ms=1000 WHERE job_id=?`)
+        .run(orphan.pid, new Date(Date.now() - 2500).toISOString(), Date.now() - 1500, orphanId);
+      const refused = await reconcileStaleActiveJob(row(orphanId));
+      assert.equal(refused.row.status, "cancel_failed");
+      assert.equal(refused.row.reserved_ms, 1000);
+      assert.ok(isPidAlive(orphan.pid));
+      db.prepare("UPDATE jobs SET child_identity=? WHERE job_id=?").run(identity, orphanId);
+      const stopped = await reconcileStaleActiveJob(row(orphanId), process.platform === "win32" ? {
+        killTreeFn: async (pid) => {
+          assert.equal(pid, orphan.pid);
+          const exited = new Promise(resolve => orphan.once("exit", resolve));
+          orphan.kill("SIGKILL");
+          await exited;
+          return true; // This controlled fixture is one leaf with no descendants.
+        },
+      } : {});
+      assert.equal(stopped.row.status, "timed_out");
+      assert.equal(stopped.row.reserved_ms, 0);
+      assert.ok(stopped.row.duration_ms >= 2500);
+      assert.equal(isPidAlive(orphan.pid), false);
+      assert.equal(JSON.parse(stopped.row.terminal_event_json).status, "timed_out");
+    } finally {
+      if (orphan.exitCode === null && !orphan.signalCode) orphan.kill("SIGKILL");
+    }
+
+    const cancellable = fixture("queued", "states");
+    const batch = await call("job_cancel", { group_id: "states" });
+    assert.deepEqual(batch.summary, { total: 7, alreadyTerminal: 5, failed: 1, cancelled: 1 });
+    assert.equal(batch.failures[0].status, "cancel_failed");
+    assert.equal(batch.failures[0].jobId, active);
+    assert.equal(row(cancellable).status, "cancelled");
+    const snapCancel = cancelJobs({ group_id: "snapshot" });
+    const late = fixture("queued", "snapshot");
+    assert.equal((await snapCancel).results.length, 2);
+    assert.equal(row(late).status, "queued");
+    db.prepare("UPDATE jobs SET status='cancelled' WHERE status IN ('queued','cancel_failed')").run();
+
+    await error("codex_run", { ...params, session_id: "legacy-sid", budget: { maxResumeAttempts: 0 } }, "RESUME_LIMIT_EXCEEDED");
+    // Both legacy roots share one allowance and the strictest persisted cap.
+    const legacyResume = await call("job_resume", { job_id: legacy, budget: { maxResumeAttempts: 1 } });
+    assert.equal(legacyResume.ok, true);
+    const otherRoot = await error("job_resume", { job_id: legacyB }, "RESUME_LIMIT_EXCEEDED");
+    assert.equal(otherRoot.used, 1);
+    assert.equal(otherRoot.limit, 1);
+    assert.equal(row(legacyB).request_fingerprint, "legacy-fp-B");
+    assert.equal(row(legacyB).root_job_id, legacyB);
+    const group = "grp-Suite16";
+    const first = { ...submit, group_id: group, budget: { maxResumeAttempts: 2, maxGroupJobs: 3 }, idempotency_key: "root" };
+    const root = await call("job_submit", first);
+    assert.equal(root.groupId, group);
+    const replay = await call("job_submit", first);
+    assert.equal(replay.jobId, root.jobId);
+    assert.equal(replay.groupId, group);
+    await error("job_submit", { ...first, group_id: "other" }, "IDEMPOTENCY_CONFLICT");
+    const done = async (jobId) => {
+      const r = await call("job_wait", { job_ids: [jobId], wait_sec: 15 });
+      assert.equal(r.conditionMet, true, JSON.stringify(r));
+      assert.doesNotMatch(JSON.stringify(r), /PRIVATE_RESULT_BODY|progress|meta|paramsSummary/);
+      return r.finished[0];
+    };
+    const start = await done(root.jobId);
+    assert.equal(start.status, "succeeded", JSON.stringify(start));
+    assert.ok(start.sessionId && start.resumable);
+    const resume = { job_id: root.jobId, request_key: "resume-A", async: true };
+    await error("job_resume", { ...resume, group_id: "other" }, "INVALID_ARGUMENTS");
+    await error("app_job_resume", { job_id: root.jobId, group_id: "other" }, "INVALID_ARGUMENTS");
+    const child = await call("job_resume", resume);
+    assert.equal(child.groupId, group);
+    assert.equal((await done(child.jobId)).status, "succeeded");
+    const direct = { ...params, session_id: start.sessionId, request_key: "resume-B" };
+    await error("codex_run", { ...direct, group_id: "other" }, "INVALID_ARGUMENTS");
+    const second = await call("codex_run", direct);
+    assert.equal(second.groupId, group);
+    assert.equal(row(second.jobId).root_job_id, root.jobId);
+    assert.equal(row(second.jobId).resume_of, child.jobId);
+    assert.equal((await call("codex_run", direct)).jobId, second.jobId);
+    assert.equal((await call("job_resume", resume)).jobId, child.jobId);
+    await error("job_resume", { ...resume, group_id: "other" }, "IDEMPOTENCY_CONFLICT");
+    assert.equal((await call("job_submit", first)).jobId, root.jobId);
+    await error("codex_run", { ...direct, group_id: "other" }, "IDEMPOTENCY_CONFLICT");
+    const limit = await error("job_resume", { job_id: root.jobId, async: true }, "RESUME_LIMIT_EXCEEDED");
+    assert.equal(limit.used, 2);
+    assert.equal(limit.limit, 2);
+    await error("app_job_resume", { job_id: child.jobId }, "RESUME_LIMIT_EXCEEDED");
+    await error("codex_run", { ...direct, request_key: "third" }, "RESUME_LIMIT_EXCEEDED");
+    await error("job_submit", { ...submit, group_id: group }, "GROUP_JOB_LIMIT_EXCEEDED");
+    assert.equal((await call("job_list", { group_id: group })).jobs.length, 3);
+    assert.equal((await call("job_list", { group_id: group.toLowerCase() })).jobs.length, 0);
+    const ungrouped = await call("codex_run", { ...params, budget: { maxResumeAttempts: 0 } });
+    assert.equal(ungrouped.groupId, null);
+    await error("job_resume", { job_id: ungrouped.jobId, group_id: group }, "INVALID_ARGUMENTS");
+    await error("job_resume", { job_id: ungrouped.jobId }, "RESUME_LIMIT_EXCEEDED");
+    const groupedDirect = await call("codex_run", { ...params, group_id: "direct" });
+    assert.equal(groupedDirect.groupId, "direct");
+    const app = await call("app_job_resume", { job_id: groupedDirect.jobId });
+    assert.equal(app.groupId, "direct");
+    assert.equal((await done(app.jobId)).status, "succeeded");
+    fixture("failed", "spent");
+    fixture("cancelled", "spent");
+    await error("job_submit", { ...submit, group_id: "spent", budget: { maxGroupJobs: 2 } }, "GROUP_JOB_LIMIT_EXCEEDED");
+
+    // The disabled built-in tool's name is reused by a plugin. Its own
+    // group_id/budget fields stay in params and do not opt into bridge limits.
+    const plugin = path.join(dir, "external.mjs");
+    const config = path.join(dir, "external-config.json");
+    fs.writeFileSync(config, JSON.stringify({ adapters: { codex: { enabled: false } } }));
+    fs.writeFileSync(plugin, `
+      export default {
+        id: "external", agentName: "external", displayName: "External", kind: "model-provider",
+        capabilities: {}, probe: () => ({ ok: true }),
+        tools: [{
+          name: "codex_run", description: "Echo plugin fields",
+          inputSchema: { type: "object", properties: {
+            group_id: { type: "string" }, budget: { type: "string" }
+          }, additionalProperties: false },
+          async run(params) { return { ok: true, response: JSON.stringify(params) }; }
+        }]
+      };
+    `);
+    const ext = await init({ AGENT_BRIDGE_CONFIG_PATH: config, AGENT_BRIDGE_EXTRA_ADAPTERS: plugin });
+    const business = { group_id: "external/field", budget: "business" };
+    const extDirect = await ext.callTool("codex_run", business);
+    assert.equal(extDirect.json?.ok, true, extDirect.text);
+    assert.deepEqual(JSON.parse(extDirect.json.response), business);
+    assert.equal(extDirect.json.groupId, null);
+    const extSubmit = { target: "codex_run", params: business };
+    const ordinary = await ext.callTool("job_submit", extSubmit);
+    assert.equal((await done(ordinary.json.jobId)).status, "succeeded");
+    for (const control of [{ group_id: "guard" }, { budget: { maxGroupWallClockSec: 1 } }]) {
+      const rejected = await ext.callTool("job_submit", { ...extSubmit, ...control });
+      assert.equal(rejected.structuredContent?.error.code, "UNSUPPORTED_OPERATION", rejected.text);
+      assert.equal(rejected.structuredContent.error.retryable, false);
+    }
+    assert.equal(db.prepare("SELECT COUNT(*) AS n FROM job_groups WHERE group_id='guard'").get().n, 0);
+    ext.close();
+
+    // Simulate a failed tree kill returning AFTER the direct launcher closes.
+    // This plugin calls real runSubprocess in a detached worker. No mock taskkill.
+    const failPlugin = path.join(dir, "failed-tree.mjs");
+    const executionUrl = pathToFileURL(path.join(__dirname, "core/execution.mjs")).href;
+    fs.writeFileSync(failPlugin, `
+      import { runSubprocess } from ${JSON.stringify(executionUrl)};
+      export default {
+        id: "tree-test", agentName: "tree-test", displayName: "Tree", kind: "native-cli-agent",
+        capabilities: { budgetEnforced: true }, probe: () => ({ ok: true }),
+        tools: [{
+          name: "tree_run", description: "Failed tree kill",
+          inputSchema: { type: "object", properties: {} },
+          async run(_, opts) {
+            opts.onSessionId("held-tree");
+            const result = await runSubprocess({
+              command: process.execPath, args: ["-e", "setTimeout(()=>{},30000)"],
+              signal: opts.signal, deadlineMs: opts.deadlineMs, onSpawn: opts.onSpawn,
+              killTreeFn: async pid => {
+                process.kill(pid, "SIGKILL");
+                await new Promise(r => setTimeout(r, 150));
+                return false;
+              },
+            });
+            return { ...result, ok: false, response: "", sessionId: "held-tree" };
+          }
+        }]
+      };
+    `);
+    const failureClient = await init({ AGENT_BRIDGE_EXTRA_ADAPTERS: failPlugin, NODE_OPTIONS: undefined });
+    const failure = await failureClient.callTool("job_submit", {
+      target: "tree_run", params: {}, group_id: "tree", budget: { maxCumulativeExecutionSec: 1 },
+    });
+    const heldId = failure.json.jobId;
+    await waitUntil(() => row(heldId).status === "cancel_failed");
+    const held = row(heldId);
+    const meta = JSON.parse(held.meta_json);
+    assert.equal(meta.terminationUnconfirmed, true);
+    assert.equal(meta.childExitConfirmed, false);
+    assert.equal(meta.terminationStatus, "unconfirmed");
+    assert.equal(held.reserved_ms, 1000);
+    assert.equal(held.session_key, "tree-test:held-tree");
+    assert.equal(isPidAlive(held.child_pid), false);
+    await waitUntil(() => !isPidAlive(held.worker_pid));
+    assert.equal((await reconcileStaleActiveJob(row(heldId))).row.status, "cancel_failed");
+    assert.equal((await call("job_cancel", { job_id: heldId })).status, "cancel_failed");
+    await error("job_submit", { ...submit, group_id: "tree" }, "BUDGET_EXCEEDED");
+    failureClient.close();
+
+    // Both the lock signal and the HTTP adapter must retain the timeout reason.
+    const { withCrossProcessSessionLock, budgetTimeoutError } = await import("./core/execution.mjs");
+    const { runOpenAiCompatibleLlm } = await import("./adapters/openai-compatible.mjs");
+    const budgetAbort = new AbortController();
+    const httpServer = http.createServer(() => budgetAbort.abort(budgetTimeoutError()));
+    await new Promise(resolve => httpServer.listen(0, "127.0.0.1", resolve));
+    try {
+      process.env.AGENT_BRIDGE_ALLOW_CUSTOM_LLM_URL = "1";
+      const httpResult = await withCrossProcessSessionLock("http-test", "budget", budgetAbort.signal,
+        ({ signal }) => runOpenAiCompatibleLlm({
+          prompt: "offline", model: "test", base_url: "http://127.0.0.1:" + httpServer.address().port + "/v1",
+        }, { signal }));
+      assert.equal(httpResult.timedOut, true);
+      assert.equal(httpResult.cancelled, false);
+      assert.equal(httpResult.errorCode, "DEADLINE_EXCEEDED");
+    } finally {
+      delete process.env.AGENT_BRIDGE_ALLOW_CUSTOM_LLM_URL;
+      httpServer.closeAllConnections();
+      httpServer.close();
+    }
+
+    // Tightening the wall clock must reach the adapter before cleanup.
+    const repo = createTempGitRepo();
+    try {
+      const group_id = "tighten";
+      const live = await call("job_submit", {
+        target: "codex_run", group_id, budget: { maxGroupWallClockSec: 30 },
+        params: { prompt: "hang", cwd: repo, sandbox: "workspace-write", worktree: true, timeout_sec: 30 },
+      });
+      await waitUntil(() => row(live.jobId).session_key);
+      const before = row(live.jobId);
+      const newLimit = Math.ceil((Date.now() - Date.parse(before.started_at)) / 1000) + 2;
+      const tighten = await call("job_submit", { ...submit, group_id, budget: { maxGroupWallClockSec: newLimit } });
+      assert.ok(row(live.jobId).deadline_ms < before.deadline_ms);
+      const after = await done(live.jobId);
+      assert.equal(after.status, "timed_out", JSON.stringify(after));
+      const info = JSON.parse(row(live.jobId).meta_json);
+      assert.equal(info.worktree.cleanupReason, "resumable_timeout_preserved");
+      assert.equal(info.timedOut, true);
+      assert.equal(info.cancelled, false);
+      assert.ok(after.sessionId && after.resumable && fs.existsSync(info.worktree.path));
+      assert.equal((await done(tighten.jobId)).status, "succeeded");
+      await call("worktree_cleanup", { job_id: live.jobId });
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+
+    // Four independent servers contend for one remaining execution window.
+    const slow = { target: "codex_run", params: { ...params, prompt: "hang" } };
+    const race = { ...slow, group_id: "race", budget: { maxCumulativeExecutionSec: 4 } };
+    const competitors = [client, ...others];
+    const results = await Promise.all(competitors.map((c) => c.callTool("job_submit", race)));
+    const winner = results.findIndex((r) => r.json?.jobId);
+    assert.equal(results.filter((r) => r.json?.jobId).length, 1);
+    for (const r of results.filter((r) => r.isError)) {
+      assert.equal(r.structuredContent.error.code, "BUDGET_EXCEEDED");
+      assert.equal(r.structuredContent.error.details.used, 4);
+    }
+    const raceId = results[winner].json.jobId;
+    assert.equal(results.filter((r) => r.isError).length, 3);
+    assert.equal(row(raceId).reserved_ms, 4000);
+    const monitor = competitors[(winner + 1) % competitors.length];
+    const expires = await monitor.callTool("job_wait", { group_id: "race", wait_sec: 1 });
+    assert.equal(expires.json.waitExpired, true);
+    assert.equal(expires.json.conditionMet, false);
+    assert.equal(expires.json.pending[0].jobId, raceId);
+    const owner = competitors[winner];
+    const token = owner.sendRawRequest("tools/call", { name: "job_wait", arguments: { group_id: "race" } });
+    owner.notify("notifications/cancelled", { requestId: token });
+    // Notifications and requests can arrive in the same stdin chunk. Wait
+    // until the aborted handler has unwound its finally block.
+    await delay(100);
+    assert.equal((await owner.callTool("bridge_status")).json.activeSyncCalls, 1);
+    owner.sendRawRequest("tools/call", { name: "job_wait", arguments: { group_id: "race" } });
+    owner.child.stdin.end();
+    await waitUntil(() => owner.child.exitCode !== null && row(raceId).child_pid);
+    const raceRow = row(raceId);
+    assert.equal(raceRow.status, "running");
+    assert.equal(raceRow.deadline_ms - Date.parse(raceRow.started_at), 4000);
+    assert.equal(isPidAlive(raceRow.child_pid), true);
+    await waitUntil(() => row(raceId).status === "timed_out");
+    assert.equal(isPidAlive(raceRow.child_pid), false);
+    assert.equal(row(raceId).reserved_ms, 0);
+    assert.ok(row(raceId).duration_ms >= 4000);
+    const denied = await monitor.callTool("job_submit", { ...submit, group_id: "race" });
+    assert.equal(denied.structuredContent.error.details.metric, "maxCumulativeExecutionSec");
+
+    // Two simultaneously active jobs share six execution seconds. The second
+    // receives only the remainder, well below the usual five-second minimum.
+    const parallel = {
+      group_id: "parallel", target: "codex_run", params: { ...slow.params, timeout_sec: 5 },
+      budget: { maxCumulativeExecutionSec: 6 },
+    };
+    const pair = await Promise.all([monitor.callTool("job_submit", parallel), monitor.callTool("job_submit", parallel)]);
+    const members = pair.map((r) => row(r.json.jobId));
+    assert.deepEqual(members.map((r) => r.reserved_ms).sort((a, b) => a - b), [1000, 5000]);
+    const pairDone = (await monitor.callTool("job_wait", { group_id: "parallel", wait_sec: 15 })).json;
+    assert.deepEqual(pairDone.finished.map((j) => j.status), ["timed_out", "timed_out"]);
+    const charged = pairDone.finished.reduce((sum, j) => sum + j.elapsedMs, 0);
+    assert.ok(charged >= 6000);
+    const exhausted = await monitor.callTool("job_submit", { ...submit, group_id: "parallel" });
+    assert.equal(exhausted.structuredContent.error.details.used, charged / 1000);
+
+    // Wall time includes idle gaps. First task's unused reservation is returned.
+    const wall = { group_id: "wall", budget: { maxGroupWallClockSec: 5, maxCumulativeExecutionSec: 6 } };
+    const quick = await monitor.callTool("codex_run", { ...params, ...wall });
+    assert.equal(quick.json?.ok, true, quick.text);
+    const firstRow = row(quick.json.jobId);
+    const started = db.prepare("SELECT first_started_ms FROM job_groups WHERE group_id='wall'").get().first_started_ms;
+    assert.equal(started, Date.parse(firstRow.started_at));
+    assert.equal(firstRow.reserved_ms, 0);
+    await delay(350);
+    const wallJob = await monitor.callTool("job_submit", { ...slow, group_id: "wall" });
+    const wallId = wallJob.json.jobId;
+    await waitUntil(() => row(wallId).status === "timed_out");
+    assert.equal(row(wallId).deadline_ms, started + 5000);
+    assert.ok(row(wallId).deadline_ms - Date.parse(row(wallId).started_at) < 4650);
+    for (const [name, args] of [["job_submit", { ...submit, group_id: "wall" }],
+      ["job_resume", { job_id: firstRow.job_id, async: true }]]) {
+      const r = await monitor.callTool(name, args);
+      assert.equal(r.structuredContent.error.code, "BUDGET_EXCEEDED");
+      assert.equal(r.structuredContent.error.details.metric, "maxGroupWallClockSec");
+    }
+    const crashed = fixture("running", "crash");
+    const past = Date.now() - 25000;
+    db.prepare("UPDATE jobs SET started_at=?, reserved_ms=5000, deadline_ms=? WHERE job_id=?")
+      .run(new Date(past).toISOString(), past + 5000, crashed);
+    await reconcileStaleActiveJob(row(crashed), { ignoreGracePeriod: true });
+    assert.equal(row(crashed).status, "interrupted");
+    assert.equal(row(crashed).duration_ms, 5000);
+    assert.equal(row(crashed).reserved_ms, 0);
+    const crashDenied = await monitor.callTool("job_submit", {
+      ...submit, group_id: "crash", budget: { maxCumulativeExecutionSec: 5 },
+    });
+    assert.equal(crashDenied.structuredContent.error.code, "BUDGET_EXCEEDED");
+  } finally {
+    for (const c of clients) c.close();
+    closeAllDbs();
+    for (const k of STRIPPED_BRIDGE_ENV_KEYS) delete process.env[k];
+    Object.assign(process.env, oldEnv);
+  }
+}
+
 async function main() {
   const tmpRoot = fs.mkdtempSync(
     path.join(fs.realpathSync.native(os.tmpdir()), "agent-bridge-v15-offline-")
@@ -340,9 +936,9 @@ async function main() {
       assert.equal(initRes.serverInfo.version, pkg.version);
       client.notify("notifications/initialized", {});
 
-      // P1-08: Without `io.modelcontextprotocol/ui` extension, even BRIDGE_CALLER=antigravity (CLI) gets 19 tools (no UI/app-only tools!)
+      // P1-08: Without `io.modelcontextprotocol/ui` extension, even BRIDGE_CALLER=antigravity (CLI) gets 25 tools (no UI/app-only tools!)
       const listRes = await client.request("tools/list", {});
-      assert.equal(listRes.tools.length, 24);
+      assert.equal(listRes.tools.length, 25);
       assert.equal(listRes.tools.some((t) => t.name === "app_monitor_snapshot"), false);
       assert.equal(listRes.tools.some((t) => t.name === "bridge_monitor"), false);
       for (const expectedTool of ["agent_list", "job_events", "codex_run", "codex_review", "dsh_run", "agy_run", "claude_run", "llm_run"]) {
@@ -1106,7 +1702,7 @@ export default {
         clientInfo: { name: "plugin-test", version: "1.6.0" },
       });
       const toolsWithPlugin = await pluginClient.request("tools/list", {});
-      assert.equal(toolsWithPlugin.tools.length, 25);
+      assert.equal(toolsWithPlugin.tools.length, 26);
       assert.ok(toolsWithPlugin.tools.some((t) => t.name === "echo_run"));
 
       const syncEcho = await pluginClient.callTool("echo_run", { prompt: "HELLO_PLUGIN" });
@@ -1429,7 +2025,7 @@ if (outFile) fs.writeFileSync(outFile, finalMsg, "utf8");
     assert.equal(computeDeadline(undefined, true).clampedTimeoutSec, 600);
     assert.equal(computeDeadline(undefined, false).clampedTimeoutSec, 150);
 
-    // 11a: UI-capable Antigravity App negotiates io.modelcontextprotocol/ui extension -> gets 23 tools & ui:// resource
+    // 11a: UI-capable Antigravity App negotiates io.modelcontextprotocol/ui extension -> gets 29 tools & ui:// resource
     const agyUiClient = new McpTestClient({
       AGENT_BRIDGE_DATA_DIR: tmpDataDir,
       BRIDGE_CALLER: "antigravity",
@@ -1449,7 +2045,7 @@ if (outFile) fs.writeFileSync(outFile, finalMsg, "utf8");
       assert.ok(uiInit.capabilities?.resources, "Server MUST advertise resources capability when client supports UI");
 
       const uiTools = await agyUiClient.request("tools/list", {});
-      assert.equal(uiTools.tools.length, 28);
+      assert.equal(uiTools.tools.length, 29);
       const monTool = uiTools.tools.find((t) => t.name === "bridge_monitor");
       assert.equal(monTool?._meta?.ui?.resourceUri, "ui://agent-bridge/monitor.html");
       assert.ok(monTool?._meta?.["com.google.antigravity/ui"]?.entrypoints?.some((e) => e.type === "aux_pane"));
@@ -1672,6 +2268,7 @@ export default {
       BRIDGE_CALLER: "antigravity",
       AGENT_BRIDGE_CODEX_JS: fakeCodexScript,
       FAKE_CODEX_MODE: "timeout",
+      ...mockLeafTreeEnv(tmpRoot, fakeCodexScript),
     });
     try {
       await timeoutClient.request("initialize", {
@@ -1855,7 +2452,7 @@ export default {
           clientInfo: { name: "bad-mime-test", version: "1.7.2" },
         });
         const bmTools = await badMimeClient.request("tools/list", {});
-        assert.equal(bmTools.tools.length, 24, `UI should NOT enable for ${JSON.stringify(badMimeExt)}`);
+        assert.equal(bmTools.tools.length, 25, `UI should NOT enable for ${JSON.stringify(badMimeExt)}`);
       } finally {
         badMimeClient.close();
       }
@@ -2992,7 +3589,7 @@ process.exit(0);
         }
 
         // G20 (P1-13): External plugin declaring `job_resume` or `worktree_apply` MUST be rejected by contract validator!
-        for (const reserved of ["job_resume", "worktree_list", "worktree_inspect", "worktree_apply", "worktree_cleanup"]) {
+        for (const reserved of ["job_wait", "job_resume", "worktree_list", "worktree_inspect", "worktree_apply", "worktree_cleanup"]) {
           const v = validateAdapterContract({
             id: "evil-plugin",
             agentName: "evil",
@@ -3018,7 +3615,9 @@ process.exit(0);
     console.log("   [v1.8.0 Release Gate] G01-G20 fault-injection gates ALL PASSED.");
 
     closeAllDbs();
-    console.log("\nALL 15 OFFLINE DETERMINISTIC V1.8.0 RELEASE GATE SUITES PASSED!");
+    console.log("16. Testing v10 migration, job groups, fan-in, reserved control slots and execution budgets...");
+    await testJobGroups(tmpRoot);
+    console.log("\nALL 16 OFFLINE DETERMINISTIC SUITES PASSED!");
   } finally {
     for (const { repo, wt } of cleanupWorktrees) {
       spawnSync("git", ["worktree", "remove", "--force", wt], {

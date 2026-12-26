@@ -1,12 +1,12 @@
-# Agent Bridge MCP 技术参考手册（Reference, v1.8.0）
+# Agent Bridge MCP 技术参考手册（Reference, v1.8.0 + v1.9 第一阶段）
 
-> 本文档严格对应 `v1.8.0` 实际代码契约，提供工具清单、推荐调用路径、Adapter 能力矩阵、默认配置、错误码与 CLI 速查。
+> 本文档对应 `v1.8.0` 基线及 v1.9 第一阶段（P0-1 至 P0-3）的代码契约，提供工具清单、推荐调用路径、Adapter 能力矩阵、默认配置、错误码与 CLI 速查。
 
 ---
 
-## 1. MCP 工具面总览（v1.8.0）
+## 1. MCP 工具面总览
 
-全部内置 Adapter 启用时，Server 暴露 **24 个基础工具**（18 个核心协调工具 + 6 个内置 Adapter 工具）；当客户端在 `initialize` 握手阶段声明支持 MCP Apps 扩展（`capabilities.extensions["io.modelcontextprotocol/ui"]`）时，额外暴露 **4 个 UI 工具**（1 个模型可见 + 3 个 `visibility: ["app"]` 内部工具）与资源 `ui://agent-bridge/monitor.html`。
+全部内置 Adapter 启用时，Server 暴露 **25 个基础工具**（19 个核心协调工具 + 6 个内置 Adapter 工具）；当客户端在 `initialize` 握手阶段声明支持 MCP Apps 扩展（`capabilities.extensions["io.modelcontextprotocol/ui"]`）时，额外暴露 **4 个 UI 工具**（1 个模型可见 + 3 个 `visibility: ["app"]` 内部工具）与资源 `ui://agent-bridge/monitor.html`。
 
 ### 1.1 按意图推荐的调用路径
 
@@ -17,19 +17,36 @@
 | 明确并行、长任务、绑定看板 | `job_submit({ target: "codex_run", params: { ... } })` | 立即返回 `jobId` 不阻塞；支持 `idempotency_key`、`board_item_id`、`on_success/on_failure` |
 | 续聊超时或已完成的任务 | `job_resume({ job_id, prompt })` | 自动恢复原 Adapter、Worktree、`sandbox`、`model` 与谱系，超时自动阶梯加时 |
 | 查看进度、过程流与最终输出 | `job_status` / `job_events` / `job_result` / `job_list(detail="minimal")` | `job_events` 支持 `after_seq` 与 `byte_offset` 增量游标 |
-| 显式中止后台作业 | `job_cancel({ job_id })` | 实时核验 PID 身份后终止；未确认退出时返回 `cancel_failed` |
+| 等待多个任务 | `job_wait({ group_id, mode: "any" })` 或 `job_wait({ job_ids })` | 仅返回状态摘要，通过 `job_result` 读正文 |
+| 显式中止后台作业 | `job_cancel({ job_id })` 或 `job_cancel({ group_id })` | 实时核验 PID 身份后终止；未确认退出时返回 `cancel_failed` |
 | 检查与交付隔离 Worktree 改动 | `worktree_list` → `worktree_inspect` → `worktree_apply(dry_run=true/false)` → `worktree_cleanup` | 覆盖冲突预检、未跟踪/二进制安全处理、防未交付代码误删 |
 | 多 Agent 共享看板接力 | `board_post` / `board_list` / `board_read` / `board_update` / `board_archive` | 支持 `expected_revision` 乐观锁与 `claim=true` / `release_claim` 原子认领 |
 | 人类可视化实时监看（Antigravity） | `bridge_monitor` | 内部使用 `app_monitor_snapshot` / `app_job_cancel` / `app_job_resume`，零额外模型 Token 轮询 |
 
-### 1.2 保留核心工具名（`CORE_RESERVED_TOOL_NAMES`，22 个）
+### 1.2 保留核心工具名（`CORE_RESERVED_TOOL_NAMES`，23 个）
 
 以下名称受 `core/registry.mjs` 保护，外部插件不可注册同名工具：
 - 诊断：`bridge_status`、`agent_list`
-- 作业：`job_submit`、`job_resume`、`job_status`、`job_events`、`job_result`、`job_cancel`、`job_list`
+- 作业：`job_submit`、`job_resume`、`job_wait`、`job_status`、`job_events`、`job_result`、`job_cancel`、`job_list`
 - 工作区：`worktree_list`、`worktree_inspect`、`worktree_apply`、`worktree_cleanup`
 - 看板：`board_post`、`board_list`、`board_read`、`board_update`、`board_archive`
 - UI 监视面板：`bridge_monitor`、`app_monitor_snapshot`、`app_job_cancel`、`app_job_resume`
+
+### 1.3 组、等待与预算
+
+- `job_submit` 在顶层传 `group_id` 和 `budget`，六个内置执行工具直接传这两个参数。组标识由调用端指定，匹配 `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`，同一 SQLite 库内区分大小写、跨调用者共享。新任务省略时为 `null`。`job_resume`、`app_job_resume` 和已知 Adapter 会话的 `session_id` 续聊继承组，换组报错。显式组名和预算参与幂等指纹。
+- `job_list(group_id)` 精确过滤。`job_cancel` 的 `job_id` 与 `group_id` 二选一，按组返回 `results`、`summary`、`partialFailure`、`failures`。已结束成员单列，`cancel_failed` 计入失败并继续占用配额。批量取消和等待都冻结调用开始时的组成员，后续新任务不受影响。
+- `job_wait` 必选非空 `job_ids` 或非空组 `group_id` 之一。ID 去重保序，非法格式报错。`mode` 默认为 `all`，也可用 `any`。五种终态均计入 `finished`，其余计入 `pending`。不存在的合法 ID 列在 `missing`，导致条件不可能时立即返回 `conditionMet: false, waitExpired: false`。重复等待任一新终态可传上次 `pending` 中的 ID。
+- `wait_sec` 为 1–150 的整数，默认 90。等待超时返回 `ok: true, conditionMet: false, waitExpired: true`。超时、取消请求及断连都不会终止 Job。每进程 16 个同步槽位中预留 4 个供控制与查询使用，普通调用单独计数，最多 12 个。`bridge_monitor`、`job_cancel`、`job_status`、`bridge_status` 等控制与查询请求不占普通配额，全部请求合计最多 16 个。任一适用上限触发时返回 JSON-RPC `-32000`。
+
+| 文件 `policy` / 入参 `budget` 字段 | 环境变量 | 默认值 | 计量 |
+|---|---|---:|---|
+| `maxResumeAttempts` | `AGENT_BRIDGE_MAX_RESUME_ATTEMPTS` | 32 | 整棵谱系新增续聊数，同一 Adapter 会话的历史多根共享上限，可设为 0 |
+| `maxGroupJobs` | `AGENT_BRIDGE_MAX_GROUP_JOBS` | 256 | 全部组成员，含失败、取消及续聊 |
+| `maxCumulativeExecutionSec` | `AGENT_BRIDGE_MAX_CUMULATIVE_EXECUTION_SEC` | 86400 | 已结算执行秒数加在途预留 |
+| `maxGroupWallClockSec` | `AGENT_BRIDGE_MAX_GROUP_WALL_CLOCK_SEC` | 86400 | 从首个 Worker 启动起算，含空闲间隔 |
+
+各字段取整数，最大 31536000，除续聊次数外最小为 1。文件、环境变量、请求与已接受的组限制逐项取最小值。组内限制随成功准入持久化，后续请求不能放宽。未归组时仅谱系续聊限制生效。累计额度按单次最大有效执行窗口保守预留，可能暂时拒绝并发任务，提前结束后退回未用部分。组预算耗尽须人工核查，禁止自动重试。
 
 ---
 
@@ -46,7 +63,11 @@
 | `openai-compatible` | `llm_run` | `model-provider` | ✓ | —（`false`） | —（`false`） | ✓（严格 `json_mode` 校验） | —（纯推理） | ✓ | 无文件/命令工具；默认仅允许配置内 `providers`（披露 `isolationVerified: false`） |
 
 > \* **`codex_review` 工具例外**：虽然归属 `codex` Adapter，但该工具**强制只读、不可续聊且不支持 `worktree` 入参**，不可直接套用 `codex` 的写入/续聊能力。
-> 外部自定义插件可在工具定义中声明 `supportsAsyncJob: false` 以走同步直接调用路径；其余默认统一经 detached Worker 执行。
+> 外部自定义插件可在工具定义中声明 `supportsAsyncJob: false` 以走同步直接调用路径，其余默认统一经 detached Worker 执行。
+
+外部异步插件必须显式声明 `capabilities.budgetEnforced: true`，才可接受 Bridge 的 `group_id`（含继承）或显式 `budget`。声明意味着插件遵守 `runtimeOpts.deadlineMs` 和 `runtimeOpts.signal`，并在收到 `BUDGET_TIMEOUT` 时按超时终止。Bridge 信任插件声明，无法隔离恶意插件。未声明时普通任务仍可执行。插件直接调用时，其输入 Schema 显式声明的同名业务参数原样透传，Bridge 控制参数应通过 `job_submit` 顶层传入。
+
+组执行预算到期会触发 `timed_out`，可恢复的空 Worktree 保留，HTTP Adapter 返回 `DEADLINE_EXCEEDED`。若 Worker 已退出，下一次对账会对已过期的存活子进程进行身份复核和终止。Windows 杀树失败时，即使直接启动器退出，仍保持 `cancel_failed`。当 `meta.treeUnconfirmed` 为真时，仅凭启动器 PID 消失无法释放预算、会话或 Worktree 占位，需人工核查后代进程。
 
 ---
 
@@ -120,6 +141,10 @@
 
 | 错误码 | `retryable` | 默认 `retryAfterMs` | 典型触发场景与建议下一步 |
 |---|---|---|---|
+| `UNSUPPORTED_OPERATION` | `false` | — | 外部异步插件未声明 `capabilities.budgetEnforced: true`，请使用支持预算的执行器 |
+| `RESUME_LIMIT_EXCEEDED` | `false` | — | 谱系续聊次数已满，人工复核 |
+| `GROUP_JOB_LIMIT_EXCEEDED` | `false` | — | 组任务数已满，人工复核 |
+| `BUDGET_EXCEEDED` | `false` | — | 组累计执行额度不足或墙钟到期，查看 `error.details` 中的指标、用量与上限 |
 | `CONCURRENCY_LIMIT` | `true` | `5000` | 活跃作业达上限 → `job_list(status="running", detail="minimal")` |
 | `SESSION_ALREADY_ACTIVE` | `true` | `5000` | 同会话已有活跃任务 → `job_status` 等待完成 |
 | `SESSION_LEASE_LOST` | `true` | `3000` | 跨进程会话租约失效 → `job_status` 核查状态 |

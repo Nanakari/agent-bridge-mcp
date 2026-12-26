@@ -4,6 +4,7 @@ import {
   DEFAULT_SYNC_TIMEOUT_SEC,
   assertCallGuard,
   computeDeadline,
+  isBudgetTimeout,
   writeCallLog,
   truncateIfNeeded,
   getCallerInfo,
@@ -173,11 +174,13 @@ export async function runOpenAiCompatibleLlm(
   const timer = setTimeout(() => {
     timedOut = true;
     controller.abort(new Error("LLM request timed out"));
-  }, clampedTimeoutSec * 1000);
+  }, Math.min(clampedTimeoutSec * 1000, (runtimeOpts.deadlineMs ?? Infinity) - Date.now()));
 
   const onExternalAbort = () => {
-    cancelled = true;
-    controller.abort(new Error("LLM request cancelled"));
+    if (controller.signal.aborted) return;
+    timedOut = isBudgetTimeout(runtimeOpts.signal);
+    cancelled = !timedOut;
+    controller.abort(runtimeOpts.signal.reason);
   };
   if (runtimeOpts.signal) {
     if (runtimeOpts.signal.aborted) onExternalAbort();

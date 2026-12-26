@@ -16,7 +16,8 @@ import {
 } from "../lib/paths.mjs";
 import { getDb, runInTransaction } from "../lib/db.mjs";
 import { isPidAlive, killProcessTreeRaw } from "../lib/proc.mjs";
-import { loadBridgeConfig } from "./config.mjs";
+import { BUDGET_FIELDS, loadBridgeConfig, validateBudget } from "./config.mjs";
+import { BridgeError } from "../lib/errors.mjs";
 
 export const MAX_SYNC_TIMEOUT_SEC = parsePositiveIntEnv("AGENT_BRIDGE_SYNC_MAX_TIMEOUT_SEC", 150, {
   min: 10,
@@ -90,6 +91,20 @@ export function getCallerInfo() {
     depth,
     maxDepth: effectiveMaxDepth,
   };
+}
+
+export function getBudgetPolicy(overrides = {}, cfg = loadBridgeConfig()) {
+  const problem = validateBudget(overrides);
+  if (problem) throw new BridgeError("INVALID_ARGUMENTS", problem);
+  const limits = {};
+  for (const [key, { env }] of Object.entries(BUDGET_FIELDS)) {
+    const raw = process.env[env]?.trim();
+    if (raw && (!/^\d+$/.test(raw) || validateBudget({ [key]: Number(raw) }))) {
+      throw new BridgeError("CONFIG_CORRUPT", `Invalid budget limit in ${env}.`);
+    }
+    limits[key] = Math.min(cfg.policy[key], raw ? Number(raw) : Infinity, overrides[key] ?? Infinity);
+  }
+  return limits;
 }
 
 export function getSandboxPolicyInfo() {
@@ -415,6 +430,14 @@ class ByteHeadBuffer {
   }
 }
 
+export function budgetTimeoutError() {
+  return Object.assign(new Error("Execution budget deadline exceeded."), { code: "BUDGET_TIMEOUT" });
+}
+
+export function isBudgetTimeout(signal) {
+  return signal?.aborted && signal.reason?.code === "BUDGET_TIMEOUT";
+}
+
 export function runSubprocess({
   command,
   args,
@@ -427,7 +450,7 @@ export function runSubprocess({
   signal = null,
   onSpawn = null,
   onStdoutLine = null,
-  killTreeFn = killProcessTreeRaw,
+  killTreeFn = null,
   isAliveFn = isPidAlive,
   forceSettleMs = 2000,
 }) {
@@ -457,19 +480,20 @@ export function runSubprocess({
 
   return new Promise((resolve) => {
     if (signal?.aborted) {
+      const expired = isBudgetTimeout(signal);
       resolve({
         exitCode: -1,
-        timedOut: false,
-        cancelled: true,
+        timedOut: expired,
+        cancelled: !expired,
         stdoutOverflow: false,
         childExitConfirmed: true,
         terminationStatus: "confirmed",
-        terminationReason: "cancelled_before_start",
+        terminationReason: expired ? "deadline_before_start" : "cancelled_before_start",
         terminationUnconfirmed: false,
         durationMs: 0,
         stdout: "",
         stderrHead: "",
-        stderrTail: "Cancelled before start.",
+        stderrTail: expired ? signal.reason.message : "Cancelled before start.",
       });
       return;
     }
@@ -490,6 +514,9 @@ export function runSubprocess({
     let spawnErrored = false;
     let terminationReason = null;
     let terminationUnconfirmed = false;
+    let treeKillPending = false;
+    let treeUnconfirmed = false;
+    let deferredClose = null;
     let killTimer = null;
 
     const child = spawn(command, args, {
@@ -508,6 +535,12 @@ export function runSubprocess({
 
     const finish = (code, { forced = false } = {}) => {
       if (settled) return;
+      // The launcher may close before taskkill reports whether descendants
+      // were stopped. Wait for both pieces of evidence, in either order.
+      if (treeKillPending) {
+        deferredClose = { code };
+        return;
+      }
       settled = true;
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
@@ -556,6 +589,7 @@ export function runSubprocess({
         terminationStatus: termStatus,
         terminationReason,
         terminationUnconfirmed: unconfirmed,
+        ...(treeUnconfirmed ? { treeUnconfirmed: true } : {}),
         durationMs: Date.now() - start,
         stdout: stdoutBuf.toString(),
         stderrHead: stderrHeadBuf.toString(),
@@ -564,15 +598,25 @@ export function runSubprocess({
     };
 
     const terminate = async (reason) => {
-      if (reason === "timeout") timedOut = true;
-      if (reason === "cancel") cancelled = true;
-      if (!terminationReason) terminationReason = reason;
+      if (terminationReason || settled) return;
+      timedOut = reason === "timeout";
+      cancelled = reason === "cancel";
+      terminationReason = reason;
+      treeKillPending = true;
       let killed = false;
       try {
-        killed = Boolean(await killTreeFn(child.pid));
-      } catch {
-        killed = false;
+        if (!childExited) killed = Boolean(await (killTreeFn ?? killProcessTreeRaw)(child.pid));
+      } catch {}
+      treeKillPending = false;
+      if (!killed) {
+        treeUnconfirmed = true;
+        terminationUnconfirmed = true;
+        // A handle can stop our launcher, never prove termination of its tree.
+        if (!killTreeFn && process.platform === "win32" && !childExited) {
+          try { child.kill("SIGKILL"); } catch {}
+        }
       }
+      if (deferredClose) return finish(deferredClose.code);
       if (!settled && !killTimer) {
         killTimer = setTimeout(() => {
           const stillAlive = !childExited && Boolean(child.pid) && isAliveFn(child.pid);
@@ -595,7 +639,7 @@ export function runSubprocess({
     }, clampedTimeoutMs);
 
     const onAbort = () => {
-      terminate("cancel");
+      terminate(isBudgetTimeout(signal) ? "timeout" : "cancel");
     };
     if (signal) {
       signal.addEventListener("abort", onAbort, { once: true });
@@ -1150,6 +1194,7 @@ export async function withCrossProcessSessionLock(
 
   while (!acquired) {
     if (externalSignal?.aborted) {
+      if (isBudgetTimeout(externalSignal)) throw externalSignal.reason;
       throw new Error(`Cancelled while waiting for session lock "${compositeKey}".`);
     }
     if (Date.now() >= effectiveDeadline) {
@@ -1228,7 +1273,7 @@ export async function withCrossProcessSessionLock(
 
   const onExternalAbort = () => {
     if (!leaseController.signal.aborted) {
-      leaseController.abort(new Error("External abort"));
+      leaseController.abort(externalSignal.reason);
     }
   };
   if (externalSignal) {

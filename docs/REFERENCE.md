@@ -1,6 +1,6 @@
-# Agent Bridge MCP 技术参考手册（Reference, v1.12.0）
+# Agent Bridge MCP 技术参考手册（Reference, v1.12.1）
 
-> 本文档严格对应 `v1.12.0`（SQLite Schema v13）代码契约，提供工具清单、推荐调用路径、Adapter 能力矩阵、默认配置、错误码与 CLI 速查。
+> 本文档严格对应 `v1.12.1`（SQLite Schema v14）代码契约，提供工具清单、推荐调用路径、Adapter 能力矩阵、默认配置、错误码与 CLI 速查。
 
 ---
 
@@ -32,6 +32,7 @@
 - 看板：`board_post`、`board_list`、`board_read`、`board_update`、`board_archive`
 - UI 监视面板（Monitor v2）：`bridge_monitor`、`app_monitor_snapshot`、`app_group_list`、`app_job_detail`、`app_board_list`、`app_board_read`、`app_board_post`、`app_board_update`、`app_graph_timeline`、`app_worktree_list`、`app_worktree_inspect`、`app_worktree_apply`、`app_worktree_integrate`、`app_worktree_return`、`app_worktree_cleanup`、`app_job_cancel`、`app_job_resume`
 - 永久禁止插件注册（`FORBIDDEN_PLUGIN_TOOL_NAMES`）：`app_worktree_approve`（合入审批令牌只能由本机人类 CLI `agent-bridge worktree approve` 签发，禁止内置或外部插件暴露同名工具）
+- **工具名规范化规则（`v1.12.1`）**：所有插件工具名均须匹配 `^[a-z][a-z0-9_-]{0,63}$` 并按 `trim().toLowerCase()` 规范化查重；大小写/空白变体均被拒绝，注册后的工具定义与保留名视图均为不可变只读对象。
 
 ### 1.3 组、等待与预算
 
@@ -167,10 +168,10 @@
 | 错误码 | `retryable` | 默认 `retryAfterMs` | 典型触发场景与建议下一步 |
 |---|---|---|---|
 | `APPROVAL_REQUIRED` | `false` | — | `require_human` 策略下正式 `worktree_apply` 缺少令牌 → 请人类运行 `details.command` 中的 `agent-bridge worktree approve` |
-| `APPROVAL_STALE` | `false` | — | 审批签发后源 Worktree 或目标仓库 `HEAD` 已变化（原令牌已作废）→ 重新审阅并签发新令牌 |
+| `APPROVAL_STALE` | `false` | — | 审批签发后源 Worktree 或目标仓库 `HEAD` / 目标分支（`targetRef` / `targetDetached`）已变化，或旧记录缺少分支绑定（原令牌已作废）→ 重新审阅并签发新令牌 |
 | `APPROVAL_INVALID` | `false` | — | 审批令牌无效、过期、已消费或与当前工作区/策略不匹配 → 重新签发 |
-| `REVIEW_INVALID` | `false` | — | Monitor 交付台跨请求 `review_id` 缺失、过期、已消费或不匹配操作/策略 → 重新执行预检或审阅 |
-| `REVIEW_STALE` | `false` | — | 预检后源 Worktree 或目标仓库发生漂移（原 `review_id` 已在交付锁内永久作废）→ 重新审阅并预检 |
+| `REVIEW_INVALID` | `false` | — | Monitor 交付台跨请求 `review_id` 缺失、过期、已消费、前置异常撤销或不匹配操作/策略 → 重新执行预检或审阅 |
+| `REVIEW_STALE` | `false` | — | 预检后源 Worktree（含 `unsafeUntracked` / `divergedFiles` / `retainedPaths`）或目标仓库（含 `targetHead` / `targetRef` / `targetDirty`）发生漂移（原 `review_id` 已在锁内永久作废）→ 重新审阅并预检 |
 | `BOARD_SUPERSEDED` | `false` | — | 协同板事项已绑定更新的任务，拒绝旧任务回写或覆盖 → 刷新交付台并针对最新任务操作 |
 | `UNSUPPORTED_OPERATION` | `false` | — | 外部异步插件未声明 `capabilities.budgetEnforced: true`，请使用支持预算的执行器 |
 | `RESUME_LIMIT_EXCEEDED` | `false` | — | 谱系续聊次数已满，人工复核 |

@@ -1,6 +1,6 @@
 import { ACTIVE_STATUSES, type DetailTab } from "../contracts/monitor.ts";
 import type { BoardListItem, BoardListResult } from "../contracts/board.ts";
-import type { Transport } from "../transport/types.ts";
+import { TransportError, type Transport } from "../transport/types.ts";
 import type { MonitorStore } from "./store.ts";
 
 export interface SchedulerOptions {
@@ -22,8 +22,8 @@ export class QueryScheduler {
   private inFlight = new Map<string, Promise<unknown>>();
   private activeReads = 0;
   private activeGitReads = 0;
-  private readWaiters: Array<() => void> = [];
-  private gitWaiters: Array<() => void> = [];
+  private readWaiters: Array<{ grant: () => void; abort: (err: Error) => void }> = [];
+  private gitWaiters: Array<{ grant: () => void; abort: (err: Error) => void }> = [];
   private timelineErrors = 0;
   private boardErrors = 0;
   private deliveryErrors = 0;
@@ -64,6 +64,14 @@ export class QueryScheduler {
     this.timelineTimer = null;
     this.boardTimer = null;
     this.deliveryTimer = null;
+    // P2-N07: Reject and drain queued waiters when scheduler stops so stale queued reads never run post-stop!
+    const stopErr = new TransportError("ABORTED", "调度器已停止");
+    while (this.readWaiters.length > 0) {
+      this.readWaiters.shift()?.abort(stopErr);
+    }
+    while (this.gitWaiters.length > 0) {
+      this.gitWaiters.shift()?.abort(stopErr);
+    }
   }
 
   setHidden(hidden: boolean): void {
@@ -97,7 +105,7 @@ export class QueryScheduler {
     else this.activeReads = Math.max(0, this.activeReads - 1);
     const queue = isGit ? this.gitWaiters : this.readWaiters;
     const next = queue.shift();
-    if (next) next();
+    if (next) next.grant();
   }
 
   private runDedup<T>(
@@ -122,19 +130,29 @@ export class QueryScheduler {
 
     if (!interactive) return Promise.resolve(null);
     const queue = isGit ? this.gitWaiters : this.readWaiters;
-    if (queue.length >= MAX_QUEUED_WAITERS) return Promise.resolve(null);
+    // P2-N06: Never silently drop interactive user requests when queue is full — fail explicitly with QUEUE_FULL!
+    if (queue.length >= MAX_QUEUED_WAITERS) {
+      return Promise.reject(
+        new TransportError("QUEUE_FULL", "当前并发请求队列已满，请稍后重试", { retryable: true })
+      );
+    }
 
-    const p = new Promise<void>((resolve) => {
-      queue.push(() => {
-        if (isGit) this.activeGitReads++;
-        else this.activeReads++;
-        resolve();
+    let acquired = false;
+    const p = new Promise<void>((resolve, reject) => {
+      queue.push({
+        grant: () => {
+          acquired = true;
+          if (isGit) this.activeGitReads++;
+          else this.activeReads++;
+          resolve();
+        },
+        abort: (err) => reject(err),
       });
     })
       .then(() => fn())
       .finally(() => {
         this.inFlight.delete(key);
-        this.releaseSlot(isGit);
+        if (acquired) this.releaseSlot(isGit);
       });
 
     this.inFlight.set(key, p);
@@ -258,7 +276,8 @@ export class QueryScheduler {
     const interactive = extra.interactive !== false;
 
     if (part === "summary") {
-      const key = `detail:summary:${jobId}`;
+      // P1-N09: Include selectionEpoch in dedup key so A->B->A never reuses a stale promise from epoch A1!
+      const key = `detail:summary:${selectionEpoch}:${jobId}`;
       try {
         const res = await this.runDedup(
           key,
@@ -269,12 +288,21 @@ export class QueryScheduler {
           this.store.dispatch({
             type: "APPLY_JOB_SUMMARY",
             jobId,
+            selectionEpoch,
             job: res.job,
             chain: res.chain,
             budgetUsage: res.budgetUsage,
           });
         }
-      } catch {}
+      } catch (err) {
+        // P2-R06: Surface interactive Summary errors (such as QUEUE_FULL) instead of silently swallowing them!
+        if (interactive) {
+          this.store.dispatch({
+            type: "SET_CONNECTION",
+            patch: { lastError: err instanceof Error ? err.message : String(err) },
+          });
+        }
+      }
       return;
     }
 
@@ -282,7 +310,7 @@ export class QueryScheduler {
       const prev = st.eventsByJob.get(jobId);
       const afterSeq = prev?.nextSeq || 0;
       const byteOffset = prev?.nextByteOffset || 0;
-      const key = `detail:timeline:${jobId}:${afterSeq}`;
+      const key = `detail:timeline:${selectionEpoch}:${jobId}:${afterSeq}`;
       try {
         const res = await this.runDedup(
           key,
@@ -336,7 +364,7 @@ export class QueryScheduler {
         return;
       }
       const offset = extra.offset ?? 0;
-      const key = `detail:output:${jobId}:${offset}`;
+      const key = `detail:output:${selectionEpoch}:${jobId}:${offset}`;
       try {
         const res = await this.runDedup(
           key,
@@ -370,7 +398,7 @@ export class QueryScheduler {
       if (!extra.force && existing && Date.now() - existing.fetchedAt < 30_000) {
         return;
       }
-      const key = `detail:diff:${jobId}`;
+      const key = `detail:diff:${selectionEpoch}:${jobId}`;
       try {
         const res = await this.runDedup(
           key,
@@ -449,6 +477,7 @@ export class QueryScheduler {
               const res: BoardListResult = await this.transport.request("boardList", {
                 ...baseReq,
                 after_seq: afterSeq,
+                ...(pages > 0 && frozenWatermark > afterSeq ? { through_seq: frozenWatermark } : {}),
                 ...(curCursor ? { cursor: curCursor } : {}),
                 limit: 30,
               });
@@ -507,6 +536,8 @@ export class QueryScheduler {
           }
         }
       } else {
+        const baseWatermark = st.board.watermark;
+        const mutationEpoch = st.board.listMutationEpoch;
         const res = await this.runDedup(
           key,
           () =>
@@ -540,6 +571,8 @@ export class QueryScheduler {
             mode,
             scopeEpoch,
             filterEpoch,
+            baseWatermark,
+            mutationEpoch,
           });
           for (const id of staleExpandedIds) {
             void this.fetchBoardDetail(id);
@@ -560,14 +593,26 @@ export class QueryScheduler {
   }
 
   async fetchBoardDetail(id: string): Promise<void> {
-    const key = `boardRead:${id}`;
+    const st = this.store.getState();
+    const scopeEpoch = st.scopeEpoch;
+    const filterEpoch = st.boardFilterEpoch;
+    const mutationEpoch = st.board.listMutationEpoch;
+    const key = `boardRead:${scopeEpoch}:${filterEpoch}:${mutationEpoch}:${id}`;
     try {
       const res = await this.runDedup(
         key,
         () => this.transport.request("boardRead", { id }),
         { interactive: true }
       );
-      if (res) this.store.dispatch({ type: "APPLY_BOARD_DETAIL", detail: res });
+      if (res) {
+        this.store.dispatch({
+          type: "APPLY_BOARD_DETAIL",
+          detail: res,
+          scopeEpoch,
+          filterEpoch,
+          mutationEpoch,
+        });
+      }
     } catch (err) {
       this.store.dispatch({
         type: "SET_BOARD_ERROR",

@@ -429,7 +429,7 @@ export function JobDrawer({
                 {(diffState.payload.files || []).length > 0 ? (
                   <div class="file-list">
                     {(diffState.payload.files || []).map((f) => {
-                      const canOpen = f.openable !== false && Boolean(f.absPath);
+                      const canOpen = f.openable === true && Boolean(f.absPath);
                       return (
                         <button
                           key={f.relPath}

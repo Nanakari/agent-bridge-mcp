@@ -1,10 +1,10 @@
 # Agent Bridge MCP 产品需求文档（PRD）
 
-- **文档版本**：v1.12.0 已落地基线 + v1.x 后续演进规划
-- **对应代码基线**：`agent-bridge-mcp` `main` (`v1.12.0`, SQLite Schema v13)
+- **文档版本**：v1.12.1 已落地基线 + v1.x 后续演进规划
+- **对应代码基线**：`agent-bridge-mcp` `main` (`v1.12.1`, SQLite Schema v14)
 - **目标受众与定位**：个人主力高频多智能体协作工具 + 顺带开源分享（以真实多 Agent 并行工作流为核心，兼顾外部开发者易上手）
 - **状态标记约定**：
-  - `Implemented`：已在 `v1.12.0` 实现并纳入离线测试门禁
+  - `Implemented`：已在 `v1.12.1` 实现并纳入离线测试门禁
   - `Partial`：已有基础能力，但闭环、体验或契约尚有缺口（在 `v1.x` 后续补齐）
   - `Proposed`：已确认纳入 `v1.x` 后续演进规划，尚未实现
   - `Deferred`：暂缓观察项（`v1.9` 不做，按后续真实使用痛点再决定是否引入）
@@ -148,8 +148,8 @@
 - **适用角色**：Orchestrator Agent、Human Operator
 - **行为契约**：
   - 同一外部会话（`adapter:sessionId`）通过 SQLite 活跃任务部分唯一索引 `idx_jobs_active_session` + 跨进程 Fencing 租约（单调 `generation` + 不可逆 `leaseLost`）严格串行化，拒绝并发写入与执行中切换 Session ID。
-  - 明确区分 5 个独立标识：`jobId`（单次执行）、`sessionId`（外部会话）、`rootJobId`（单条续聊链根）、`groupId`（`Proposed`，同一批 Fan-out 任务组）、`boardItemId`（业务协作事项）。
-  - **`group_id` 冻结规则（`Proposed`, v1.9 P0）**：明确组身份生成方式与作用域（不按时间或仓库自动猜测归组）；`job_resume` 强制继承原 `group_id` 且默认不可换组；显式传入的 `group_id` 纳入幂等请求指纹（同 key 指向不同组返回 `IDEMPOTENCY_CONFLICT`）；按组批量取消基于调用时成员快照并逐项返回结果与部分失败状态。
+  - 明确区分 5 个独立标识：`jobId`（单次执行）、`sessionId`（外部会话）、`rootJobId`（单条续聊链根）、`groupId`（`Implemented`，同一批 Fan-out 任务组）、`boardItemId`（业务协作事项）。
+  - **`group_id` 冻结规则（`Implemented`, v1.9 P0）**：明确组身份生成方式与作用域（不按时间或仓库自动猜测归组）；`job_resume` 强制继承原 `group_id` 且默认不可换组；显式传入的 `group_id` 纳入幂等请求指纹（同 key 指向不同组返回 `IDEMPOTENCY_CONFLICT`）；按组批量取消基于调用时成员快照并逐项返回结果与部分失败状态。
 - **验收标准**：并发操作同一 `sessionId` 必有一方收到 `SESSION_ALREADY_ACTIVE`；续聊链与并行任务组语义不混淆。
 
 ### FR-05：隔离工作区与代码基线管理
@@ -158,7 +158,7 @@
 - **行为契约**：
   - 在 `sandbox="workspace-write"` 下支持 `worktree: true` 派生受管 Git Worktree；所有路径操作经 `authorizeManagedWorktree` 统一鉴权，交付/清理等操作经 `operation_token` 互斥锁定。
   - 非线性状态机：支持 `active → preserved → reviewing → applied → cleaned`，以及空改动保留/自动清理、续聊重新激活（`preserved/applied → active → preserved`）与交付后再次修改检测（退出未确认时持久化为 `preserved` 并附带派生标志 `cleanupRequired: true`）。
-  - **代码基线透明化（`Proposed`, v1.9 P0）**：默认始终从干净 `HEAD` 创建 Worktree；提交阶段可返回预检查信息，Worker 创建 Worktree 成功后持久化实际 `baseCommit` 及主仓库脏态快照并发送事件（`job_status`、最终结果与 Monitor 均可读取）；文件清单设上限并返回总数与截断标识；Git 状态读取失败记为 `unknown`（绝不当作干净）；未来通过显式 opt-in 参数按需带入未提交改动。
+  - **代码基线透明化（`Implemented`, v1.9 P0）**：默认始终从干净 `HEAD` 创建 Worktree；提交阶段可返回预检查信息，Worker 创建 Worktree 成功后持久化实际 `baseCommit` 及主仓库脏态快照并发送事件（`job_status`、最终结果与 Monitor 均可读取）；文件清单设上限并返回总数与截断标识；Git 状态读取失败记为 `unknown`（绝不当作干净）；未来通过显式 opt-in 参数按需带入未提交改动（`Proposed`）。
 - **验收标准**：受管 Worktree 不会因直接传 `cwd` 绕过操作互斥锁；主仓库存在未提交改动时主控可立即收到明确文件清单警告。
 
 ### FR-06：成果验证、策略分级审批与安全交付闭环
@@ -167,8 +167,8 @@
 - **行为契约**：
   - **语义分离**：区分 `Execution`（执行退出）、`Verification`（测试/检查验证）、`Delivery`（合入目标仓库）、`Acceptance`（业务验收），不将进程退出码为 0 等同于任务验收通过。
   - **单份安全交付**：`worktree_inspect` 提供变更清单、未跟踪文本有限预览、二进制元数据识别与冲突预检；`worktree_apply` 默认 `dry_run=true`，要求目标仓库干净与 `workspace-write` 策略，支持 `patch` 与不可变 OID `merge`，失败执行尽力补偿（`merge --abort` / 反向补丁 / 清理新复制文件，不承诺跨 Git/FS/SQLite 强原子事务）；`worktree_cleanup` 默认拒绝清理含未交付变更的工作区。
-  - **多份连续交付（`Proposed`, v1.9 P0，两者结合）**：在不放宽主仓库干净检查前提下，**优先支持 Commit-first 顺序合入**，同时为多份未提交改动提供**独立 Integration Worktree** 统一集成验证后再一次性交付主仓库；同一目标仓库的交付必须串行化并在实际写入前重新校验目标 HEAD、干净状态与源快照；集成到临时集成区不计为已交付主仓库，联合验证失败时保留源成果；不无条件承诺整批原子回滚。
-  - **策略分级控制权（`Proposed`, v1.9 P1）**：默认允许主控 Agent 在**验证通过后允许合入**，而强删未交付变更、超预算继续执行等高危动作默认须人工显式确认；支持通过策略配置切换为“所有正式 `worktree_apply`（不含 `dry_run=true`）须人工批准”模式。`v1.9` 必须明确可信人工授权来源（绝不凭模型传 `approved: true` 认定）并在执行前重验快照与目标 HEAD；`v1.x` 后续补全 Monitor 侧跨请求审批流程。
+  - **多份连续交付（`Implemented`, v1.9 P0，两者结合）**：在不放宽主仓库干净检查前提下，**优先支持 Commit-first 顺序合入**，同时为多份未提交改动提供**独立 Integration Worktree** 统一集成验证后再一次性交付主仓库；同一目标仓库的交付必须串行化并在实际写入前重新校验目标 HEAD、干净状态与源快照；集成到临时集成区不计为已交付主仓库，联合验证失败时保留源成果；不无条件承诺整批原子回滚。
+  - **策略分级控制权（`Implemented`, v1.9–v1.12.1）**：默认允许主控 Agent 在**验证通过后允许合入**，而强删未交付变更、超预算继续执行等高危动作默认须人工显式确认；支持通过策略配置切换为“所有正式 `worktree_apply`（不含 `dry_run=true`）须人工批准”模式。可信人工授权仅来源于本机人类 CLI（`agent-bridge worktree approve`，绝不凭模型传 `approved: true` 认定）并在执行前重验源快照、目标 `HEAD` 与目标分支；Monitor v2 交付台通过跨请求 `review_id` 与统一 `snapshotFingerprint` 形成完整人工审阅闭环。
 - **验收标准**：默认清理绝不静默丢失可识别未交付改动；多 Worktree 并行编码后有清晰无阻塞的集成闭环。
 
 ### FR-07：共享看板并发协作
@@ -187,21 +187,21 @@
 - **行为契约**：
   - 流式 CLI Adapter 将思考、命令、工具调用、文件变更、用量脱敏写入 JSONL 事件流（`openai-compatible` 为 `streaming=false`，不承诺过程流）。
   - `job_events` 支持 `after_seq` 与 `byte_offset` 字节游标增量读取；兼容 MCP `notifications/progress`。
-  - **紧凑结果摘要（`Proposed`, v1.9 P1）**：在状态/等待返回中提供低 Token 摘要（`executionStatus`、变更文件数、客观观察事实、验证状态、交付状态与 `nextAction`），验证与交付状态允许为 `unknown`，Agent 自述测试通过不得自动升级为 Bridge 已验证；保留现有 `job_result` 分页接口；**不默认二次调用 LLM 生成摘要**。
-  - **Monitor 监看 + 关键处置台**：面向支持 MCP Apps 扩展（`io.modelcontextprotocol/ui`）的客户端暴露 `bridge_monitor`（零额外模型 Token 轮询展示时间线、完整产出、Worktree Diff、一键取消与续聊），无 UI 客户端自动隐藏；`v1.9 P1` 补齐按 `group_id` 分组折叠与耗时/Token 汇总；`v1.x` 后续补充绑定快照校验的「应用变更 / 附批注打回 / 废弃清理」快捷处置。
+  - **紧凑结果摘要（`Implemented`, v1.9 P1）**：在状态/等待返回中提供低 Token 摘要（`executionStatus`、变更文件数、客观观察事实、验证状态、交付状态与 `nextAction`），验证与交付状态允许为 `unknown`，Agent 自述测试通过不得自动升级为 Bridge 已验证；保留现有 `job_result` 分页接口；**不默认二次调用 LLM 生成摘要**。
+  - **Monitor 监看 + 关键处置台（`Implemented`, v1.9–v1.12.1）**：面向支持 MCP Apps 扩展（`io.modelcontextprotocol/ui`）的客户端暴露 `bridge_monitor`（零额外模型 Token 轮询展示时间线、完整产出、Worktree Diff、一键取消与续聊），无 UI 客户端自动隐藏；已补齐按 `group_id` 分组折叠、耗时/Token 汇总及绑定 `snapshotFingerprint` 与 `review_id` 校验的「应用变更 / 附批注打回 / 安全清理」交付处置台。
 - **验收标准**：主控在无需读取完整长输出的前提下即可判断并行子任务的变更规模与下一步动作；人类在面板中能按任务组一眼看清进度与总耗时/Token。
 
 ### FR-09：预算护栏与诚实用量观测
 - **状态**：单任务超时/并发/深度、四项执行预算硬护栏与诚实用量观测 `Implemented`（`v1.9.0`）；美元账单计费为 `Non-goal`
 - **适用角色**：Human Operator、Orchestrator Agent
 - **行为契约**：
-  - **四项执行硬护栏（`Proposed`, v1.9 P0）**：
+  - **四项执行硬护栏（`Implemented`, v1.9 P0）**：
     1. `maxResumeAttempts`：按 `rootJobId` 统计实际新增续聊次数（初始任务与幂等重放不计）；
     2. `maxGroupJobs`：统计同组实际创建的全部 Job（含续聊、失败与取消记录）；
     3. `maxCumulativeExecutionSec`：累计已结束与在途并行任务的执行耗时；
     4. `maxGroupWallClockSec`：自任务组首任务启动起的墙钟时间上限及到期处置规则。
   - **准入、在途与防绕过**：幂等命中先于预算扣减；预算预留与任务创建在同一事务内原子完成；在无常驻中心调度器的单机架构下，通过截止时间/在途执行约束与 Worker 崩溃对账确保即使主控断连也能执行上限；覆盖直接 `session_id`、从历史祖先 Job 续聊与 Monitor 续聊等路径（不能仅靠 `parent.attempt + 1`）。
-  - **诚实用量观测（`Proposed`, v1.9 P1）**：按续聊链与 `group_id` 聚合耗时、失败/恢复次数与 Token 用量，显式标明数据来源为 `reported` / `estimated` / `unknown`，部分缺失时区分已知小计与未知任务数，避免事件流与最终 usage 重复累计（并从采集层修正将缺失字段强转为 0 的行为）。
+  - **诚实用量观测（`Implemented`, v1.9 P1）**：按续聊链与 `group_id` 聚合耗时、失败/恢复次数与 Token 用量，显式标明数据来源为 `reported` / `estimated` / `unknown`，部分缺失时区分已知小计与未知任务数，避免事件流与最终 usage 重复累计（并从采集层修正将缺失字段强转为 0 的行为）。
 - **验收标准**：失控的自动 `job_resume` 循环或并行膨胀在达到硬护栏时必然受控终止。
 
 ### FR-10：插件扩展与工具面治理

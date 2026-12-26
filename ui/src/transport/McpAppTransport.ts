@@ -5,6 +5,8 @@ import {
 } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
 import { toSafeFileUri, type OverviewSnapshot } from "../contracts/monitor.ts";
+import { redactSecretDeep, sanitizeErrorCode, sanitizeSensitiveText } from "./sanitize.ts";
+export { redactSecretDeep, sanitizeErrorCode, sanitizeSensitiveText } from "./sanitize.ts";
 import {
   TransportError,
   type HostBridge,
@@ -36,7 +38,7 @@ const OP_TO_TOOL: Record<keyof MonitorOperations, string> = {
   worktreeCleanup: "app_worktree_cleanup",
 };
 
-function parseToolPayload(res: unknown): unknown {
+export function parseToolPayload(res: unknown, extraSecrets: Iterable<string> = []): unknown {
   const obj = res as {
     isError?: boolean;
     structuredContent?: Record<string, unknown>;
@@ -54,46 +56,33 @@ function parseToolPayload(res: unknown): unknown {
     }
   }
   if (obj?.isError) {
-    const errObj = (payload as { error?: Record<string, unknown> })?.error;
-    const code = String(errObj?.code || (payload as { code?: string })?.code || "TOOL_ERROR");
-    const msg = String(
+    const pObj = payload as { error?: Record<string, unknown>; code?: string; message?: string; nextAction?: unknown } | undefined;
+    const errObj = pObj?.error;
+    const code = sanitizeErrorCode(errObj?.code || pObj?.code || "TOOL_ERROR", extraSecrets);
+    const rawMsg = String(
       errObj?.message ||
-        (payload as { message?: string })?.message ||
+        pObj?.message ||
         obj?.content?.find((c) => c.type === "text")?.text ||
         "服务端工具调用失败"
     );
+    const msg = sanitizeSensitiveText(rawMsg, extraSecrets);
+    // P1-N06: Read both top-level `payload.nextAction` and nested `error.nextAction`!
+    const rawNextAction = errObj?.nextAction ?? pObj?.nextAction;
     throw new TransportError(code, msg, {
       retryable: Boolean(errObj?.retryable),
       retryAfterMs: typeof errObj?.retryAfterMs === "number" ? errObj.retryAfterMs : undefined,
-      details: errObj?.details,
-      nextAction: errObj?.nextAction,
+      details: redactSecretDeep(errObj?.details, extraSecrets),
+      nextAction: redactSecretDeep(rawNextAction, extraSecrets),
     });
   }
   return payload;
-}
-
-function redactSecretDeep(val: unknown, secret: string, seen = new WeakSet<object>()): unknown {
-  if (!secret || val == null) return val;
-  if (typeof val === "string") {
-    return val.includes(secret) ? val.replaceAll(secret, "[REDACTED_TOKEN]") : val;
-  }
-  if (typeof val !== "object") return val;
-  if (seen.has(val as object)) return val;
-  seen.add(val as object);
-  if (Array.isArray(val)) {
-    return val.map((item) => redactSecretDeep(item, secret, seen));
-  }
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
-    out[k] = redactSecretDeep(v, secret, seen);
-  }
-  return out;
 }
 
 export class McpAppTransport implements Transport, HostBridge {
   private app: App;
   private listeners = new Set<(event: TransportEvent) => void>();
   private themeListeners = new Set<(theme: HostTheme) => void>();
+  private activeSecrets = new Set<string>();
   private currentTheme: HostTheme = { theme: "dark" };
   private capabilities: TransportCapabilities = {
     canOpenFile: false,
@@ -102,8 +91,8 @@ export class McpAppTransport implements Transport, HostBridge {
   };
   private disposed = false;
 
-  constructor(version = "1.12.0") {
-    this.app = new App({ name: "Agent Bridge Monitor", version }, {});
+  constructor(version = "1.12.1", appInstance?: App) {
+    this.app = appInstance || new App({ name: "Agent Bridge Monitor", version }, {});
   }
 
   private emit(event: TransportEvent): void {
@@ -152,8 +141,10 @@ export class McpAppTransport implements Transport, HostBridge {
         }
       } catch {}
     };
-    this.app.onerror = (err: unknown) => {
-      this.emit({ type: "disconnected", reason: err instanceof Error ? err.message : String(err) });
+    // P1-N06: NEVER pass raw host error strings into disconnected events / Store / UI
+    // because async host errors could echo in-flight sensitive approval_token payloads!
+    this.app.onerror = () => {
+      this.emit({ type: "disconnected", reason: "宿主传输通道异常，请检查连接或刷新面板" });
     };
 
     await this.app.connect();
@@ -187,6 +178,8 @@ export class McpAppTransport implements Transport, HostBridge {
       typeof (input as { approval_token?: unknown }).approval_token === "string"
         ? (input as { approval_token?: string }).approval_token
         : undefined;
+    if (sensitiveToken) this.activeSecrets.add(sensitiveToken);
+    const secrets = [...this.activeSecrets];
     try {
       const res = await this.app.callServerTool({
         name: toolName,
@@ -195,30 +188,26 @@ export class McpAppTransport implements Transport, HostBridge {
       if (options?.signal?.aborted) {
         throw new TransportError("ABORTED", "Request aborted.");
       }
-      return parseToolPayload(res) as MonitorOperations[K]["output"];
+      return parseToolPayload(res, secrets) as MonitorOperations[K]["output"];
     } catch (err) {
       if (err instanceof TransportError) {
-        if (sensitiveToken) {
-          throw new TransportError(
-            err.code,
-            err.message.includes(sensitiveToken) ? err.message.replaceAll(sensitiveToken, "[REDACTED_TOKEN]") : err.message,
-            {
-              retryable: err.retryable,
-              retryAfterMs: err.retryAfterMs,
-              details: redactSecretDeep(err.details, sensitiveToken),
-              nextAction: redactSecretDeep(err.nextAction, sensitiveToken),
-            }
-          );
-        }
-        throw err;
+        throw new TransportError(
+          sanitizeErrorCode(err.code, secrets),
+          sanitizeSensitiveText(err.message, secrets),
+          {
+            retryable: err.retryable,
+            retryAfterMs: err.retryAfterMs,
+            details: redactSecretDeep(err.details, secrets),
+            nextAction: redactSecretDeep(err.nextAction, secrets),
+          }
+        );
       }
       const rawMsg = err instanceof Error ? err.message : String(err);
-      const safeMsg = sensitiveToken && rawMsg.includes(sensitiveToken)
-        ? rawMsg.replaceAll(sensitiveToken, "[REDACTED_TOKEN]")
-        : rawMsg;
-      throw new TransportError("RPC_ERROR", safeMsg, {
+      throw new TransportError("RPC_ERROR", sanitizeSensitiveText(rawMsg, secrets), {
         retryable: true,
       });
+    } finally {
+      if (sensitiveToken) this.activeSecrets.delete(sensitiveToken);
     }
   }
 
@@ -229,8 +218,13 @@ export class McpAppTransport implements Transport, HostBridge {
 
   dispose(): void {
     this.disposed = true;
+    this.activeSecrets.clear();
     this.listeners.clear();
     this.themeListeners.clear();
+    try {
+      const closable = this.app as unknown as { close?: () => Promise<void> | void };
+      void closable.close?.();
+    } catch {}
   }
 
   getTheme(): HostTheme {

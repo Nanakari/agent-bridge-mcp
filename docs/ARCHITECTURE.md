@@ -1,6 +1,6 @@
 # Agent Bridge MCP 系统架构文档（Architecture）
 
-- **对应基线**：`v1.12.0`（SQLite Schema v13）
+- **对应基线**：`v1.12.1`（SQLite Schema v14）
 - **配套文档**：[PRD.md](./PRD.md) · [THREAT_MODEL.md](./THREAT_MODEL.md) · [ROADMAP.md](./ROADMAP.md) · [REFERENCE.md](./REFERENCE.md)
 
 ---
@@ -35,7 +35,7 @@ flowchart TD
     end
 
     subgraph Store["Local Persistent State"]
-        DB["SQLite WAL Schema v13 (lib/db.mjs)"]
+        DB["SQLite WAL Schema v14 (lib/db.mjs)"]
         Art["Artifacts: payloads / results / events.jsonl / logs"]
     end
 
@@ -70,12 +70,12 @@ flowchart TD
 | 模块 / 存储 | 状态所有权 | 允许写入者 | 崩溃后恢复责任 |
 |---|---|---|---|
 | `job_groups` 表 | 组标识、创建者、创建时间、首启动毫秒时间戳与持久化预算 | `lib/job_budget.mjs` 在提交及认领事务内维护，同库调用者共享 | 组内限额与首启动时间单调持久化，对账仅补结算作业时长 |
-| `worktree_approvals` 表 | 本机人工 CLI 签发的一次性合入审批令牌哈希、源快照摘要、目标 HEAD 与消费状态 | `lib/worktrees.mjs`（CLI `agent-bridge worktree approve` 签发，`worktree_apply` 校验/消费） | 过期或检测到源/目标漂移即标记 `consumed_at` 永久作废，不可复活 |
-| `jobs` 表 | 作业全生命周期、谱系、心跳、Outbox 终态事件 | `server.mjs`（提交/取消/对账）、`job_worker.mjs`（运行/心跳/终态） | 下一次 `server.mjs` 启动或读取时经 `reconcileAllStaleActiveJobs` 核验 PID 身份并收敛 |
+| `worktree_approvals` 表 | 本机人工 CLI 签发的一次性合入审批令牌哈希、源快照摘要、目标 HEAD、`target_ref` / `target_detached` 与消费状态 | `lib/worktrees.mjs`（CLI `agent-bridge worktree approve` 签发，`worktree_apply` 校验/消费） | 过期、缺少目标分支绑定或检测到源/目标漂移即标记 `consumed_at` 永久作废，不可复活 |
+| `jobs` 表 | 作业全生命周期、谱系、心跳、Outbox 终态事件 | `server.mjs`（提交/取消/对账）、`job_worker.mjs`（运行/心跳/终态） | 下一次 `server.mjs` 启动或读取时经 `reconcileAllStaleActiveJobs` 核验 PID 身份并收敛；所有进入终态的路径均经 `transitionJobStatus` 同事务触发 `reconcileWorktreeAfterTerminalTx` |
 | `session_locks` / `session_generations` | 外部会话跨进程排他租约与单调世代号 | `withCrossProcessSessionLock`（Worker 内） | 租约到期（35s）或持有者失活后由新世代抢占，旧持有者因 `leaseLost` 不可逆中止 |
-| `worktrees` 表 | 受管工作区元信息、交付快照摘要与互斥操作令牌 | `core/execution.mjs`、`lib/worktrees.mjs`、`lib/jobs.mjs`、`lib/job_worker.mjs` | 过期或孤儿操作锁经活跃作业核验后回收；异常目录标记 `cleanup_required` |
-| `board_items` / `board_events` / `app_idempotency` 表 | 协作事项、乐观锁版本、原子认领者、持久化单调 `#seq` 协同事件流与 App 发帖幂等记录 | `lib/board.mjs`、`lib/jobs.mjs`、`lib/job_worker.mjs`、`lib/monitor/commands.mjs` | 事务提交原子性保证，v12 及以前旧事项自动回填 `historical=1` 基线快照；终态联动以 `linked_job_id` 与 supersede 检查防旧写覆盖 |
-| `lib/monitor/*` 查询投影与审阅层 | 轻量零 Git 概览投影、分页组目录、协同板关联聚合、关系图回放合成、短期跨请求 `review_id` 审阅快照与受控写命令 | `server.mjs`（仅在客户端声明 MCP Apps UI 能力时暴露 `app_*`） | `review_id` 仅做跨请求快照防漂移绑定（重启失效需重新预检），绝不替代 `require_human` CLI 人工审批 |
+| `worktrees` 表 | 受管工作区元信息、`current_job_id`、交付快照摘要与互斥操作令牌 | `core/execution.mjs`、`lib/worktrees.mjs`、`lib/jobs.mjs`、`lib/job_worker.mjs` | 过期或孤儿操作锁经活跃作业核验后原子清理并回收；终态收敛统一在 `transitionJobStatus` 事务内完成；异常目录标记 `cleanup_required` |
+| `board_items` / `board_events` / `app_idempotency` 表 | 协作事项、乐观锁版本、原子认领者、持久化单调 `#seq` 协同事件流与按 `(caller, scope, request_key)` 隔离且带 24h TTL 的 App 发帖幂等记录 | `lib/board.mjs`、`lib/jobs.mjs`、`lib/job_worker.mjs`、`lib/monitor/commands.mjs` | 事务提交原子性保证，v12 及以前旧事项自动回填 `historical=1` 基线快照；归档递增 `revision`；`app_idempotency` 写入时自动批量 GC 过期行；终态联动以 `linked_job_id` 与 supersede 检查防旧写覆盖 |
+| `lib/monitor/*` 查询投影与审阅层 | 轻量零 Git 概览投影（批量预算汇总）、分页组目录、协同板一致读快照、关系图回放合成、短期跨请求 `review_id` + `snapshotFingerprint` 审阅快照与受控写命令 | `server.mjs`（仅在客户端声明 MCP Apps UI 能力或 `AGENT_BRIDGE_ENABLE_UI=1` 时暴露 `app_*`） | 签发 Cleanup Review 的 Inspect 持有 Worktree 操作锁 + 仓库锁（活跃任务降级为只读 `observe_only`，不签发 Review）；任一前置快照异常或漂移即在锁内永久撤销 `review_id`，绝不替代 `require_human` CLI 人工审批 |
 | `jobs/<id>.events.jsonl` & `result` 文件 | 流式事件日志（4 MiB 上限）与完整产出文本（SHA-256 校验） | Worker 追加事件与落盘结果；Outbox 补写终态事件 | 部分写入尾行自动换行修复；终态事件由 `terminal_event_claim_token` 幂等补写（注：认领后写文件前崩溃的 stale claim 回收为已知待补缺口） |
 
 ---
@@ -251,7 +251,7 @@ stateDiagram-v2
 
 | 应当稳定承诺（外部契约） | 应当保留演进空间（内部实现） |
 |---|---|
-| Job 终态不可逆语义与活跃态占位规则 | SQLite 具体表结构与 Schema 版本号（当前 v11） |
+| Job 终态不可逆语义与活跃态占位规则 | SQLite 具体表结构与 Schema 版本号（当前 v14） |
 | 同一会话并发互斥语义 | Fencing 租约轮询间隔与内部表设计 |
 | 主控断连不杀后台 Worker | Detached Worker 启动方式与心跳周期（当前 15s） |
 | `request_key` 幂等作用域（活动 + 成功） | 内部索引与指纹哈希算法 |

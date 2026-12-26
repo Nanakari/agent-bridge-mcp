@@ -35,12 +35,20 @@ import type {
   GraphViewMode,
   ReplayMode,
 } from "../contracts/replay.ts";
+import { sanitizeSensitiveText } from "../transport/sanitize.ts";
 
 export const MAX_CACHED_JOBS = 20;
+export const MAX_CACHED_JOBS_INDEX = 250;
+export const MAX_CACHED_BOARD_ITEMS = 500;
 export const MAX_CACHED_DIFFS = 5;
 export const MAX_CACHED_BOARD_DETAILS = 30;
 export const MAX_EVENTS_PER_JOB = 1000;
 const PREFS_KEY = "agent-bridge-monitor-prefs-v2";
+
+function sanitizeStoreError(msg: string | null | undefined): string | null {
+  if (msg == null) return null;
+  return sanitizeSensitiveText(msg);
+}
 
 export interface BoardFilters {
   query: string;
@@ -55,6 +63,8 @@ export interface BoardState {
   items: BoardListItem[];
   detailsById: Map<string, BoardReadResult>;
   watermark: number;
+  listMutationEpoch: number;
+  removedWatermarks: Map<string, number>;
   nextCursor: string | null;
   hasMore: boolean;
   totalMatched: number;
@@ -119,6 +129,7 @@ export interface DeliveryState {
   items: DeliveryWorktreeItem[];
   counts: WorktreeListCounts;
   statusFilter: DeliveryStatusFilter;
+  loadedPages: number;
   nextCursor: string | null;
   hasMore: boolean;
   error: string | null;
@@ -208,6 +219,14 @@ export function mergeJobNonRegressing(prev: MonitorJob | undefined, incoming: Mo
   if (TERMINAL_STATUSES.has(prev.status) && !TERMINAL_STATUSES.has(incoming.status)) {
     return prev;
   }
+  // P1-N09: Reject stale metadata with lower revision from overwriting newer state
+  if (
+    typeof prev.revision === "number" &&
+    typeof incoming.revision === "number" &&
+    incoming.revision < prev.revision
+  ) {
+    return prev;
+  }
   // Keep richer detail fields if incoming omits them
   return {
     ...prev,
@@ -220,7 +239,7 @@ export function mergeJobNonRegressing(prev: MonitorJob | undefined, incoming: Mo
 
 export function createInitialState(prefs?: UserPreferences): MonitorState {
   return {
-    server: { name: "agent-bridge", version: "1.12.0" },
+    server: { name: "agent-bridge", version: "1.12.1" },
     scopeEpoch: 0,
     selectionEpoch: 0,
     boardFilterEpoch: 0,
@@ -252,6 +271,8 @@ export function createInitialState(prefs?: UserPreferences): MonitorState {
       items: [],
       detailsById: new Map(),
       watermark: 0,
+      listMutationEpoch: 0,
+      removedWatermarks: new Map(),
       nextCursor: null,
       hasMore: false,
       totalMatched: 0,
@@ -277,6 +298,7 @@ export function createInitialState(prefs?: UserPreferences): MonitorState {
       items: [],
       counts: { reviewPending: 0, active: 0, applied: 0, cleanupRequired: 0, cleaned: 0, total: 0 },
       statusFilter: "",
+      loadedPages: 1,
       nextCursor: null,
       hasMore: false,
       error: null,
@@ -303,7 +325,15 @@ export type MonitorAction =
   | { type: "TOGGLE_CHAIN"; rootJobId: string }
   | { type: "APPLY_OVERVIEW"; snapshot: OverviewSnapshot; scopeEpoch: number; append?: boolean; now?: number }
   | { type: "APPLY_GROUP_DIRECTORY"; directory: GroupListResult }
-  | { type: "APPLY_JOB_SUMMARY"; jobId: string; job: MonitorJob; chain: ChainStats; budgetUsage: BudgetUsage | null; now?: number }
+  | {
+      type: "APPLY_JOB_SUMMARY";
+      jobId: string;
+      selectionEpoch?: number;
+      job: MonitorJob;
+      chain: ChainStats;
+      budgetUsage: BudgetUsage | null;
+      now?: number;
+    }
   | {
       type: "APPLY_JOB_EVENTS";
       jobId: string;
@@ -334,8 +364,10 @@ export type MonitorAction =
       mode: "replace" | "append" | "delta";
       scopeEpoch: number;
       filterEpoch?: number;
+      baseWatermark?: number;
+      mutationEpoch?: number;
     }
-  | { type: "APPLY_BOARD_DETAIL"; detail: BoardReadResult }
+  | { type: "APPLY_BOARD_DETAIL"; detail: BoardReadResult; scopeEpoch?: number; filterEpoch?: number; mutationEpoch?: number }
   | { type: "SET_BOARD_FILTERS"; patch: Partial<BoardFilters> }
   | { type: "SET_BOARD_FOLLOW"; follow: boolean }
   | { type: "TOGGLE_BOARD_EXPAND"; id: string }
@@ -378,6 +410,8 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
           ...state.board,
           items: [],
           watermark: 0,
+          listMutationEpoch: state.board.listMutationEpoch + 1,
+          removedWatermarks: new Map(),
           nextCursor: null,
           hasMore: false,
           unreadCount: 0,
@@ -395,6 +429,7 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
         delivery: {
           ...state.delivery,
           items: [],
+          loadedPages: 1,
           nextCursor: null,
           hasMore: false,
           error: null,
@@ -454,6 +489,21 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
         }
       }
 
+      // P2-N17 / P2-R05: Keep BOTH jobOrder and jobsById strictly bounded within MAX_CACHED_JOBS_INDEX
+      if (jobOrder.length > MAX_CACHED_JOBS_INDEX) {
+        jobOrder = jobOrder.slice(0, MAX_CACHED_JOBS_INDEX);
+      }
+      if (jobsById.size > MAX_CACHED_JOBS_INDEX) {
+        const keep = new Set(jobOrder);
+        if (state.navigation.selectedJobId && keep.size < MAX_CACHED_JOBS_INDEX) {
+          keep.add(state.navigation.selectedJobId);
+        }
+        for (const id of jobsById.keys()) {
+          if (jobsById.size <= MAX_CACHED_JOBS_INDEX) break;
+          if (!keep.has(id)) jobsById.delete(id);
+        }
+      }
+
       const groupsById = new Map(action.append ? state.groupsById : undefined);
       for (const g of snap.groups || []) groupsById.set(g.groupId, g);
 
@@ -474,8 +524,8 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
         groupsById,
         chainsByRootId,
         page,
-        members: snap.members || [],
-        attention: snap.attention || [],
+        members: action.append ? state.members : (snap.members || []),
+        attention: action.append ? state.attention : (snap.attention || []),
         deliverySummary: snap.deliverySummary || state.deliverySummary,
         policy: snap.policy || state.policy,
         capabilities: snap.capabilities || state.capabilities,
@@ -494,6 +544,9 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
       return { ...state, groupDirectory: action.directory };
 
     case "APPLY_JOB_SUMMARY": {
+      if (action.selectionEpoch !== undefined && action.selectionEpoch !== state.selectionEpoch) {
+        return state;
+      }
       const jobsById = new Map(state.jobsById);
       const merged = mergeJobNonRegressing(jobsById.get(action.jobId), action.job);
       jobsById.set(action.jobId, merged);
@@ -529,7 +582,7 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
         eventsExpired: Boolean(action.eventsExpired),
         overflowed: Boolean(action.overflowed),
         droppedEventCount: Number(action.droppedEventCount || 0),
-        error: action.error ?? null,
+        error: sanitizeStoreError(action.error),
       };
       return { ...state, eventsByJob: lruSet(state.eventsByJob, action.jobId, entry, MAX_CACHED_JOBS) };
     }
@@ -554,7 +607,7 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
         resultsByJob: lruSet(
           state.resultsByJob,
           action.jobId,
-          { payload: mergedPayload, error: action.error ?? null },
+          { payload: mergedPayload, error: sanitizeStoreError(action.error) },
           MAX_CACHED_JOBS
         ),
       };
@@ -569,14 +622,21 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
         diffsByJob: lruSet(
           state.diffsByJob,
           action.jobId,
-          { payload: action.payload, fetchedAt: action.now ?? Date.now(), error: action.error ?? null },
+          { payload: action.payload, fetchedAt: action.now ?? Date.now(), error: sanitizeStoreError(action.error) },
           MAX_CACHED_DIFFS
         ),
       };
     }
 
     case "SET_CONNECTION":
-      return { ...state, connection: { ...state.connection, ...action.patch } };
+      return {
+        ...state,
+        connection: {
+          ...state.connection,
+          ...action.patch,
+          ...(action.patch.lastError !== undefined ? { lastError: sanitizeStoreError(action.patch.lastError) } : {}),
+        },
+      };
 
     case "SET_PREFERENCES": {
       const next = { ...state.preferences, ...action.patch };
@@ -593,10 +653,22 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
     case "APPLY_BOARD_LIST": {
       if (action.scopeEpoch !== state.scopeEpoch) return state;
       if (action.filterEpoch !== undefined && action.filterEpoch !== state.boardFilterEpoch) return state;
+      // P1-R04: Reject stale append pages if watermark or listMutationEpoch advanced while append was in flight!
+      if (action.mode === "append") {
+        if (
+          (action.baseWatermark !== undefined && action.baseWatermark !== state.board.watermark) ||
+          (action.mutationEpoch !== undefined && action.mutationEpoch !== state.board.listMutationEpoch)
+        ) {
+          return state;
+        }
+      }
+
       let items: BoardListItem[];
       let unreadCount = state.board.unreadCount;
       let detailsById = state.board.detailsById;
       let detailsDirty = false;
+      let removedWatermarks = state.board.removedWatermarks;
+      let listMutationEpoch = state.board.listMutationEpoch;
       const invalidateDetail = (id: string) => {
         if (!detailsById.has(id)) return;
         if (!detailsDirty) {
@@ -616,17 +688,36 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
         invalidateDetail(rid);
       }
 
+      let nextCursor = action.mode === "delta" ? state.board.nextCursor : action.nextCursor;
+      let hasMore = action.mode === "delta" ? state.board.hasMore : action.hasMore;
+
       if (action.mode === "replace") {
         items = action.items;
         unreadCount = 0;
+        removedWatermarks = new Map();
+        listMutationEpoch += 1;
       } else if (action.mode === "append") {
         const seen = new Set(state.board.items.map((x) => x.id));
-        items = [...state.board.items, ...action.items.filter((x) => !seen.has(x.id))];
+        const safeAdditions = action.items.filter((x) => {
+          if (seen.has(x.id)) return false;
+          const removedAt = removedWatermarks.get(x.id);
+          if (removedAt !== undefined && x.latestSeq <= removedAt) return false;
+          return true;
+        });
+        items = [...state.board.items, ...safeAdditions];
       } else {
         // delta merge by id, pruning removed/archived/filter-exited items, newest updated_at first
         const map = new Map(state.board.items.map((x) => [x.id, x]));
+        const nextRemoved = new Map(removedWatermarks);
+        const deltaWatermark = Math.max(state.board.watermark, action.watermark);
         for (const rid of action.removedIds || []) {
           map.delete(rid);
+          nextRemoved.set(rid, deltaWatermark);
+        }
+        while (nextRemoved.size > 200) {
+          const oldest = nextRemoved.keys().next().value;
+          if (oldest !== undefined) nextRemoved.delete(oldest);
+          else break;
         }
         let newArrivals = 0;
         for (const inc of action.items) {
@@ -634,7 +725,12 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
           if (!prev || prev.revision !== inc.revision || prev.latestSeq !== inc.latestSeq) {
             newArrivals++;
           }
+          nextRemoved.delete(inc.id);
           map.set(inc.id, inc);
+        }
+        removedWatermarks = nextRemoved;
+        if (newArrivals > 0 || (action.removedIds && action.removedIds.length > 0)) {
+          listMutationEpoch += 1;
         }
         items = [...map.values()].sort((a, b) => {
           const tc = b.updatedAt.localeCompare(a.updatedAt);
@@ -644,15 +740,27 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
           unreadCount += newArrivals;
         }
       }
+      // P2-R05: Keep window bounded without falsely claiming hasMore=false when tail is trimmed
+      if (items.length > MAX_CACHED_BOARD_ITEMS) {
+        items = items.slice(0, MAX_CACHED_BOARD_ITEMS);
+        hasMore = true;
+      }
+      // P1-N07: Append ONLY loads older history pages and MUST NEVER advance the incremental Follow watermark!
+      const nextWatermark =
+        action.mode === "append"
+          ? state.board.watermark
+          : Math.max(state.board.watermark, action.watermark);
       return {
         ...state,
         board: {
           ...state.board,
           items,
           detailsById,
-          watermark: Math.max(state.board.watermark, action.watermark),
-          nextCursor: action.mode === "delta" ? state.board.nextCursor : action.nextCursor,
-          hasMore: action.mode === "delta" ? state.board.hasMore : action.hasMore,
+          watermark: nextWatermark,
+          listMutationEpoch,
+          removedWatermarks,
+          nextCursor,
+          hasMore,
           totalMatched: action.mode === "delta" ? items.length : action.totalMatched,
           unreadCount,
           error: null,
@@ -661,7 +769,38 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
     }
 
     case "APPLY_BOARD_DETAIL": {
-      const detailsById = lruSet(state.board.detailsById, action.detail.item.id, action.detail, MAX_CACHED_BOARD_DETAILS);
+      // P1-N08 / P1-R04: Guard against late stale board detail responses polluting newer cache or resurrecting removed items!
+      if (action.scopeEpoch !== undefined && action.scopeEpoch !== state.scopeEpoch) return state;
+      if (action.filterEpoch !== undefined && action.filterEpoch !== state.boardFilterEpoch) return state;
+      if (action.mutationEpoch !== undefined && action.mutationEpoch !== state.board.listMutationEpoch) return state;
+      const incoming = action.detail.item;
+      const removedAt = state.board.removedWatermarks.get(incoming.id);
+      if (removedAt !== undefined && incoming.latestSeq <= removedAt) {
+        return state;
+      }
+      const listItem = state.board.items.find((x) => x.id === incoming.id);
+      if (listItem) {
+        if (incoming.revision < listItem.revision) return state;
+        if (
+          typeof incoming.latestSeq === "number" &&
+          typeof listItem.latestSeq === "number" &&
+          incoming.latestSeq < listItem.latestSeq
+        ) {
+          return state;
+        }
+      }
+      const prevDetail = state.board.detailsById.get(incoming.id);
+      if (prevDetail) {
+        if (incoming.revision < prevDetail.item.revision) return state;
+        if (
+          typeof incoming.latestSeq === "number" &&
+          typeof prevDetail.item.latestSeq === "number" &&
+          incoming.latestSeq < prevDetail.item.latestSeq
+        ) {
+          return state;
+        }
+      }
+      const detailsById = lruSet(state.board.detailsById, incoming.id, action.detail, MAX_CACHED_BOARD_DETAILS);
       return { ...state, board: { ...state.board, detailsById } };
     }
 
@@ -673,6 +812,8 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
           ...state.board,
           items: [],
           watermark: 0,
+          listMutationEpoch: state.board.listMutationEpoch + 1,
+          removedWatermarks: new Map(),
           filters: { ...state.board.filters, ...action.patch },
           nextCursor: null,
           hasMore: false,
@@ -704,7 +845,7 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
     }
 
     case "SET_BOARD_ERROR":
-      return { ...state, board: { ...state.board, error: action.error } };
+      return { ...state, board: { ...state.board, error: sanitizeStoreError(action.error) } };
 
     case "APPLY_GRAPH_TIMELINE": {
       if (action.scopeEpoch !== state.scopeEpoch) return state;
@@ -746,17 +887,39 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
       return { ...state, graph: { ...state.graph, ...action.patch } };
 
     case "SET_GRAPH_ERROR":
-      return { ...state, graph: { ...state.graph, error: action.error } };
+      return { ...state, graph: { ...state.graph, error: sanitizeStoreError(action.error) } };
 
     case "APPLY_DELIVERY_LIST": {
       if (action.scopeEpoch !== state.scopeEpoch) return state;
       if (action.filterEpoch !== undefined && action.filterEpoch !== state.deliveryFilterEpoch) return state;
-      const items = action.append
-        ? [
-            ...state.delivery.items,
-            ...action.items.filter((x) => !state.delivery.items.some((p) => p.path === x.path)),
-          ]
-        : action.items;
+      let items: DeliveryWorktreeItem[];
+      let nextCursor = action.nextCursor;
+      let hasMore = action.hasMore;
+      let loadedPages = state.delivery.loadedPages;
+      if (action.append) {
+        items = [
+          ...state.delivery.items,
+          ...action.items.filter((x) => !state.delivery.items.some((p) => p.path === x.path)),
+        ];
+        loadedPages = state.delivery.loadedPages + 1;
+      } else if (state.delivery.loadedPages > 1 && action.hasMore && action.items.length > 0) {
+        // P1-R06B / P2-N08: Only preserve expanded page 2+ items strictly OLDER than page-1's tail boundary
+        // (matching SQLite ORDER BY updated_at DESC, path DESC). Any missing item newer-or-equal to the tail was removed/cleaned!
+        const incomingPaths = new Set(action.items.map((x) => x.path));
+        const tail = action.items[action.items.length - 1];
+        const preservedTail = state.delivery.items.filter((x) => {
+          if (incomingPaths.has(x.path)) return false;
+          const tCmp = String(x.updatedAt || "").localeCompare(String(tail.updatedAt || ""));
+          if (tCmp !== 0) return tCmp < 0;
+          return x.path < tail.path;
+        });
+        items = [...action.items, ...preservedTail];
+        nextCursor = state.delivery.nextCursor;
+        hasMore = state.delivery.hasMore;
+      } else {
+        items = action.items;
+        loadedPages = 1;
+      }
       return {
         ...state,
         policy: action.policy || state.policy,
@@ -764,8 +927,9 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
           ...state.delivery,
           items,
           counts: action.counts,
-          nextCursor: action.nextCursor,
-          hasMore: action.hasMore,
+          loadedPages,
+          nextCursor,
+          hasMore,
           error: null,
         },
       };
@@ -778,6 +942,7 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
         delivery: {
           ...state.delivery,
           items: [],
+          loadedPages: 1,
           statusFilter: action.statusFilter,
           nextCursor: null,
           hasMore: false,
@@ -786,7 +951,7 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
       };
 
     case "SET_DELIVERY_ERROR":
-      return { ...state, delivery: { ...state.delivery, error: action.error } };
+      return { ...state, delivery: { ...state.delivery, error: sanitizeStoreError(action.error) } };
 
     default:
       return state;

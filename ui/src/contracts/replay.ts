@@ -74,6 +74,12 @@ export interface ReplayCoverage {
   overflowedJobIds: string[];
   historicalBoardPartial: boolean;
   truncated: boolean;
+  truncatedSources?: {
+    jobs: boolean;
+    boards: boolean;
+    artifacts: boolean;
+    eventsPage: boolean;
+  };
   totalEvents: number;
 }
 

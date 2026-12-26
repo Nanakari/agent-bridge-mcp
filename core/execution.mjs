@@ -915,10 +915,10 @@ export async function createManagedWorktree(repoDir, prefix, {
     runInTransaction((db) => {
       db.prepare(`
         INSERT OR REPLACE INTO worktrees
-          (path, branch, repo_root, repo_root_key, base_commit, owner_job_id, owner_caller, status, revision, created_at, updated_at,
+          (path, branch, repo_root, repo_root_key, base_commit, owner_job_id, current_job_id, owner_caller, status, revision, created_at, updated_at,
            baseline_json, kind, operation, operation_token, operation_started_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?, ?)
-      `).run(wtPath, branch, repoRoot, repoRootKey, baseCommit, jobId, caller, now, now,
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?, ?)
+      `).run(wtPath, branch, repoRoot, repoRootKey, baseCommit, jobId, jobId, caller, now, now,
         JSON.stringify(baseline), integration ? "integration" : "task",
         integration ? "integrating" : null, integration?.token ?? null, integration ? now : null);
       if (jobId) {

@@ -413,6 +413,10 @@ export function GraphView({
                 const pt = positions.get(ag.id);
                 if (!pt) return null;
                 const isHighlight = frame.activeAgentIds.has(ag.id);
+                const effectiveActiveCount =
+                  graph.replayMode === "live" ? ag.activeCount : frame.activeCountByAgent.get(ag.id) || 0;
+                const effectiveBroadcastCount =
+                  graph.replayMode === "live" ? ag.broadcastCount : frame.broadcastCounts.get(ag.id) || 0;
                 return (
                   <div
                     key={ag.id}
@@ -424,13 +428,13 @@ export function GraphView({
                   >
                     <PixelBadge
                       agentId={ag.id}
-                      active={ag.activeCount > 0}
+                      active={effectiveActiveCount > 0}
                       size={24}
                       theme={effectiveTheme}
                       reduceMotion={preferences.reduceMotion}
                     />
                     <span class="capsule-name">{ag.displayName}</span>
-                    {ag.broadcastCount > 0 ? <span class="mini-tag">@all {ag.broadcastCount}</span> : null}
+                    {effectiveBroadcastCount > 0 ? <span class="mini-tag">@all {effectiveBroadcastCount}</span> : null}
                   </div>
                 );
               })}

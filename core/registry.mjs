@@ -5,112 +5,227 @@
  */
 
 const VALID_KINDS = new Set(["native-cli-agent", "desktop-harness", "model-provider"]);
+const VALID_TOOL_NAME_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 
-export const CORE_RESERVED_TOOL_NAMES = Object.freeze(
-  new Set([
-    "bridge_status",
-    "agent_list",
-    "job_submit",
-    "job_resume",
-    "job_wait",
-    "job_status",
-    "job_events",
-    "job_result",
-    "job_cancel",
-    "job_list",
-    "worktree_list",
-    "worktree_inspect",
-    "worktree_integrate",
-    "worktree_apply",
-    "worktree_cleanup",
-    "board_post",
-    "board_list",
-    "board_read",
-    "board_update",
-    "board_archive",
-    "bridge_monitor",
-    "app_monitor_snapshot",
-    "app_group_list",
-    "app_job_detail",
-    "app_board_list",
-    "app_board_read",
-    "app_board_post",
-    "app_board_update",
-    "app_graph_timeline",
-    "app_worktree_list",
-    "app_worktree_inspect",
-    "app_worktree_apply",
-    "app_worktree_integrate",
-    "app_worktree_return",
-    "app_worktree_cleanup",
-    "app_job_cancel",
-    "app_job_resume",
-  ])
-);
+const CORE_RESERVED_LIST = Object.freeze([
+  "bridge_status",
+  "agent_list",
+  "job_submit",
+  "job_resume",
+  "job_wait",
+  "job_status",
+  "job_events",
+  "job_result",
+  "job_cancel",
+  "job_list",
+  "worktree_list",
+  "worktree_inspect",
+  "worktree_integrate",
+  "worktree_apply",
+  "worktree_cleanup",
+  "board_post",
+  "board_list",
+  "board_read",
+  "board_update",
+  "board_archive",
+  "bridge_monitor",
+  "app_monitor_snapshot",
+  "app_group_list",
+  "app_job_detail",
+  "app_board_list",
+  "app_board_read",
+  "app_board_post",
+  "app_board_update",
+  "app_graph_timeline",
+  "app_worktree_list",
+  "app_worktree_inspect",
+  "app_worktree_apply",
+  "app_worktree_integrate",
+  "app_worktree_return",
+  "app_worktree_cleanup",
+  "app_job_cancel",
+  "app_job_resume",
+]);
 
-export const FORBIDDEN_PLUGIN_TOOL_NAMES = Object.freeze(
-  new Set(["app_worktree_approve"])
-);
+const FORBIDDEN_PLUGIN_LIST = Object.freeze(["app_worktree_approve"]);
 
-export function validateAdapterContract(adapter) {
+const PRIVATE_CORE_RESERVED = new Set(CORE_RESERVED_LIST);
+const PRIVATE_FORBIDDEN_PLUGIN = new Set(FORBIDDEN_PLUGIN_LIST);
+
+function createReadOnlySetView(items) {
+  const backing = new Set(items);
+  const view = Object.freeze({
+    get size() {
+      return backing.size;
+    },
+    has(v) {
+      return backing.has(typeof v === "string" ? v.trim().toLowerCase() : v);
+    },
+    values() {
+      return backing.values();
+    },
+    keys() {
+      return backing.keys();
+    },
+    entries() {
+      return backing.entries();
+    },
+    forEach(cb, thisArg) {
+      for (const v of backing) {
+        cb.call(thisArg, v, v, view);
+      }
+    },
+    [Symbol.iterator]() {
+      return backing[Symbol.iterator]();
+    },
+  });
+  return view;
+}
+
+export const CORE_RESERVED_TOOL_NAMES = createReadOnlySetView(CORE_RESERVED_LIST);
+export const FORBIDDEN_PLUGIN_TOOL_NAMES = createReadOnlySetView(FORBIDDEN_PLUGIN_LIST);
+
+export function normalizeToolName(name) {
+  return typeof name === "string" ? name.trim().toLowerCase() : "";
+}
+
+export function isReservedCoreToolName(name) {
+  return PRIVATE_CORE_RESERVED.has(normalizeToolName(name));
+}
+
+export function isForbiddenPluginToolName(name) {
+  return PRIVATE_FORBIDDEN_PLUGIN.has(normalizeToolName(name));
+}
+
+function readDataPropertyStrict(obj, prop, errors, label) {
+  if (!obj || typeof obj !== "object") return undefined;
+  let cur = obj;
+  while (cur && cur !== Object.prototype) {
+    const desc = Object.getOwnPropertyDescriptor(cur, prop);
+    if (desc) {
+      if (typeof desc.get === "function" || typeof desc.set === "function") {
+        errors.push(`Dynamic accessor property "${prop}" is forbidden on ${label}.`);
+        return undefined;
+      }
+      return desc.value;
+    }
+    cur = Object.getPrototypeOf(cur);
+  }
+  return undefined;
+}
+
+function snapshotAndValidateAdapter(adapter) {
   const errors = [];
   if (!adapter || typeof adapter !== "object") {
-    return { valid: false, errors: ["Adapter must be an object."] };
+    return { valid: false, errors: ["Adapter must be an object."], snapshot: null };
   }
-  if (!adapter.id || typeof adapter.id !== "string" || !/^[a-z0-9][a-z0-9_-]{1,48}$/.test(adapter.id)) {
-    errors.push(`Invalid adapter.id "${adapter.id}": expected lowercase slug.`);
+  const id = readDataPropertyStrict(adapter, "id", errors, "adapter");
+  const agentName = readDataPropertyStrict(adapter, "agentName", errors, "adapter");
+  const displayName = readDataPropertyStrict(adapter, "displayName", errors, "adapter");
+  const kind = readDataPropertyStrict(adapter, "kind", errors, "adapter");
+  const probe = readDataPropertyStrict(adapter, "probe", errors, "adapter");
+  const capabilities = readDataPropertyStrict(adapter, "capabilities", errors, "adapter");
+  const rawTools = readDataPropertyStrict(adapter, "tools", errors, "adapter");
+
+  if (!id || typeof id !== "string" || !/^[a-z0-9][a-z0-9_-]{1,48}$/.test(id)) {
+    errors.push(`Invalid adapter.id "${id}": expected lowercase slug.`);
   }
-  if (
-    !adapter.agentName ||
-    typeof adapter.agentName !== "string" ||
-    !/^[a-z0-9][a-z0-9_-]{1,32}$/.test(adapter.agentName)
-  ) {
-    errors.push(`Invalid adapter.agentName "${adapter.agentName}".`);
+  if (!agentName || typeof agentName !== "string" || !/^[a-z0-9][a-z0-9_-]{1,32}$/.test(agentName)) {
+    errors.push(`Invalid adapter.agentName "${agentName}".`);
   }
-  if (!adapter.displayName || typeof adapter.displayName !== "string") {
+  if (!displayName || typeof displayName !== "string") {
     errors.push("Missing adapter.displayName string.");
   }
-  if (!VALID_KINDS.has(adapter.kind)) {
-    errors.push(`Invalid adapter.kind "${adapter.kind}". Expected one of: ${[...VALID_KINDS].join(", ")}.`);
+  if (!VALID_KINDS.has(kind)) {
+    errors.push(`Invalid adapter.kind "${kind}". Expected one of: ${[...VALID_KINDS].join(", ")}.`);
   }
-  if (typeof adapter.probe !== "function") {
+  if (typeof probe !== "function") {
     errors.push("Adapter must implement probe(config).");
   }
-  if (!adapter.capabilities || typeof adapter.capabilities !== "object") {
+  if (!capabilities || typeof capabilities !== "object") {
     errors.push("Adapter must declare capabilities object.");
-  } else if (adapter.capabilities.budgetEnforced !== undefined && typeof adapter.capabilities.budgetEnforced !== "boolean") {
-    errors.push("capabilities.budgetEnforced must be a boolean.");
+  } else {
+    const budgetEnforced = readDataPropertyStrict(capabilities, "budgetEnforced", errors, "adapter.capabilities");
+    if (budgetEnforced !== undefined && typeof budgetEnforced !== "boolean") {
+      errors.push("capabilities.budgetEnforced must be a boolean.");
+    }
   }
-  if (!Array.isArray(adapter.tools) || adapter.tools.length === 0) {
+
+  const frozenTools = [];
+  if (!Array.isArray(rawTools) || rawTools.length === 0) {
     errors.push("Adapter must expose at least one tool in tools[].");
   } else {
     const seenInAdapter = new Set();
-    for (const tool of adapter.tools) {
-      if (!tool?.name || typeof tool.name !== "string") {
+    for (let i = 0; i < rawTools.length; i++) {
+      const tool = rawTools[i];
+      if (!tool || typeof tool !== "object") {
+        errors.push(`Tool at index ${i} must be an object.`);
+        continue;
+      }
+      const label = `adapter.tools[${i}]`;
+      const name = readDataPropertyStrict(tool, "name", errors, label);
+      const description = readDataPropertyStrict(tool, "description", errors, label);
+      const inputSchema = readDataPropertyStrict(tool, "inputSchema", errors, label);
+      const run = readDataPropertyStrict(tool, "run", errors, label);
+      const annotations = readDataPropertyStrict(tool, "annotations", errors, label);
+      const supportsAsyncJob = readDataPropertyStrict(tool, "supportsAsyncJob", errors, label);
+
+      if (!name || typeof name !== "string") {
         errors.push("Every adapter tool must have a string `name`.");
       } else {
-        if (CORE_RESERVED_TOOL_NAMES.has(tool.name)) {
-          errors.push(`Tool name "${tool.name}" collides with reserved core tool.`);
-        } else if (FORBIDDEN_PLUGIN_TOOL_NAMES.has(tool.name)) {
-          errors.push(`Tool name "${tool.name}" is forbidden for adapter plugins.`);
+        const normalized = normalizeToolName(name);
+        if (!VALID_TOOL_NAME_RE.test(name)) {
+          errors.push(`Invalid tool name "${name}": expected lowercase slug matching ${VALID_TOOL_NAME_RE}.`);
         }
-        if (seenInAdapter.has(tool.name)) {
-          errors.push(`Duplicate tool name "${tool.name}" inside adapter "${adapter.id}".`);
+        if (isReservedCoreToolName(normalized)) {
+          errors.push(`Tool name "${name}" collides with reserved core tool.`);
+        } else if (isForbiddenPluginToolName(normalized)) {
+          errors.push(`Tool name "${name}" is forbidden for adapter plugins.`);
         }
-        seenInAdapter.add(tool.name);
+        if (seenInAdapter.has(normalized)) {
+          errors.push(`Duplicate tool name "${name}" inside adapter "${id}".`);
+        }
+        seenInAdapter.add(normalized);
       }
-      if (!tool?.description || typeof tool.description !== "string") {
-        errors.push(`Tool "${tool?.name}" must have a string \`description\`.`);
+      if (!description || typeof description !== "string") {
+        errors.push(`Tool "${name}" must have a string \`description\`.`);
       }
-      if (!tool?.inputSchema || typeof tool.inputSchema !== "object") {
-        errors.push(`Tool "${tool?.name}" must have an \`inputSchema\` object.`);
+      if (!inputSchema || typeof inputSchema !== "object") {
+        errors.push(`Tool "${name}" must have an \`inputSchema\` object.`);
       }
-      if (typeof tool?.run !== "function") {
-        errors.push(`Tool "${tool?.name}" must implement run(args, runtimeOpts).`);
+      if (typeof run !== "function") {
+        errors.push(`Tool "${name}" must implement run(args, runtimeOpts).`);
+      }
+      if (errors.length === 0) {
+        frozenTools.push(
+          Object.freeze({
+            name,
+            description,
+            inputSchema,
+            run,
+            ...(annotations && typeof annotations === "object"
+              ? { annotations: Object.freeze({ ...annotations }) }
+              : {}),
+            ...(supportsAsyncJob !== undefined ? { supportsAsyncJob } : {}),
+          })
+        );
       }
     }
   }
-  return { valid: errors.length === 0, errors };
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    snapshot:
+      errors.length === 0
+        ? { id, agentName, tools: Object.freeze(frozenTools) }
+        : null,
+  };
+}
+
+export function validateAdapterContract(adapter) {
+  const { valid, errors } = snapshotAndValidateAdapter(adapter);
+  return { valid, errors };
 }
 
 export class AdapterRegistry {
@@ -132,30 +247,34 @@ export class AdapterRegistry {
   }
 
   register(adapter, { enabled = true } = {}) {
-    const check = validateAdapterContract(adapter);
-    if (!check.valid) {
+    // P1-R08: Snapshot once, reject dynamic getters, validate, check collisions, and register from the EXACT same frozen snapshot!
+    const check = snapshotAndValidateAdapter(adapter);
+    if (!check.valid || !check.snapshot) {
       throw new Error(
         `Adapter contract violation (${adapter?.id || "unknown"}): ${check.errors.join("; ")}`
       );
     }
-    if (this.adapters.has(adapter.id)) {
-      throw new Error(`Duplicate adapter id: "${adapter.id}".`);
+    const { id, tools: frozenTools } = check.snapshot;
+    if (this.adapters.has(id)) {
+      throw new Error(`Duplicate adapter id: "${id}".`);
     }
-    // Check cross-adapter tool collisions even before mutating Map (ENG-01 / AB16-005)
-    for (const tool of adapter.tools) {
-      if (this.toolEntries.has(tool.name)) {
+    // Check cross-adapter tool collisions on the frozen snapshot BEFORE mutating Map
+    for (const tool of frozenTools) {
+      const norm = normalizeToolName(tool.name);
+      if (this.toolEntries.has(norm)) {
         throw new Error(`Duplicate adapter tool name: "${tool.name}".`);
       }
     }
 
     const record = {
       adapter,
+      tools: frozenTools,
       enabled: Boolean(enabled),
     };
-    this.adapters.set(adapter.id, record);
+    this.adapters.set(id, record);
     if (record.enabled) {
-      for (const tool of adapter.tools) {
-        this.toolEntries.set(tool.name, { adapter, tool });
+      for (const tool of frozenTools) {
+        this.toolEntries.set(normalizeToolName(tool.name), { adapter, tool });
       }
     }
     return record;
@@ -165,10 +284,11 @@ export class AdapterRegistry {
     const rec = this.adapters.get(adapterId);
     if (!rec) return false;
     // Only remove tool entries owned by this exact adapter (ENG-01 / AB16-005)
-    for (const tool of rec.adapter.tools) {
-      const entry = this.toolEntries.get(tool.name);
+    for (const tool of rec.tools) {
+      const norm = normalizeToolName(tool.name);
+      const entry = this.toolEntries.get(norm);
       if (entry && entry.adapter.id === adapterId) {
-        this.toolEntries.delete(tool.name);
+        this.toolEntries.delete(norm);
       }
     }
     this.adapters.delete(adapterId);

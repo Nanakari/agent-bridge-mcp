@@ -61,6 +61,7 @@ export interface BoardListRequest {
   query?: string;
   include_archived?: boolean;
   after_seq?: number;
+  through_seq?: number;
   cursor?: string;
   limit?: number;
 }

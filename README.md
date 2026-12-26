@@ -1,4 +1,4 @@
-# Agent Bridge MCP（本地优先插件化多智能体协作运行时 v1.12.0）
+# Agent Bridge MCP（本地优先插件化多智能体协作运行时 v1.12.1）
 
 本地零运行时外部依赖 MCP Server（Node.js 24+ ESM + 原生内置 `node:sqlite` WAL），采用**去中心化决策、单机共享事务状态 + 插件化 Adapter 架构 + 统一后台 Worker 执行层 + Antigravity 原生 MCP App 监视面板**，统一协调异构 AI 编程智能体与模型端点。
 
@@ -14,7 +14,7 @@
 | [docs/ROADMAP.md](./docs/ROADMAP.md) | `v1.9`（`Reliable Parallel Collaboration`）P0/P1 演进规划（`job_wait`、预算硬护栏、多 Worktree 集成交付、基线提示、`Job Group`）与 `v2.0` 展望 |
 | [docs/REFERENCE.md](./docs/REFERENCE.md) | 技术参考手册：工具面与推荐路径、Adapter 四层能力矩阵、默认配置与环境变量、业务错误码速查与 CLI 命令 |
 
-## 核心架构（v1.12.0）
+## 核心架构（v1.12.1）
 
 - **统一执行层与 Wait-then-Promote（`lib/jobs.mjs`、`lib/job_worker.mjs`、`server.mjs`）**：
   - 内置 Adapter 调用（无论直接调用 `codex_run`/`dsh_run`/`agy_run`/`claude_run`/`llm_run` 还是显式 `job_submit`）均在独立 detached Worker 中运行，同步与异步统一纳管（外部插件可按需声明 `supportsAsyncJob=false` 走同步直连路径）；
@@ -23,7 +23,7 @@
 - **实时过程可见与 Antigravity MCP App 监视面板（`core/events.mjs`、`ui/`、`server.mjs`）**：
   - 统一事件流协议：Codex（`codex exec --json`）、DSH（`--json`）、Antigravity（`stream-json`）、Claude Code（`stream-json`）实时将思考过程（`reasoning`）、命令执行（`command`）、工具调用（`tool_call`/`tool_result`）、文件变更（`file_change`）与 Token 用量（`usage`）脱敏追加写入 `jobs/<jobId>.events.jsonl`，并节流同步至 SQLite `jobs.progress_json`；
   - 新增 `job_events(job_id, after_seq, limit)` 增量拉取过程事件，并支持 MCP 标准 `notifications/progress`；
-  - 面向支持 MCP Apps 扩展（`capabilities.extensions["io.modelcontextprotocol/ui"]`）的客户端暴露原生 MCP App 资源 `ui://agent-bridge/monitor.html` 与 `bridge_monitor`（`aux_pane` 侧边栏标签页 + `global` 入口），通过 `visibility: ["app"]` 内部工具零额外模型 Token 轮询展示**执行过程时间线、完整产出结果、Worktree Diff（点击文件直接在侧边栏打开）、一键取消与一键续聊**。无 UI 能力的客户端（Antigravity CLI / Codex / DSH）自动隐藏 UI 工具与资源。
+  - 面向支持 MCP Apps 扩展（`capabilities.extensions["io.modelcontextprotocol/ui"]`）的客户端（或显式设置 `AGENT_BRIDGE_ENABLE_UI=1` 覆盖协商时）暴露原生 MCP App 资源 `ui://agent-bridge/monitor.html` 与 `bridge_monitor`（`aux_pane` 侧边栏标签页 + `global` 入口），通过 `visibility: ["app"]` 内部工具零额外模型 Token 轮询展示**执行过程时间线、完整产出结果、Worktree Diff（点击文件直接在侧边栏打开）、一键取消与一键续聊**。默认情况下无 UI 能力的客户端（Antigravity CLI / Codex / DSH）自动隐藏 UI 工具与资源。
 - **全链路会话续聊与超时保护（`adapters/codex.mjs`、`lib/jobs.mjs`）**：
   - `codex_run` 升级支持 `codex exec resume <session_id>`，默认 `ephemeral=false`，沙箱通过 `-c sandbox_mode="..."` 严格注入（不传入 resume 不支持的 `-s`/`-C`），工作目录通过进程 `cwd` 锁定，并受跨进程 SQLite Fencing 租约保护；
   - 所有流式 Adapter 在收到首个会话事件时即刻将 `sessionId` 持久化至 SQLite——即便任务因 `timeout_sec` 过短而超时，仍保留可续接的 `sessionId` 与 `resumeHint`，可在模型中传 `session_id` 或在监视面板点击「续聊此会话」直接接着跑。
@@ -40,10 +40,10 @@
   - **四项执行预算硬护栏**：支持 `maxResumeAttempts`、`maxGroupJobs`、`maxCumulativeExecutionSec`、`maxGroupWallClockSec` 事务内原子预留与独立 Worker 截止时间执行（主控断连仍生效），并按 `rootJobId` / `group_id` 聚合诚实用量（区分 `reported / estimated / unknown`，Monitor 侧边栏按 `group_id` 分组折叠展示）；
   - **多 Worktree 连续集成与策略分级审批（`worktree_integrate` / `applyApproval`）**：修复暂存区/工作区分歧保护，增加跨进程目标仓库交付锁与独立 Integration Worktree 集成交付（`git write-tree` vs `HEAD^{tree}` 验证 + 条件分支删除）；支持 `policy.applyApproval="require_human"` 模式，要求通过本机人类 CLI（`agent-bridge worktree approve`）签发绑定源快照与目标 HEAD 的一次性令牌；
   - **代码基线透明化、紧凑摘要与看板安全默认**：派生 Worktree 自动返回提交预检与 Worker 权威 `baseline` 脏态警告；`job_status` / `job_wait` 提供零额外 LLM 调用的紧凑 `summary`（验证状态诚实保持 `unknown`）；写入类任务绑定看板默认仅 `append_report`（显式 `mark_done` 需 `allow_write_mark_done=true`）。
-- **SQLite Schema v13 闭环状态机与 12 条核心不变量（`lib/db.mjs`、`lib/jobs.mjs`、`lib/job_worker.mjs`、`lib/proc.mjs`）**：
-  - **v1.10–v1.12 Monitor v2（5-Tab Swarm/协作流工作台，`lib/monitor/` + `ui/src/`）**：
+- **SQLite Schema v14 闭环状态机与 12 条核心不变量（`lib/db.mjs`、`lib/jobs.mjs`、`lib/job_worker.mjs`、`lib/proc.mjs`）**：
+  - **v1.10–v1.12.1 Monitor v2（5-Tab Swarm/协作流工作台，`lib/monitor/` + `ui/src/`）**：
     - 前端升级为 Preact + TypeScript + `esbuild` 单文件 HTML（`ui/dist/monitor.html`，根目录 Server 保持零第三方运行时依赖），抽离 `Transport` / `HostBridge` 通信层，默认跟随宿主主题并支持手动浅/深色与字号切换，为 Antigravity / Codex / DSH / LLM / Claude 提供原创 16×16 像素徽章；
-    - 提供 **概览 / 协同板 / 成员 / 关系图 / 交付台** 五大主视图与全局单任务详情抽屉（64 KiB 分块事件扫描、纯 SQLite 零 Git 概览快照、`board_events` 持久化 `#seq` 锚点与乐观锁交互、三模式关系图 + 0 RPC 检查点回放播放器、跨请求 `review_id` 快照绑定 + `require_human` 本机 CLI 审批流 + 事务化附批注打回 + 多 Worktree 有序集成预演与组装 + 严格 `force=false` 安全清理）；
+    - 提供 **概览 / 协同板 / 成员 / 关系图 / 交付台** 五大主视图与全局单任务详情抽屉（64 KiB 分块事件扫描与统一结构校验、Overview 零 Git SQLite 投影 + 批量预算汇总〔注：`legacy` 模式按需 `include_diff=true` 仍可执行 Git〕、`board_events` 持久化 `#seq` 锚点与乐观锁交互、三模式关系图 + 0 RPC 检查点回放播放器、跨请求 `review_id` + `snapshotFingerprint` 统一快照绑定〔含目标分支 symbolic ref 与操作锁〕+ `require_human` 本机 CLI 审批流 + 事务化附批注打回 + 多 Worktree 有序集成预演与组装 + 严格 `force=false` 安全清理）；
   - **I1–I7**：终态不回退、终态零 `pending` 通知、`cancel_failed` 持续占配额与幂等索引、单调递增 Fencing `generation`、SHA-256 结果校验、Worktree 正向干净证明；
   - **I8–I12（v1.7.2–v1.7.3 强化）**：跨进程取消（`job_cancel`）强制实时核验 PID 身份（含历史 `|unknown` 防误判与未确认退出占位）、SQLite 驱动安全 GC、Worktree 超时可恢复保留与隔离续聊保护、数据库部分唯一索引 `idx_jobs_active_session` + 不可逆 `leaseLost` Fencing、以及事务持久化终态事件与 `terminal_event_claim_token` 幂等补写（详见 [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md)）。
 
@@ -66,7 +66,7 @@ node bin/agent-bridge.mjs adapters verify
 # 安全清理旧终态任务产物（永久跳过活动任务，支持 --dry-run / --keep / --min-age-hours）
 node bin/agent-bridge.mjs gc --dry-run
 
-# 离线确定性测试（21 个后端测试套件：I1-I12 + G01-G20 + v1.9 P0/P1 + v1.10-v1.12 Monitor v2 全覆盖）
+# 离线确定性测试（22 个后端测试套件 + 20 项前端单测/字节一致性门禁：I1-I12 + G01-G36 全覆盖）
 npm test
 npm --prefix ui run typecheck
 npm --prefix ui run test

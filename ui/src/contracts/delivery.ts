@@ -83,22 +83,35 @@ export interface WorktreeInspectRequest {
   worktree_path: string;
   include_patch?: boolean;
   include_untracked?: boolean;
+  observe_only?: boolean;
 }
 
 export interface WorktreeInspectResult {
   ok?: boolean;
+  observeOnly?: boolean;
+  reviewable?: boolean;
+  includePatch?: boolean;
+  snapshotFingerprint?: string | null;
+  snapshotComplete?: boolean;
   path: string;
   branch?: string;
   status: string;
   commitCount?: number;
-  commits?: Array<{ sha: string; subject: string }>;
+  commits?: Array<string | { sha: string; subject: string }>;
   files?: Array<{ code: string; relPath: string; openable?: boolean; absPath: string | null }>;
   totalFileCount?: number;
   untrackedCount?: number;
   untrackedPreviews?: Array<{ relPath: string; sizeBytes: number; binary?: boolean; preview?: string }>;
   diff?: string;
   diffTruncated?: boolean;
-  mergePreflight?: { checked?: boolean; canApplyCleanly?: boolean | null; reason?: string };
+  mergePreflight?: {
+    checked?: boolean;
+    canApplyCleanly?: boolean | null;
+    conflictDetail?: string;
+    reason?: string;
+    targetRef?: string | null;
+    targetDetached?: boolean | null;
+  };
   cleanupReviewId?: string | null;
   cleanupReviewExpiresAt?: number | null;
   verification?: { status: string; source: string };
@@ -123,6 +136,9 @@ export interface WorktreeApplyResult {
   canApplyCleanly?: boolean;
   targetHeadBefore?: string;
   targetHeadAfter?: string;
+  targetRef?: string | null;
+  targetDetached?: boolean | null;
+  snapshotFingerprint?: string | null;
   reviewId?: string;
   reviewExpiresAt?: number;
   applyApproval?: "auto_after_verify" | "require_human";
@@ -155,6 +171,7 @@ export interface WorktreeIntegrateResult {
   failedIndex?: number | null;
   failedSource?: string | null;
   recovery?: string | null;
+  snapshotFingerprint?: string | null;
   reviewId?: string;
   reviewExpiresAt?: number;
   note?: string;

@@ -89,6 +89,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
     return () => {
       unsub();
       scheduler.stop();
+      transport.dispose();
       document.removeEventListener("visibilitychange", onVis);
       window.removeEventListener("keydown", onKey);
     };
@@ -381,6 +382,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
 
           {state.navigation.tab === "delivery" ? (
             <DeliveryView
+              key={state.scopeEpoch}
               state={state}
               transport={transport}
               onChangeFilter={(statusFilter) => {
@@ -390,6 +392,11 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
               onRefreshDelivery={() => {
                 void scheduler.pollDelivery();
                 void scheduler.pollOverview();
+              }}
+              onLoadMoreDelivery={() => {
+                if (state.delivery.nextCursor) {
+                  void scheduler.pollDelivery({ append: true, cursor: state.delivery.nextCursor });
+                }
               }}
               onOpenJob={handleOpenJob}
               onOpenFile={(p) => void handleOpenFile(p)}

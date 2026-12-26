@@ -862,6 +862,7 @@ const UI_TOOLS = [
         query: { type: "string" },
         include_archived: { type: "boolean" },
         after_seq: { type: "integer", minimum: 0 },
+        through_seq: { type: "integer", minimum: 0 },
         cursor: { type: "string" },
         limit: { type: "integer", minimum: 1, maximum: 100 },
       },
@@ -958,8 +959,8 @@ const UI_TOOLS = [
   },
   {
     name: "app_worktree_inspect",
-    description: "App-only explicit managed worktree inspection returning diffs, commits, untracked previews, preflight, and cleanup review_id.",
-    annotations: { readOnlyHint: true, openWorldHint: false },
+    description: "App-only explicit managed worktree inspection returning diffs, commits, untracked previews, preflight, snapshotFingerprint, and (when not observe_only) cleanup review_id.",
+    annotations: { readOnlyHint: false, openWorldHint: false },
     _meta: { ui: { visibility: ["app"] } },
     inputSchema: {
       type: "object",
@@ -968,6 +969,7 @@ const UI_TOOLS = [
         worktree_path: { type: "string" },
         include_patch: { type: "boolean" },
         include_untracked: { type: "boolean" },
+        observe_only: { type: "boolean" },
       },
       additionalProperties: false,
     },

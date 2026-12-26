@@ -16,6 +16,7 @@ export interface DeliveryViewProps {
   transport: Transport;
   onChangeFilter: (sf: DeliveryStatusFilter) => void;
   onRefreshDelivery: () => void;
+  onLoadMoreDelivery?: () => void;
   onOpenJob: (jobId: string, tab?: DetailTab) => void;
   onOpenFile: (absPath: string) => void;
   onShowToast: (msg: string) => void;
@@ -30,16 +31,33 @@ export function DeliveryView({
   transport,
   onChangeFilter,
   onRefreshDelivery,
+  onLoadMoreDelivery,
   onOpenJob,
   onOpenFile,
   onShowToast,
 }: DeliveryViewProps) {
-  const { delivery, policy } = state;
+  const { delivery, policy, scopeEpoch } = state;
+  const mountedRef = useRef(true);
+  const scopeEpochRef = useRef(scopeEpoch);
+  scopeEpochRef.current = scopeEpoch;
+  const policyApprovalRef = useRef(policy.applyApproval);
+  policyApprovalRef.current = policy.applyApproval;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const isContextValid = (reqEpoch: number) => mountedRef.current && scopeEpochRef.current === reqEpoch;
 
   const [selectedPaths, setSelectedPaths] = useState<string[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
   const [strategy, setStrategy] = useState<DeliveryStrategy>("auto");
+  // P1-R02: Strictly separate full-diff manual review cache (`inspectedByPath`) from cleanup review tokens (`cleanupReviewByPath`)!
   const [inspectedByPath, setInspectedByPath] = useState<Record<string, WorktreeInspectResult>>({});
+  const [cleanupReviewByPath, setCleanupReviewByPath] = useState<Record<string, string>>({});
   const [preflightByPath, setPreflightByPath] = useState<Record<string, WorktreeApplyResult>>({});
   const [lastApplyResult, setLastApplyResult] = useState<Record<string, WorktreeApplyResult>>({});
   const [verifiedAckReviewId, setVerifiedAckReviewId] = useState<string | null>(null);
@@ -58,13 +76,30 @@ export function DeliveryView({
     if (tokenInputRef.current) tokenInputRef.current.value = "";
   };
 
-  // Wipe ephemeral token & ack immediately whenever target changes or component unmounts
+  // Wipe ephemeral token & ack immediately whenever target, strategy, scope, or approval policy changes!
   useEffect(() => {
     clearEphemeralToken();
     setVerifiedAckReviewId(null);
     setOpError(null);
     return () => clearEphemeralToken();
   }, [activePath, strategy]);
+
+  // P1-02 / P1-N12: Reset preflight & ack whenever approval policy hot-changes or scope changes
+  useEffect(() => {
+    clearEphemeralToken();
+    setPreflightByPath({});
+    setVerifiedAckReviewId(null);
+    setIntegrateResult(null);
+  }, [policy.applyApproval, scopeEpoch]);
+
+  // P1-N12: Prune selectedPaths to only worktrees still visible in current delivery scope
+  useEffect(() => {
+    const visible = new Set(delivery.items.map((x) => x.path));
+    setSelectedPaths((prev) => {
+      const next = prev.filter((p) => visible.has(p));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [delivery.items]);
 
   const handleChangeStrategy = (nextStrategy: DeliveryStrategy) => {
     clearEphemeralToken();
@@ -74,6 +109,11 @@ export function DeliveryView({
     setOpError(null);
   };
 
+  const handleChangeIntegrateStrategy = (nextStrategy: DeliveryStrategy) => {
+    setIntegrateStrategy(nextStrategy);
+    setIntegrateResult(null);
+  };
+
   const toggleSelect = (p: string) => {
     setSelectedPaths((prev) => (prev.includes(p) ? prev.filter((x) => x !== p) : [...prev, p]));
     setIntegrateResult(null);
@@ -81,6 +121,7 @@ export function DeliveryView({
 
   const handleInspect = async (item: DeliveryWorktreeItem) => {
     if (opBusy) return;
+    const reqEpoch = scopeEpochRef.current;
     setOpBusy(true);
     setOpError(null);
     setActivePath(item.path);
@@ -90,17 +131,44 @@ export function DeliveryView({
         include_patch: true,
         include_untracked: true,
       });
-      setInspectedByPath((prev) => ({ ...prev, [item.path]: res }));
+      if (!isContextValid(reqEpoch)) return;
+      if (res.cleanupReviewId) {
+        setCleanupReviewByPath((prev) => ({ ...prev, [item.path]: res.cleanupReviewId! }));
+      }
+      // P1-R02: Only populate formal review cache when inspect actually fetched reviewable non-observe snapshot!
+      if (res.reviewable === true && res.observeOnly !== true && res.snapshotComplete !== false) {
+        setInspectedByPath((prev) => ({ ...prev, [item.path]: res }));
+      } else {
+        setInspectedByPath((prev) => {
+          const next = { ...prev };
+          delete next[item.path];
+          return next;
+        });
+      }
+      // If existing preflight fingerprint no longer matches freshly inspected snapshot, clear stale preflight & ack
+      setPreflightByPath((prev) => {
+        const pf = prev[item.path];
+        if (pf && pf.snapshotFingerprint && res.snapshotFingerprint && pf.snapshotFingerprint !== res.snapshotFingerprint) {
+          const next = { ...prev };
+          delete next[item.path];
+          setVerifiedAckReviewId(null);
+          return next;
+        }
+        return prev;
+      });
       onRefreshDelivery();
     } catch (err) {
+      if (!isContextValid(reqEpoch)) return;
       setOpError(err instanceof TransportError ? `${err.code}: ${err.message}` : String(err));
     } finally {
-      setOpBusy(false);
+      if (mountedRef.current) setOpBusy(false);
     }
   };
 
   const handlePreflight = async (item: DeliveryWorktreeItem) => {
     if (opBusy) return;
+    const reqEpoch = scopeEpochRef.current;
+    const reqPolicy = policyApprovalRef.current;
     setOpBusy(true);
     setOpError(null);
     setActivePath(item.path);
@@ -117,18 +185,45 @@ export function DeliveryView({
         strategy,
         dry_run: true,
       });
+      if (!isContextValid(reqEpoch) || policyApprovalRef.current !== reqPolicy) return;
       setPreflightByPath((prev) => ({ ...prev, [item.path]: res }));
-      onShowToast(res.canApplyCleanly === false ? "预检存在冲突或目标不干净" : "预检通过，已生成审阅快照");
+      // P1-N02: If cached inspected diff has a DIFFERENT snapshotFingerprint than this preflight, invalidate stale diff!
+      const prevInsp = inspectedByPath[item.path];
+      if (
+        prevInsp &&
+        res.snapshotFingerprint &&
+        prevInsp.snapshotFingerprint &&
+        prevInsp.snapshotFingerprint !== res.snapshotFingerprint
+      ) {
+        setInspectedByPath((prev) => {
+          const next = { ...prev };
+          delete next[item.path];
+          return next;
+        });
+        onShowToast("工作区或目标仓库自上次审阅后已变更，旧 Diff 已清除，请重新点击「审阅改动」确认最新快照");
+      } else {
+        onShowToast(res.canApplyCleanly === false ? "预检存在冲突或目标不干净" : "预检通过，已生成审阅快照");
+      }
     } catch (err) {
+      if (!isContextValid(reqEpoch)) return;
       setOpError(err instanceof TransportError ? `${err.code}: ${err.message}` : String(err));
     } finally {
-      setOpBusy(false);
+      if (mountedRef.current) setOpBusy(false);
     }
   };
 
   const handleFormalApply = async (item: DeliveryWorktreeItem) => {
     const pf = preflightByPath[item.path];
-    if (opBusy || !pf?.reviewId || verifiedAckReviewId !== pf.reviewId) return;
+    const insp = inspectedByPath[item.path];
+    const snapshotBound = Boolean(
+      insp?.reviewable === true &&
+        insp.observeOnly !== true &&
+        insp.snapshotComplete !== false &&
+        pf?.snapshotFingerprint &&
+        insp.snapshotFingerprint === pf.snapshotFingerprint
+    );
+    if (opBusy || !pf?.reviewId || !snapshotBound || verifiedAckReviewId !== pf.reviewId) return;
+    const reqEpoch = scopeEpochRef.current;
     const tokenVal = tokenInputRef.current?.value?.trim() || "";
     clearEphemeralToken();
     setOpBusy(true);
@@ -141,6 +236,7 @@ export function DeliveryView({
         review_id: pf.reviewId,
         ...(tokenVal ? { approval_token: tokenVal } : {}),
       });
+      if (!isContextValid(reqEpoch)) return;
       setLastApplyResult((prev) => ({ ...prev, [item.path]: res }));
       // Review consumed -> clear old preflight
       setPreflightByPath((prev) => {
@@ -152,6 +248,7 @@ export function DeliveryView({
       onShowToast(res.noOp ? "工作区无改动 (noOp)" : "已正式应用到目标仓库");
       onRefreshDelivery();
     } catch (err) {
+      if (!isContextValid(reqEpoch)) return;
       const te = err instanceof TransportError ? err : null;
       setOpError(te ? `${te.code}: ${te.message}` : String(err));
       if (te && (te.code === "APPROVAL_STALE" || te.code === "REVIEW_STALE" || te.code === "REVIEW_INVALID")) {
@@ -164,7 +261,7 @@ export function DeliveryView({
       }
     } finally {
       clearEphemeralToken();
-      setOpBusy(false);
+      if (mountedRef.current) setOpBusy(false);
     }
   };
 
@@ -173,6 +270,7 @@ export function DeliveryView({
     const draft = returnDraftsByPath[item.path];
     const commentText = (draft?.comment || "").trim();
     if (opBusy || !targetJobId || !commentText) return;
+    const reqEpoch = scopeEpochRef.current;
     setOpBusy(true);
     setOpError(null);
     try {
@@ -183,6 +281,7 @@ export function DeliveryView({
         request_key: draft?.key || makeReturnKey(targetJobId),
         ...(boardTarget ? { expected_revision: boardTarget.revision } : {}),
       });
+      if (!isContextValid(reqEpoch)) return;
       onShowToast(res.boardNote || "已提交附批注打回续聊任务");
       setReturnOpenFor(null);
       setReturnDraftsByPath((prev) => {
@@ -193,52 +292,75 @@ export function DeliveryView({
       if (res.jobId) onOpenJob(res.jobId, "timeline");
       onRefreshDelivery();
     } catch (err) {
+      if (!isContextValid(reqEpoch)) return;
       setOpError(err instanceof TransportError ? `${err.code}: ${err.message}` : String(err));
     } finally {
-      setOpBusy(false);
+      if (mountedRef.current) setOpBusy(false);
     }
   };
 
   const handleSafeCleanup = async (item: DeliveryWorktreeItem) => {
     if (opBusy) return;
+    const reqEpoch = scopeEpochRef.current;
     setOpBusy(true);
     setOpError(null);
     try {
-      let revId = inspectedByPath[item.path]?.cleanupReviewId || null;
+      let revId = cleanupReviewByPath[item.path] || null;
       if (!revId) {
+        // P1-R02: Cleanup-only inspect (include_patch=false) NEVER writes into `inspectedByPath`!
         const insp = await transport.request("worktreeInspect", {
           worktree_path: item.path,
           include_patch: false,
           include_untracked: false,
         });
-        setInspectedByPath((prev) => ({ ...prev, [item.path]: insp }));
+        // P1-R06A: Abort BEFORE firing second write RPC if component unmounted or scope switched!
+        if (!isContextValid(reqEpoch)) return;
         revId = insp.cleanupReviewId || null;
+        if (revId) {
+          setCleanupReviewByPath((prev) => ({ ...prev, [item.path]: revId! }));
+        }
       }
       if (!revId) throw new Error("未能生成安全清理审阅快照");
       const res = await transport.request("worktreeCleanup", {
         worktree_path: item.path,
         review_id: revId,
       });
+      if (!isContextValid(reqEpoch)) return;
+      setCleanupReviewByPath((prev) => {
+        const next = { ...prev };
+        delete next[item.path];
+        return next;
+      });
       onShowToast(res.cleaned ? `已安全清理 ${item.branch}` : "清理未执行");
       onRefreshDelivery();
     } catch (err) {
+      if (!isContextValid(reqEpoch)) return;
+      setCleanupReviewByPath((prev) => {
+        const next = { ...prev };
+        delete next[item.path];
+        return next;
+      });
       setOpError(err instanceof TransportError ? `${err.code}: ${err.message}` : String(err));
     } finally {
-      setOpBusy(false);
+      if (mountedRef.current) setOpBusy(false);
     }
   };
 
   const handleIntegrate = async (dryRun: boolean) => {
-    if (opBusy || selectedPaths.length < 1) return;
+    const visibleSet = new Set(delivery.items.map((x) => x.path));
+    const scopedPaths = selectedPaths.filter((p) => visibleSet.has(p));
+    if (opBusy || scopedPaths.length < 1) return;
+    const reqEpoch = scopeEpochRef.current;
     setOpBusy(true);
     setOpError(null);
     try {
       const res = await transport.request("worktreeIntegrate", {
-        worktree_paths: selectedPaths,
+        worktree_paths: scopedPaths,
         strategy: integrateStrategy,
         dry_run: dryRun,
         ...(!dryRun && integrateResult?.reviewId ? { review_id: integrateResult.reviewId } : {}),
       });
+      if (!isContextValid(reqEpoch)) return;
       setIntegrateResult(res);
       if (!dryRun && res.ok !== false) {
         onShowToast(`已组装集成工作区：${res.branch || res.path}（尚未应用到主仓库）`);
@@ -248,9 +370,10 @@ export function DeliveryView({
         onShowToast(res.canApplyCleanly === false ? "集成预演发现冲突" : "集成预演通过");
       }
     } catch (err) {
+      if (!isContextValid(reqEpoch)) return;
       setOpError(err instanceof TransportError ? `${err.code}: ${err.message}` : String(err));
     } finally {
-      setOpBusy(false);
+      if (mountedRef.current) setOpBusy(false);
     }
   };
 
@@ -308,7 +431,7 @@ export function DeliveryView({
                 <select
                   class="scope-select sm"
                   value={integrateStrategy}
-                  onChange={(e) => setIntegrateStrategy((e.currentTarget as HTMLSelectElement).value as DeliveryStrategy)}
+                  onChange={(e) => handleChangeIntegrateStrategy((e.currentTarget as HTMLSelectElement).value as DeliveryStrategy)}
                 >
                   <option value="auto">策略：auto</option>
                   <option value="merge">策略：merge</option>
@@ -373,7 +496,14 @@ export function DeliveryView({
           const targetJobId = item.currentJobId || item.ownerJobId;
           const boardTarget = item.returnableBoard !== undefined ? item.returnableBoard : item.linkedBoard;
           const returnDraft = returnDraftsByPath[item.path] || { comment: "", key: "" };
-          const isVerifiedAck = Boolean(pf?.reviewId && verifiedAckReviewId === pf.reviewId);
+          const snapshotBound = Boolean(
+            insp?.reviewable === true &&
+              insp.observeOnly !== true &&
+              insp.snapshotComplete !== false &&
+              pf?.snapshotFingerprint &&
+              insp.snapshotFingerprint === pf.snapshotFingerprint
+          );
+          const isVerifiedAck = Boolean(pf?.reviewId && snapshotBound && verifiedAckReviewId === pf.reviewId);
 
           return (
             <section key={item.path} class={`panel-card delivery-card ${isActive ? "focused" : ""}`}>
@@ -543,6 +673,16 @@ export function DeliveryView({
                     验证状态：未知（尚未收到可信自动测试证明）。正式应用前请确认您已完成必要验证。
                   </div>
 
+                  {!snapshotBound ? (
+                    <div class="banner danger">
+                      <strong>⚠ 尚未审阅当前预检对应的最新 Diff 快照</strong>
+                      <div>
+                        为防止“审阅 A 却交付 B”，请先点击上方「审阅改动」核对与本次预检完全一致的快照指纹（
+                        <code>{pf.snapshotFingerprint?.slice(0, 12) || "-"}</code>）后再确认应用。
+                      </div>
+                    </div>
+                  ) : null}
+
                   {pf.requiresHumanApproval && pf.cliApproveCommand ? (
                     <div class="approval-box">
                       <div class="form-label">
@@ -568,17 +708,24 @@ export function DeliveryView({
                   <label class="follow-check">
                     <input
                       type="checkbox"
+                      disabled={!snapshotBound}
                       checked={isVerifiedAck}
                       onChange={(e) =>
-                        setVerifiedAckReviewId((e.currentTarget as HTMLInputElement).checked ? pf.reviewId || null : null)
+                        setVerifiedAckReviewId(
+                          snapshotBound && (e.currentTarget as HTMLInputElement).checked ? pf.reviewId || null : null
+                        )
                       }
                     />
-                    <span>我已审阅改动并确认完成必要验证（记录为人工确认）</span>
+                    <span>我已审阅与本次预检指纹一致的改动并确认完成必要验证（记录为人工确认）</span>
                   </label>
 
                   <div class="inline-form-foot">
                     <span class="muted">
-                      {pf.canApplyCleanly === false ? "⚠ 存在冲突，禁止应用" : "✓ 目标仓库干净，可正式应用"}
+                      {pf.canApplyCleanly === false
+                        ? "⚠ 存在冲突，禁止应用"
+                        : !snapshotBound
+                          ? "⚠ 请先审阅当前最新快照"
+                          : "✓ 目标仓库干净且审阅指纹一致，可正式应用"}
                     </span>
                     <div class="inline-form-btns">
                       <button
@@ -599,7 +746,7 @@ export function DeliveryView({
                       <button
                         type="button"
                         class="btn sm btn-primary"
-                        disabled={opBusy || !isVerifiedAck || pf.canApplyCleanly === false}
+                        disabled={opBusy || !snapshotBound || !isVerifiedAck || pf.canApplyCleanly === false}
                         onClick={() => void handleFormalApply(item)}
                       >
                         确认正式应用
@@ -642,7 +789,7 @@ export function DeliveryView({
                   {(insp.files || []).length > 0 ? (
                     <div class="file-list">
                       {(insp.files || []).map((f) => {
-                        const canOpen = f.openable !== false && Boolean(f.absPath);
+                        const canOpen = f.openable === true && Boolean(f.absPath);
                         return (
                           <button
                             key={f.relPath}
@@ -685,6 +832,14 @@ export function DeliveryView({
           );
         })
       )}
+
+      {delivery.hasMore && delivery.nextCursor && onLoadMoreDelivery ? (
+        <div class="load-more-row">
+          <button type="button" class="btn" disabled={opBusy} onClick={onLoadMoreDelivery}>
+            加载更多 Worktree
+          </button>
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -207,6 +207,7 @@ async function runClaudeCodeImpl(
       createdWorktree = await createManagedWorktree(baseWorkdir, "claude", {
         signal: runtimeOpts.signal || null,
         jobId: runtimeOpts.jobId || null,
+        onEvent: runtimeOpts.onEvent,
       });
       effectiveCwd = createdWorktree.path;
       if (!extraDirs.includes(createdWorktree.gitCommonDir)) {

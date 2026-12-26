@@ -50,6 +50,7 @@ import {
 import {
   listManagedWorktrees,
   inspectManagedWorktree,
+  integrateManagedWorktrees,
   applyManagedWorktree,
   cleanupManagedWorktree,
 } from "./lib/worktrees.mjs";
@@ -518,6 +519,22 @@ const CORE_TOOLS = [
     },
   },
   {
+    name: "worktree_integrate",
+    description: "Rehearse ordered changes from one repository or create an isolated integration worktree for joint tests. Deliver separately with worktree_apply after verification.",
+    inputSchema: {
+      type: "object",
+      oneOf: ["worktree_paths", "job_ids", "group_id"].map((key) => ({ required: [key] })),
+      properties: {
+        worktree_paths: { type: "array", minItems: 1, items: { type: "string", minLength: 1 } },
+        job_ids: { type: "array", minItems: 1, items: { type: "string", minLength: 1 } },
+        group_id: { type: "string", pattern: GROUP_PATTERN },
+        strategy: { type: "string", enum: ["auto", "merge", "patch"], default: "auto" },
+        dry_run: { type: "boolean", default: true },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "worktree_apply",
     description:
       "Preview or apply changes from a Bridge-managed Git worktree back into its source repository. Defaults to `dry_run: true` (preflight conflict check only); pass `dry_run: false` to apply and mark worktree `applied`. Requires clean target repo, no active jobs, and workspace-write policy.",
@@ -823,7 +840,7 @@ const SERVER_INSTRUCTIONS = [
   "Discovery: call `agent_list` or `bridge_status` to inspect installed adapters, capabilities, and health.",
   "Wait-then-Promote & Live Visibility: all adapter calls run in detached workers with 15s heartbeats and JSONL event streaming. Direct calls wait up to ~110s (`wait_sec`), support `request_key` idempotency, and seamlessly promote to background returning `jobId` without killing the worker. Use `job_events(job_id, after_seq, byte_offset)` or `bridge_monitor` to inspect progress.",
   "Autonomous Recovery: call `job_resume(job_id, prompt)` to safely resume timed-out or completed sessions while automatically restoring adapter, managed worktree, sandbox, model, lineage, and linked board items.",
-  "Worktree Delivery Closed-Loop: after delegating parallel edits with `sandbox='workspace-write'` and `worktree=true`, use `worktree_list`, `worktree_inspect` (includes untracked file previews & merge preflight), `worktree_apply(dry_run=true/false)`, and `worktree_cleanup`.",
+  "Worktree Delivery Closed-Loop: after delegating parallel edits with `sandbox='workspace-write'` and `worktree=true`, use `worktree_list`, `worktree_inspect` and `worktree_apply(dry_run=true/false)` for sequential commits. For parallel patches use `worktree_integrate`, verify the combined worktree, then apply it before `worktree_cleanup`.",
   "Board Linkage: pass `board_item_id`, `on_success`, `on_failure` to `job_submit`/`job_resume`, and use `board_update(claim=true)` for atomic multi-agent task claiming.",
 ].join(" ");
 
@@ -1133,6 +1150,8 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
       return listManagedWorktrees(args);
     case "worktree_inspect":
       return await inspectManagedWorktree(args);
+    case "worktree_integrate":
+      return await integrateManagedWorktrees(args);
     case "worktree_apply":
       return await applyManagedWorktree(args);
     case "worktree_cleanup":

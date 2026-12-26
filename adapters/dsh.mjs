@@ -285,6 +285,7 @@ async function runDshHeadlessImpl(
       createdWorktree = await createManagedWorktree(baseWorkdir, "dsh", {
         signal: runtimeOpts.signal || null,
         jobId: runtimeOpts.jobId || null,
+        onEvent: runtimeOpts.onEvent,
       });
       effectiveCwd = createdWorktree.path;
       if (!extraDirs.includes(createdWorktree.gitCommonDir)) {

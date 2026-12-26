@@ -788,18 +788,67 @@ export async function resolveStrictGitCommitRef(ref, workdir, label, signal = nu
   return { original: clean, sha };
 }
 
-export async function createManagedWorktree(repoDir, prefix, { signal = null, jobId = null } = {}) {
+export function parsePorcelainZ(rawStdout, rootDir) {
+  const entries = [];
+  const tokens = String(rawStdout || "").split("\0");
+  for (let i = 0; i < tokens.length; i++) {
+    const entry = tokens[i];
+    if (!entry || entry.length < 4) continue;
+    const code = entry.slice(0, 2);
+    const relPath = entry.slice(3);
+    let origPath = null;
+    if (code[0] === "R" || code[0] === "C" || code[1] === "R" || code[1] === "C") {
+      origPath = tokens[i + 1] || null;
+      i++;
+    }
+    entries.push({
+      code,
+      relPath,
+      ...(origPath ? { origPath } : {}),
+      absPath: path.join(rootDir, relPath),
+    });
+  }
+  return entries;
+}
+
+export async function readWorktreeBaseline(repoDir, signal = null) {
+  const options = { signal };
+  const [head, status] = await Promise.all([
+    runGitAsync(["rev-parse", "--verify", "HEAD"], repoDir, options).catch(() => null),
+    runGitAsync(["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all"], repoDir, options).catch(() => null),
+  ]);
+  const valid = (res) => res?.exitCode === 0 && !res.stdoutOverflow && !res.cancelled && !res.timedOut;
+  const baseCommit = valid(head) ? head.stdout.trim() : null;
+  if (!valid(status) || !baseCommit) {
+    return {
+      baseCommit, gitStatusKnown: false, targetDirty: "unknown",
+      stagedCount: null, unstagedCount: null, untrackedCount: null,
+      files: [], totalFiles: null, truncated: false,
+      warning: "Cannot verify Git baseline. Only committed HEAD can be used. Local changes are not copied.",
+    };
+  }
+  const entries = parsePorcelainZ(status.stdout, repoDir);
+  const tracked = entries.filter(e => e.code !== "??");
+  return {
+    baseCommit, gitStatusKnown: true, targetDirty: entries.length > 0,
+    stagedCount: tracked.filter(e => e.code[0] !== " ").length,
+    unstagedCount: tracked.filter(e => e.code[1] !== " ").length,
+    untrackedCount: entries.length - tracked.length,
+    files: entries.slice(0, 50).map(({ code, relPath }) => ({ code, path: redactSecrets(relPath) })),
+    totalFiles: entries.length, truncated: entries.length > 50,
+    warning: entries.length ? "Worktree starts at committed HEAD. Staged, unstaged and untracked changes are not copied." : null,
+  };
+}
+
+export async function createManagedWorktree(repoDir, prefix, {
+  signal = null, jobId = null, onEvent = null, integration = null,
+} = {}) {
   const topRes = await runGitAsync(["rev-parse", "--show-toplevel"], repoDir, { signal });
   if (topRes.exitCode !== 0) {
     throw new Error(
       `worktree=true requires a Git repository, but "${repoDir}" is not inside one.`
     );
   }
-  const headRes = await runGitAsync(["rev-parse", "HEAD"], repoDir, { signal });
-  if (headRes.exitCode !== 0) {
-    throw new Error(`Failed to resolve HEAD commit for worktree creation.`);
-  }
-  const baseCommit = (headRes.stdout || "").trim();
   const commonDirRes = await runGitAsync(["rev-parse", "--git-common-dir"], repoDir, { signal });
   if (commonDirRes.exitCode !== 0 || !(commonDirRes.stdout || "").trim()) {
     throw new Error(
@@ -813,6 +862,13 @@ export async function createManagedWorktree(repoDir, prefix, { signal = null, jo
     path.resolve(repoDir, (commonDirRes.stdout || "").trim())
   );
   assertPathWithinAllowedRoots(gitCommonDir, "Derived Git common dir");
+
+  const baseline = await readWorktreeBaseline(repoRoot, signal);
+  const { baseCommit } = baseline;
+  if (!baseCommit) throw new Error("Failed to resolve HEAD commit for worktree creation.");
+  if (integration && (baseCommit !== integration.targetHead || baseline.targetDirty !== false)) {
+    throw new BridgeError("WORKTREE_APPLY_CONFLICT", "Target changed before integration. Repeat preflight.");
+  }
 
   const stamp = new Date().toISOString().replace(/[-:T.Z]/g, "").slice(0, 14);
   const rand = crypto.randomBytes(3).toString("hex");
@@ -834,6 +890,7 @@ export async function createManagedWorktree(repoDir, prefix, { signal = null, jo
     branch,
     repoRoot,
     gitCommonDir,
+    baseline,
     baseCommit,
     sharedGitCommonDir: true,
   };
@@ -845,11 +902,15 @@ export async function createManagedWorktree(repoDir, prefix, { signal = null, jo
     runInTransaction((db) => {
       db.prepare(`
         INSERT OR REPLACE INTO worktrees
-          (path, branch, repo_root, repo_root_key, base_commit, owner_job_id, owner_caller, status, revision, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)
-      `).run(wtPath, branch, repoRoot, repoRootKey, baseCommit, jobId, caller, now, now);
+          (path, branch, repo_root, repo_root_key, base_commit, owner_job_id, owner_caller, status, revision, created_at, updated_at,
+           baseline_json, kind, operation, operation_token, operation_started_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?, ?, ?, ?)
+      `).run(wtPath, branch, repoRoot, repoRootKey, baseCommit, jobId, caller, now, now,
+        JSON.stringify(baseline), integration ? "integration" : "task",
+        integration ? "integrating" : null, integration?.token ?? null, integration ? now : null);
       if (jobId) {
-        db.prepare(`UPDATE jobs SET worktree_id = ? WHERE job_id = ?`).run(wtPath, jobId);
+        db.prepare(`UPDATE jobs SET worktree_id = ?, meta_json = json_set(meta_json, '$.baseline', json(?))
+          WHERE job_id = ?`).run(wtPath, JSON.stringify(baseline), jobId);
       }
     });
   } catch (dbErr) {
@@ -857,6 +918,10 @@ export async function createManagedWorktree(repoDir, prefix, { signal = null, jo
     throw new Error(`Failed to register worktree in SQLite: ${dbErr?.message || String(dbErr)}`);
   }
 
+  onEvent?.({
+    source: "bridge", kind: "worktree_baseline", title: "Worktree created from HEAD",
+    data: baseline, ...(baseline.warning ? { text: baseline.warning } : {}),
+  });
   return wt;
 }
 
@@ -956,6 +1021,11 @@ export async function finalizeWorktreeAfterRun(
   { preserveIfResumable = false, terminationUnconfirmed = false } = {}
 ) {
   if (!createdWorktree) return undefined;
+  const result = await finalizeWorktreeState(createdWorktree, ok, { preserveIfResumable, terminationUnconfirmed });
+  return { ...result, baseline: createdWorktree.baseline };
+}
+
+async function finalizeWorktreeState(createdWorktree, ok, { preserveIfResumable, terminationUnconfirmed }) {
   if (terminationUnconfirmed) {
     // P0-01: Never remove a worktree while child process exit is unconfirmed!
     updateWorktreeRecordStatus(createdWorktree.path, "preserved");

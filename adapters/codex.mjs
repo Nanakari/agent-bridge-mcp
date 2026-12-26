@@ -280,6 +280,7 @@ async function runCodexExecImpl(
       createdWorktree = await createManagedWorktree(baseWorkdir, "codex", {
         signal: runtimeOpts.signal || null,
         jobId: runtimeOpts.jobId || null,
+        onEvent: runtimeOpts.onEvent,
       });
       effectiveCwd = createdWorktree.path;
     }

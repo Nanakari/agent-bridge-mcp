@@ -397,7 +397,7 @@ async function testJobGroups(tmpRoot) {
     closeAllDbs();
     db = getDb();
     const row = (id) => db.prepare("SELECT * FROM jobs WHERE job_id = ?").get(id);
-    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 10);
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 11);
     assert.equal(row(legacy).group_id, null);
     assert.equal(row(legacy).request_fingerprint, "legacy-fp");
     assert.equal(row(legacy).session_key, "codex:legacy-sid");
@@ -878,6 +878,505 @@ async function testJobGroups(tmpRoot) {
   }
 }
 
+// Suite 17: real local Git repositories, SQLite and offline Worker/MCP calls.
+async function testWorktreeDelivery(tmpRoot) {
+  const { getDb, closeAllDbs } = await import("./lib/db.mjs");
+  const { createManagedWorktree, readWorktreeBaseline } = await import("./core/execution.mjs");
+  const {
+    applyManagedWorktree: apply, cleanupManagedWorktree: cleanup,
+    inspectManagedWorktree: inspect, integrateManagedWorktrees: integrate,
+  } = await import("./lib/worktrees.mjs");
+  const dir = path.join(tmpRoot, "suite17");
+  fs.mkdirSync(dir);
+  const repo = createTempGitRepo();
+  const other = createTempGitRepo();
+  const mock = path.join(dir, "mock-codex.mjs");
+  fs.writeFileSync(mock, `
+    import { randomUUID } from "node:crypto";
+    for await (const chunk of process.stdin) {}
+    const emit = event => console.log(JSON.stringify(event));
+    emit({ type: "thread.started", thread_id: randomUUID() });
+    emit({ type: "item.completed", item: { id: "m", type: "agent_message", text: "ok" } });
+    emit({ type: "turn.completed", usage: {} });
+  `);
+  const env = createIsolatedBridgeEnv(dir, { AGENT_BRIDGE_CODEX_JS: mock });
+  const old = { ...process.env };
+  const git = (cwd, ...args) => {
+    const res = spawnSync("git", args, { cwd, windowsHide: true, encoding: "utf8" });
+    assert.equal(res.status, 0, args.join(" ") + ": " + res.stderr);
+    return res.stdout.trim();
+  };
+  const write = (cwd, file, value) => fs.writeFileSync(path.join(cwd, file), value + "\n");
+  const read = (cwd, file) => fs.readFileSync(path.join(cwd, file), "utf8").trim();
+  const head = cwd => git(cwd, "rev-parse", "HEAD");
+  const commit = (cwd, title) => {
+    git(cwd, "add", "-A");
+    git(cwd, "commit", "-m", title);
+    return head(cwd);
+  };
+  const wt = worktree_path => ({ worktree_path });
+  const deliver = p => apply({ ...wt(p), dry_run: false });
+  const protectedSource = p => assert.rejects(cleanup(wt(p)), /WORKTREE_HAS_UNAPPLIED_CHANGES/);
+  const create = async (name, root = repo) => (await createManagedWorktree(root, name)).path;
+  let client;
+  try {
+    Object.assign(process.env, env);
+    let db = getDb();
+    const row = p => db.prepare("SELECT * FROM worktrees WHERE path = ?").get(p);
+    const legacy = "job-20261226-eeeeeeee1111";
+    db.prepare(`INSERT INTO jobs(job_id, target, status, caller, depth, created_at, updated_at, request_fingerprint, meta_json)
+      VALUES (?, 'codex_run','succeeded','codex',0,'2026-12-01','2026-12-01','v10-fp','{"old":true}')`).run(legacy);
+    db.prepare(`INSERT INTO worktrees(path, branch, repo_root, base_commit, owner_job_id, owner_caller,
+      status, applied_patch_digest, created_at, updated_at)
+      VALUES ('legacy','legacy',?,'abc',?,'codex','applied','v10-proof','2026-12-01','2026-12-01')`).run(repo, legacy);
+    db.exec(`
+      DROP TABLE repo_delivery_locks;
+      ALTER TABLE worktrees DROP COLUMN kind;
+      ALTER TABLE worktrees DROP COLUMN sources_json;
+      ALTER TABLE worktrees DROP COLUMN baseline_json;
+      PRAGMA user_version = 10;
+    `);
+    const legacyJob = () => db.prepare("SELECT * FROM jobs WHERE job_id = ?").get(legacy);
+    const oldJob = legacyJob(), oldWt = row("legacy");
+    closeAllDbs();
+    db = getDb();
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 11);
+    db.exec("ALTER TABLE repo_delivery_locks DROP COLUMN owner_identity");
+    closeAllDbs();
+    db = getDb();
+    assert.ok(db.prepare("PRAGMA table_info(repo_delivery_locks)").all().some(c => c.name === "owner_identity"));
+    assert.deepEqual(legacyJob(), oldJob);
+    assert.deepEqual({ ...row("legacy") }, { ...oldWt, kind: "task", baseline_json: null, sources_json: null });
+
+    client = new McpTestClient(env);
+    await client.request("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } } },
+      clientInfo: { name: "suite17", version: "1" },
+    });
+    client.notify("notifications/initialized", {});
+    const call = async (name, args) => {
+      const result = await client.callTool(name, args, 60000);
+      assert.ok(!result.isError, result.text);
+      return result.json || result.structuredContent;
+    };
+    const div = await create("div");
+    write(div, "app.js", "B");
+    git(div, "add", "app.js");
+    write(div, "app.js", "C");
+    const review = await inspect(wt(div));
+    assert.deepEqual(review.divergedFiles, ["app.js"]);
+    assert.ok(review.warning && !review.mergePreflight.canApplyCleanly);
+    const refused = await client.callTool("worktree_apply", { ...wt(div), dry_run: false, strategy: "patch" });
+    assert.equal(refused.structuredContent.error.code, "WORKTREE_STAGED_DIVERGENCE");
+    assert.equal(refused.structuredContent.error.retryable, false);
+    assert.equal(row(div).applied_at, null);
+    await assert.rejects(integrate({ worktree_paths: [div] }), /WORKTREE_STAGED_DIVERGENCE/);
+    await protectedSource(div);
+    assert.equal(git(div, "show", ":app.js"), "B");
+    assert.equal(read(div, "app.js"), "C");
+    await cleanup({ ...wt(div), force: true });
+
+    // One real index covering both columns, binary content, and rename source/destination paths.
+    const binaryName = "binary [odd] ü.bin";
+    for (const name of ["delete.txt", "move.txt", "config.local"]) write(other, name, "base " + name);
+    commit(other, "seed divergence fixtures");
+    const mixed = await create("mixed", other);
+    fs.writeFileSync(path.join(mixed, binaryName), Buffer.from([0, 255, 1]));
+    write(mixed, "added.txt", "staged");
+    write(mixed, "delete.txt", "modified");
+    git(mixed, "add", "-A");
+    fs.writeFileSync(path.join(mixed, binaryName), Buffer.from([0, 255, 2]));
+    fs.unlinkSync(path.join(mixed, "added.txt"));
+    fs.unlinkSync(path.join(mixed, "delete.txt"));
+    git(mixed, "mv", "move.txt", "renamed file.txt");
+    write(mixed, "renamed file.txt", "modified after rename");
+    const codes = git(mixed, "status", "--porcelain=v1", "-z");
+    for (const code of ["AM", "AD", "MD", "RM"]) assert.ok(codes.includes(code + " "), codes);
+    assert.deepEqual(new Set((await inspect(wt(mixed))).divergedFiles),
+      new Set([binaryName, "added.txt", "delete.txt", "renamed file.txt"]));
+    await assert.rejects(deliver(mixed), /WORKTREE_STAGED_DIVERGENCE/);
+    await protectedSource(mixed);
+    await cleanup({ ...wt(mixed), force: true });
+
+    for (const rename of [false, true]) {
+      const local = await create(rename ? "rename" : "cached", other);
+      const name = rename ? "move.txt" : "config.local";
+      if (rename) {
+        git(local, "mv", name, "moved.txt");
+        fs.mkdirSync(path.join(local, name));
+        write(local, name + "/ignored.txt", "keep directory");
+      } else {
+        git(local, "rm", "--cached", name);
+        write(local, name, "private local version");
+      }
+      write(local, ".gitignore", name);
+      git(local, "add", ".gitignore");
+      assert.equal(git(local, "check-ignore", name), name);
+      assert.deepEqual((await inspect(wt(local))).divergedFiles, [name]);
+      await assert.rejects(deliver(local), /WORKTREE_STAGED_DIVERGENCE/);
+      await assert.rejects(cleanup(wt(local)), /WORKTREE_STAGED_DIVERGENCE/);
+      assert.equal(read(local, rename ? name + "/ignored.txt" : name), rename ? "keep directory" : "private local version");
+      await cleanup({ ...wt(local), force: true });
+    }
+
+    // Net tree A -> commit B -> worktree A must never authorize deletion of B.
+    const reverted = await create("zero", other);
+    const original = head(other);
+    write(reverted, "app.js", "B");
+    const hidden = commit(reverted, "must survive");
+    git(reverted, "restore", "--source=" + original, "--worktree", "app.js");
+    assert.equal(git(reverted, "diff", original), "");
+    for (const dry_run of [true, false]) {
+      await assert.rejects(integrate({ worktree_paths: [reverted], dry_run }), /Empty net patch/);
+    }
+    await assert.rejects(deliver(reverted), /Empty net patch/);
+    assert.equal(row(reverted).applied_at, null);
+    await protectedSource(reverted);
+    assert.equal(git(other, "rev-parse", row(reverted).branch), hidden);
+
+    const empty = await create("empty", other);
+    const altered = await create("altered", other);
+    assert.ok((await integrate({ worktree_paths: [empty], dry_run: false })).noOp);
+    write(altered, "app.js", "original patch");
+    write(altered, "extra.txt", "preserve this too");
+    const hooks = path.join(dir, "hooks");
+    fs.mkdirSync(hooks);
+    git(other, "config", "core.hooksPath", hooks);
+    const hook = path.join(hooks, "pre-commit");
+    fs.writeFileSync(hook, "#!/bin/sh\nset -e\necho substituted > app.js\ngit add app.js\n", { mode: 0o755 });
+    const group = { worktree_paths: [empty, altered], dry_run: false };
+    let tampered;
+    try {
+      await assert.rejects(integrate(group), err => {
+        assert.equal(err.errorCode, "WORKTREE_APPLY_CONFLICT");
+        assert.match(err.message, /Committed tree differs/);
+        assert.notEqual(err.details.actualTree, err.details.expectedTree);
+        tampered = err.details.integrationPath;
+        return true;
+      });
+    } finally {
+      fs.unlinkSync(hook);
+    }
+    assert.equal(row(tampered).sources_json, null);
+    assert.equal(row(tampered).status, "cleanup_required");
+    assert.equal(read(tampered, "app.js"), "substituted");
+    assert.equal(head(other), original);
+    assert.equal(row(altered).applied_at, null);
+    await assert.rejects(deliver(tampered), /WORKTREE_APPLY_CONFLICT/);
+    await protectedSource(altered);
+    await cleanup({ ...wt(tampered), force: true });
+    const valid = await integrate(group);
+    assert.deepEqual(valid.skipped, [empty]);
+    const manifest = JSON.parse(row(valid.path).sources_json);
+    assert.deepEqual(manifest.map(s => s.path), [altered]);
+    assert.equal(manifest[0].integrationTree, git(valid.path, "rev-parse", "HEAD^{tree}"));
+    assert.equal(git(valid.path, "rev-list", "--count", original + "..HEAD"), "1");
+    await cleanup({ ...wt(valid.path), force: true });
+    await cleanup(wt(empty));
+
+    // The previously delivered HEAD can be checked out detached while the branch holds new work.
+    const detached = await create("detached", other);
+    write(detached, "app.js", "delivered");
+    const deliveredHead = commit(detached, "delivered A");
+    await deliver(detached);
+    write(detached, "app.js", "unmerged");
+    const unmerged = commit(detached, "unmerged B");
+    git(detached, "switch", "--detach", deliveredHead);
+    await protectedSource(detached);
+    assert.equal(head(detached), deliveredHead);
+    assert.equal(git(other, "rev-parse", row(detached).branch), unmerged);
+    assert.equal(git(other, "show", unmerged + ":app.js"), "unmerged");
+
+    // Commit-first, two distinct source tokens racing on one canonical target.
+    const a = await create("first"), b = await create("second"), c = await create("conflict");
+    write(a, "app.js", "first");
+    write(b, "second.txt", "second");
+    write(c, "app.js", "conflict");
+    const base = head(repo);
+    const aHead = commit(a, "commit-first A");
+    commit(b, "commit-first B");
+    commit(c, "commit-first C");
+    assert.equal((await inspect(wt(a))).commitCount, 1);
+    const beforePreflight = row(a);
+    // SQLite faults on the first two releases of both locks. A third attempt must release each.
+    let sourceAttempts = 0, repoAttempts = 0;
+    db.function("fail_source", () => ++sourceAttempts);
+    db.function("fail_repo", () => ++repoAttempts);
+    db.exec(`
+      CREATE TEMP TRIGGER fail_release_source BEFORE UPDATE OF operation_token ON worktrees
+        WHEN NEW.operation_token IS NULL AND fail_source() < 3 BEGIN SELECT RAISE(ABORT, 'source busy'); END;
+      CREATE TEMP TRIGGER fail_release_repo BEFORE DELETE ON repo_delivery_locks
+        WHEN fail_repo() < 3 BEGIN SELECT RAISE(ABORT, 'repo busy'); END;
+    `);
+    try {
+      assert.equal((await apply(wt(a))).targetHeadBefore, base);
+      assert.deepEqual([sourceAttempts, repoAttempts], [3, 3]);
+    } finally {
+      db.exec("DROP TRIGGER fail_release_source; DROP TRIGGER fail_release_repo;");
+    }
+    assert.deepEqual(row(a), beforePreflight);
+    const [first, busy] = await Promise.allSettled([deliver(a), deliver(b)]);
+    assert.equal(busy.reason?.errorCode, "WORKTREE_OPERATION_BUSY");
+    assert.equal(first.status, "fulfilled", first.reason?.stack);
+    assert.equal(first.value.targetHeadAfter, aHead);
+    assert.equal(head(repo), aHead);
+    assert.equal(git(repo, "status", "--porcelain"), "");
+    assert.ok((await inspect(wt(b))).mergePreflight.targetMovedSinceBase);
+    assert.equal((await apply(wt(b))).targetHeadBefore, aHead);
+    // Hold the MCP child inside a real post-merge hook while this process applies a different source.
+    const mark = path.join(repo, ".git", "merge-started");
+    const resume = path.join(repo, ".git", "merge-resume");
+    git(repo, "config", "core.hooksPath", hooks);
+    const postMerge = path.join(hooks, "post-merge");
+    fs.writeFileSync(postMerge, "#!/bin/sh\n: > .git/merge-started\ni=0\nwhile [ ! -f .git/merge-resume ] && [ $i -lt 150 ]; do sleep 0.1; i=$((i+1)); done\n", { mode: 0o755 });
+    const pending = call("worktree_apply", { ...wt(b), dry_run: false });
+    try {
+      const end = Date.now() + 20000;
+      while (!fs.existsSync(mark) && Date.now() < end) await delay(40);
+      assert.ok(fs.existsSync(mark), "child must hold the repository lock inside Git");
+      const held = db.prepare("SELECT * FROM repo_delivery_locks").get();
+      assert.equal(held.owner_pid, client.child.pid);
+      assert.ok(held.owner_identity);
+      await assert.rejects(deliver(c), /WORKTREE_OPERATION_BUSY/);
+      db.prepare("UPDATE repo_delivery_locks SET started_at = ?").run("2000-01-01T00:00:00Z");
+      await assert.rejects(deliver(c), /WORKTREE_OPERATION_BUSY/);
+    } finally {
+      fs.writeFileSync(resume, "ok");
+      await pending;
+      fs.unlinkSync(postMerge);
+    }
+    const second = await pending;
+    // A reused live PID with a different start identity does not strand an expired lock.
+    db.prepare(`INSERT INTO repo_delivery_locks(repo_root_key,operation_token,owner_pid,owner_identity,started_at)
+      VALUES (?, 'orphan', ?, 'old|1', '2000-01-01T00:00:00Z')`).run(row(c).repo_root_key, process.pid);
+
+    assert.equal(second.targetHeadAfter, head(repo));
+    assert.match(second.mergedCommits.join(" "), /commit-first B/);
+    assert.equal(read(repo, "second.txt"), "second");
+    await assert.rejects(deliver(c), err => {
+      assert.equal(err.errorCode, "WORKTREE_APPLY_CONFLICT");
+      assert.equal(err.details.targetHeadAfter, head(repo));
+      assert.equal(err.details.targetDirty, false);
+      assert.match(err.details.previousCommits.join(" "), /commit-first A/);
+      assert.match(err.details.previousCommits.join(" "), /commit-first B/);
+      assert.ok(err.details.recovery);
+      return true;
+    });
+    assert.equal(read(repo, "app.js"), "first");
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM repo_delivery_locks").get().n, 0);
+
+    // Independent submission precheck and authoritative creation snapshot, including a clipped file list.
+    write(repo, "app.js", "staged");
+    git(repo, "add", "app.js");
+    write(repo, "second.txt", "unstaged");
+    for (let i = 0; i < 51; i++) write(repo, "draft-" + i, "local");
+    const params = { cwd: repo, prompt: "offline", sandbox: "workspace-write", worktree: true };
+    const cwd = path.join(repo, "temporary-subdirectory");
+    fs.mkdirSync(cwd);
+    const request = { target: "codex_run", group_id: "wt17", params: { ...params, cwd }, idempotency_key: "repeat-wt17" };
+    const submitted = await call("job_submit", request);
+    const checkBaseline = baseline => {
+      assert.equal(baseline.baseCommit, head(repo));
+      assert.equal(baseline.gitStatusKnown, true);
+      assert.equal(baseline.targetDirty, true);
+      assert.deepEqual([baseline.stagedCount, baseline.unstagedCount, baseline.untrackedCount], [1, 1, 51]);
+      assert.equal(baseline.files.length, 50);
+      assert.equal(baseline.totalFiles, 53);
+      assert.equal(baseline.truncated, true);
+      assert.ok(baseline.warning);
+    };
+    checkBaseline(submitted.baselinePrecheck);
+    const { waitForJob } = await import("./lib/jobs.mjs");
+    await waitForJob(submitted.jobId, { waitMs: 30000 });
+    const status = await call("job_status", { job_id: submitted.jobId });
+    assert.equal(status.status, "succeeded", JSON.stringify(status));
+    checkBaseline(status.baseline);
+    fs.rmdirSync(cwd);
+    const replay = await call("job_submit", request);
+    assert.ok(replay.deduplicated);
+    assert.equal(replay.jobId, submitted.jobId);
+    assert.deepEqual(replay.baselinePrecheck, submitted.baselinePrecheck);
+    const mismatch = await client.callTool("job_submit", { ...request, params: { ...request.params, prompt: "different" } });
+    assert.equal(mismatch.structuredContent.error.code, "IDEMPOTENCY_CONFLICT");
+    const x = status.meta.worktree.path;
+    const baseline = JSON.parse(row(x).baseline_json);
+    assert.deepEqual(status.progress.baseline, baseline);
+    assert.deepEqual(status.meta.baseline, baseline);
+    const events = fs.readFileSync(status.eventsFile, "utf8").trim().split(/\r?\n/).map(JSON.parse);
+    assert.deepEqual(events.filter(e => e.kind === "worktree_baseline").map(e => e.data), [baseline]);
+    assert.deepEqual((await inspect(wt(x))).baseline, baseline);
+    assert.deepEqual((await call("worktree_list", { repo_root: repo })).worktrees.find(w => w.path === x).baseline, baseline);
+    const monitor = await client.callTool("app_monitor_snapshot", { job_id: submitted.jobId });
+    assert.deepEqual(monitor.structuredContent.jobs.find(j => j.jobId === submitted.jobId).baseline, baseline);
+    const direct = await call("codex_run", { ...params, group_id: "wt17", wait_sec: 30 });
+    checkBaseline(direct.baselinePrecheck);
+    checkBaseline(direct.baseline);
+    const y = direct.worktree.path;
+    assert.equal(read(x, "app.js"), "first");
+    assert.equal(read(y, "second.txt"), "second");
+    assert.equal(fs.existsSync(path.join(x, "draft-0")), false);
+    // HEAD still resolves even though Git cannot read the damaged index.
+    const indexPath = path.join(other, ".git", "index");
+    const savedIndex = fs.readFileSync(indexPath);
+    try {
+      fs.writeFileSync(indexPath, "broken index");
+      const unknown = await readWorktreeBaseline(other);
+      assert.equal(unknown.baseCommit, head(other));
+      assert.equal(unknown.targetDirty, "unknown");
+      assert.ok(!unknown.gitStatusKnown && unknown.warning);
+      assert.equal(unknown.totalFiles, null);
+      const uncertain = await call("codex_run", { ...params, cwd: other, wait_sec: 30 });
+      assert.equal(uncertain.baselinePrecheck.targetDirty, "unknown");
+      assert.deepEqual(uncertain.baseline, unknown);
+    } finally {
+      fs.writeFileSync(indexPath, savedIndex);
+    }
+    await assert.rejects(integrate({ group_id: "wt17" }), /WORKTREE_DIRTY_TARGET/);
+    git(repo, "restore", "--staged", "--worktree", "app.js", "second.txt");
+    for (let i = 0; i < 51; i++) fs.unlinkSync(path.join(repo, "draft-" + i));
+
+    write(x, "app.js", "x-patch");
+    write(y, "second.txt", "y-patch");
+    write(x, "x-new.txt", "new X");
+    write(y, "y-new.txt", "new Y");
+    const start = head(repo);
+    const foreign = await create("other", other);
+    for (const bad of [{}, { job_ids: [] }, { worktree_paths: [x], group_id: "wt17" },
+      { worktree_paths: [x, foreign] }, { group_id: "empty" }]) {
+      await assert.rejects(integrate(bad), /INVALID_ARGUMENTS/);
+    }
+    db.prepare("UPDATE jobs SET status = 'cancel_failed', worktree_id = ? WHERE job_id = ?").run(y, legacy);
+    await assert.rejects(integrate({ worktree_paths: [x, y] }), /WORKTREE_ACTIVE_JOBS/);
+    db.prepare("UPDATE jobs SET status = 'failed', worktree_id = NULL WHERE job_id = ?").run(legacy);
+    const beforePreview = [row(x), row(y)];
+    const previewState = () => ({
+      registrations: db.prepare("SELECT * FROM worktrees ORDER BY path").all(),
+      registered: git(repo, "worktree", "list", "--porcelain", "-z"),
+      scratch: fs.readdirSync(path.join(dir, "tmp")).sort(),
+      managed: fs.readdirSync(path.join(dir, "worktrees")).sort(),
+    });
+    const cleanState = previewState();
+    const preview = await call("worktree_integrate", { group_id: "wt17" });
+    assert.deepEqual(previewState(), cleanState);
+    assert.deepEqual([row(x), row(y)], beforePreview);
+    assert.ok(preview.dryRun && preview.canApplyCleanly);
+    assert.deepEqual(preview.plan.map(s => s.path), [x, y]);
+    assert.deepEqual(preview.plan.map(s => s.type), ["patch+untracked", "patch+untracked"]);
+    // Git refuses a single --force on a locked worktree. Exercise the actual removal error.
+    let lockedPreview;
+    const lockPreview = setInterval(() => {
+      const tmp = path.join(dir, "tmp");
+      const entry = fs.readdirSync(tmp).find(name => name.startsWith("integration-"));
+      if (!entry || lockedPreview || !fs.existsSync(path.join(tmp, entry, ".git"))) return;
+      const candidate = path.join(tmp, entry);
+      const lock = spawnSync("git", ["worktree", "lock", candidate], { cwd: repo, windowsHide: true });
+      if (lock.status === 0) lockedPreview = candidate;
+    }, 20);
+    try {
+      await assert.rejects(integrate({ worktree_paths: [x, y] }), err => {
+        assert.equal(err.errorCode, "WORKTREE_CLEANUP_FAILED");
+        assert.ok(lockedPreview && err.details.recovery);
+        assert.equal(err.details.previewPath, lockedPreview);
+        return true;
+      });
+    } finally {
+      clearInterval(lockPreview);
+      if (lockedPreview) {
+        git(repo, "worktree", "unlock", lockedPreview);
+        git(repo, "worktree", "remove", "--force", lockedPreview);
+      }
+    }
+    assert.deepEqual(previewState(), cleanState);
+    const combined = await call("worktree_integrate", { job_ids: [submitted.jobId, direct.jobId, submitted.jobId], dry_run: false });
+    const dest = combined.path;
+    assert.equal(row(dest).kind, "integration");
+    assert.deepEqual(JSON.parse(row(dest).sources_json).map(s => s.path), [x, y]);
+    assert.equal(git(dest, "rev-list", "--count", start + "..HEAD"), "2");
+    assert.equal(git(dest, "status", "--porcelain"), "");
+    assert.equal(read(dest, "app.js"), "x-patch");
+    assert.equal(read(dest, "second.txt"), "y-patch");
+    assert.equal(read(dest, "x-new.txt"), "new X");
+    assert.equal(read(dest, "y-new.txt"), "new Y");
+    assert.equal(head(repo), start);
+    assert.equal(git(repo, "status", "--porcelain"), "");
+    for (const p of [x, y]) {
+      assert.equal(row(p).applied_at, null);
+      await protectedSource(p);
+    }
+    write(y, "y-new.txt", "after integration");
+    write(dest, "local-test.txt", "unverified");
+    await assert.rejects(deliver(dest), /WORKTREE_APPLY_CONFLICT/);
+    fs.unlinkSync(path.join(dest, "local-test.txt"));
+    write(repo, "app.js", "conflicting drift");
+    const drift = commit(repo, "conflicting target change");
+    await assert.rejects(deliver(dest), err => err.errorCode === "WORKTREE_APPLY_CONFLICT" &&
+      err.details.targetHeadAfter === drift && Boolean(err.details.recovery));
+    assert.equal(row(x).applied_at, null);
+    assert.equal(row(dest).applied_at, null);
+    assert.equal(read(repo, "app.js"), "conflicting drift");
+    git(repo, "revert", "--no-edit", drift);
+    write(repo, "drift.txt", "safe drift");
+    commit(repo, "independent target change");
+    assert.equal((await apply(wt(dest))).strategy, "merge");
+    const delivered = await deliver(dest);
+    assert.deepEqual(delivered.sourceProofs.map(s => s.applied), [true, false]);
+    assert.equal(row(x).applied_target_head, head(repo));
+    assert.equal(row(y).applied_at, null);
+    assert.equal(read(repo, "y-new.txt"), "new Y");
+    assert.equal(read(repo, "x-new.txt"), "new X");
+    assert.equal(read(repo, "app.js"), "x-patch");
+    assert.equal(read(repo, "second.txt"), "y-patch");
+    assert.equal(read(repo, "drift.txt"), "safe drift");
+    assert.ok((await cleanup(wt(x))).cleaned);
+    assert.ok((await cleanup(wt(dest))).cleaned);
+    await protectedSource(y);
+
+    const left = await create("left"), right = await create("right");
+    write(left, "app.js", "left");
+    commit(left, "left commit");
+    write(right, "app.js", "right");
+    const pair = { worktree_paths: [left, left, right] };
+    const beforeFailedPreview = previewState();
+    const conflict = await integrate(pair);
+    assert.deepEqual(previewState(), beforeFailedPreview);
+    assert.equal(conflict.canApplyCleanly, false);
+    assert.equal(conflict.failedIndex, 2);
+    assert.deepEqual(conflict.plan.map(s => s.type), ["commit", "patch+untracked"]);
+    const beforeConflict = head(repo);
+    let retained;
+    await assert.rejects(integrate({ ...pair, dry_run: false }), err => {
+      assert.equal(err.errorCode, "WORKTREE_APPLY_CONFLICT");
+      assert.equal(err.details.failedSource, right);
+      assert.deepEqual(err.details.completed.map(s => s.path), [left]);
+      assert.ok(err.details.reason && err.details.recovery);
+      retained = err.details.integrationPath;
+      return true;
+    });
+    assert.equal(row(retained).status, "cleanup_required");
+    await assert.rejects(deliver(retained), /WORKTREE_APPLY_CONFLICT/);
+    assert.equal(head(repo), beforeConflict);
+    assert.equal(git(repo, "status", "--porcelain"), "");
+    assert.equal(read(right, "app.js"), "right");
+    assert.equal(read(left, "app.js"), "left");
+    await protectedSource(left);
+    await protectedSource(right);
+    await protectedSource(retained);
+    assert.ok((await cleanup({ ...wt(retained), force: true })).cleaned);
+    assert.equal(row(retained).status, "cleaned");
+    assert.equal(fs.existsSync(retained), false);
+    assert.ok(!git(repo, "worktree", "list", "--porcelain").includes(row(retained).branch));
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM repo_delivery_locks").get().n, 0);
+    assert.equal(db.prepare("SELECT COUNT(*) n FROM worktrees WHERE operation_token IS NOT NULL").get().n, 0);
+  } finally {
+    client?.close();
+    closeAllDbs();
+    for (const k of STRIPPED_BRIDGE_ENV_KEYS) delete process.env[k];
+    Object.assign(process.env, old);
+    for (const root of [repo, other]) fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const tmpRoot = fs.mkdtempSync(
     path.join(fs.realpathSync.native(os.tmpdir()), "agent-bridge-v15-offline-")
@@ -936,9 +1435,9 @@ async function main() {
       assert.equal(initRes.serverInfo.version, pkg.version);
       client.notify("notifications/initialized", {});
 
-      // P1-08: Without `io.modelcontextprotocol/ui` extension, even BRIDGE_CALLER=antigravity (CLI) gets 25 tools (no UI/app-only tools!)
+      // P1-08: Without `io.modelcontextprotocol/ui` extension, even BRIDGE_CALLER=antigravity (CLI) gets 26 tools (no UI/app-only tools!)
       const listRes = await client.request("tools/list", {});
-      assert.equal(listRes.tools.length, 25);
+      assert.equal(listRes.tools.length, 26);
       assert.equal(listRes.tools.some((t) => t.name === "app_monitor_snapshot"), false);
       assert.equal(listRes.tools.some((t) => t.name === "bridge_monitor"), false);
       for (const expectedTool of ["agent_list", "job_events", "codex_run", "codex_review", "dsh_run", "agy_run", "claude_run", "llm_run"]) {
@@ -1702,7 +2201,7 @@ export default {
         clientInfo: { name: "plugin-test", version: "1.6.0" },
       });
       const toolsWithPlugin = await pluginClient.request("tools/list", {});
-      assert.equal(toolsWithPlugin.tools.length, 26);
+      assert.equal(toolsWithPlugin.tools.length, 27);
       assert.ok(toolsWithPlugin.tools.some((t) => t.name === "echo_run"));
 
       const syncEcho = await pluginClient.callTool("echo_run", { prompt: "HELLO_PLUGIN" });
@@ -1731,7 +2230,7 @@ export default {
     } finally {
       pluginClient.close();
     }
-    console.log("   [v1.6] External plugin adapter (19 tools + detached async job + board handoff) OK.");
+    console.log("   [v1.6] External plugin adapter (27 tools + detached async job + board handoff) OK.");
 
     console.log("10. [v1.6.3] Testing CLI hardening, PluginManifest, corrupt config Fail-Closed & Invariants I1-I7...");
     const cliPath = path.join(__dirname, "bin", "agent-bridge.mjs");
@@ -2025,7 +2524,7 @@ if (outFile) fs.writeFileSync(outFile, finalMsg, "utf8");
     assert.equal(computeDeadline(undefined, true).clampedTimeoutSec, 600);
     assert.equal(computeDeadline(undefined, false).clampedTimeoutSec, 150);
 
-    // 11a: UI-capable Antigravity App negotiates io.modelcontextprotocol/ui extension -> gets 29 tools & ui:// resource
+    // 11a: UI-capable Antigravity App negotiates io.modelcontextprotocol/ui extension -> gets 30 tools & ui:// resource
     const agyUiClient = new McpTestClient({
       AGENT_BRIDGE_DATA_DIR: tmpDataDir,
       BRIDGE_CALLER: "antigravity",
@@ -2045,7 +2544,7 @@ if (outFile) fs.writeFileSync(outFile, finalMsg, "utf8");
       assert.ok(uiInit.capabilities?.resources, "Server MUST advertise resources capability when client supports UI");
 
       const uiTools = await agyUiClient.request("tools/list", {});
-      assert.equal(uiTools.tools.length, 29);
+      assert.equal(uiTools.tools.length, 30);
       const monTool = uiTools.tools.find((t) => t.name === "bridge_monitor");
       assert.equal(monTool?._meta?.ui?.resourceUri, "ui://agent-bridge/monitor.html");
       assert.ok(monTool?._meta?.["com.google.antigravity/ui"]?.entrypoints?.some((e) => e.type === "aux_pane"));
@@ -2452,7 +2951,7 @@ export default {
           clientInfo: { name: "bad-mime-test", version: "1.7.2" },
         });
         const bmTools = await badMimeClient.request("tools/list", {});
-        assert.equal(bmTools.tools.length, 25, `UI should NOT enable for ${JSON.stringify(badMimeExt)}`);
+        assert.equal(bmTools.tools.length, 26, `UI should NOT enable for ${JSON.stringify(badMimeExt)}`);
       } finally {
         badMimeClient.close();
       }
@@ -3589,7 +4088,7 @@ process.exit(0);
         }
 
         // G20 (P1-13): External plugin declaring `job_resume` or `worktree_apply` MUST be rejected by contract validator!
-        for (const reserved of ["job_wait", "job_resume", "worktree_list", "worktree_inspect", "worktree_apply", "worktree_cleanup"]) {
+        for (const reserved of ["job_wait", "job_resume", "worktree_list", "worktree_inspect", "worktree_integrate", "worktree_apply", "worktree_cleanup"]) {
           const v = validateAdapterContract({
             id: "evil-plugin",
             agentName: "evil",
@@ -3617,7 +4116,9 @@ process.exit(0);
     closeAllDbs();
     console.log("16. Testing v10 migration, job groups, fan-in, reserved control slots and execution budgets...");
     await testJobGroups(tmpRoot);
-    console.log("\nALL 16 OFFLINE DETERMINISTIC SUITES PASSED!");
+    console.log("17. Testing v11 migration, serial delivery, integration proofs and worktree baselines...");
+    await testWorktreeDelivery(tmpRoot);
+    console.log("\nALL 17 OFFLINE DETERMINISTIC SUITES PASSED!");
   } finally {
     for (const { repo, wt } of cleanupWorktrees) {
       spawnSync("git", ["worktree", "remove", "--force", wt], {

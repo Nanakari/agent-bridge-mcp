@@ -1,6 +1,6 @@
 # Agent Bridge MCP 系统架构文档（Architecture）
 
-- **对应基线**：`v1.8.0` + v1.9 第一阶段（SQLite Schema v10）
+- **对应基线**：`v1.8.0` + v1.9 第二阶段（P0-1 至 P0-5，SQLite Schema v11）
 - **配套文档**：[PRD.md](./PRD.md) · [THREAT_MODEL.md](./THREAT_MODEL.md) · [ROADMAP.md](./ROADMAP.md) · [REFERENCE.md](./REFERENCE.md)
 
 ---
@@ -35,7 +35,7 @@ flowchart TD
     end
 
     subgraph Store["Local Persistent State"]
-        DB["SQLite WAL Schema v10 (lib/db.mjs)"]
+        DB["SQLite WAL Schema v11 (lib/db.mjs)"]
         Art["Artifacts: payloads / results / events.jsonl / logs"]
     end
 
@@ -169,7 +169,24 @@ stateDiagram-v2
     cleaned --> [*]
 ```
 
-- **持久化状态与派生属性区分**：表中持久化状态为 `active / preserved / reviewing / applied / cleaned`；退出未确认时持久化记录为 `preserved` 并在返回中附带派生标志 `cleanupRequired: true`；`reviewing` 不是 `worktree_apply` 的强制前置状态。
+- **持久化状态与派生属性区分**：表中持久化状态为 `active / preserved / reviewing / applied / cleanup_required / cleaned`；退出未确认时持久化记录为 `preserved` 并在返回中附带派生标志 `cleanupRequired: true`；`reviewing` 不是 `worktree_apply` 的强制前置状态。
+
+#### 基线采集与派生
+
+提交带 `worktree: true` 的任务时，`submitJob` 先按调用者、工具和幂等键查询。指纹相符时返回历史记录及原预检结果，即使原目录已移动也不重新读取 Git。未命中时校验工作目录和仓库根目录，读取 `HEAD` 和 NUL 分隔的 Git 状态。预检查随 `params_summary_json` 保存，不参与幂等指纹。任务入库事务内再次检查幂等键，防止并发重复提交。Worker 创建时重新采集，以得到的不可变提交 ID 执行 `git worktree add`。主仓库的暂存、未暂存及未跟踪内容均留在原处。状态读取失败或超限时标为 `unknown`，无法解析 HEAD 时停止创建。
+
+注册 Worktree 与写入任务元数据在同一 SQLite 事务内完成。注册成功后，Worker 通过已有事件记录器写入 `worktree_baseline` 并立即刷新进度。最终结果和 Monitor 的任务视图沿用创建时的记录，不根据当前目录状态反推历史基线。
+
+#### 串行交付与清理证明
+
+Schema v11 只给 v10 的 `worktrees` 增加 `kind`、`baseline_json` 和 `sources_json`，并新建 `repo_delivery_locks`。旧工作区默认为 `task`，两列 JSON 默认为 NULL。旧任务、原交付摘要和幂等指纹保持不变。
+
+1. 每个工作区以 `operation_token` 排斥并发使用、清理与续聊。目标仓库按真实路径规范化后的 `repo_root_key` 加锁，仓库锁保存 PID、`owner_identity` 和 `started_at`。进程已退出时可回收。锁满 5 分钟且 PID 仍存活时，通过 `lib/proc.mjs` 实时核验启动身份。仅身份不匹配或确认退出时回收，仍存活及身份未知时继续返回 `WORKTREE_OPERATION_BUSY`。进程查询在写事务外运行，`BEGIN IMMEDIATE` 内复核原令牌再换锁。两种锁均按令牌释放，最多尝试三次，耗尽后向标准错误记录 `WORKTREE_LOCK_RELEASE_FAILED`。
+2. 写入前重新核验目标 HEAD、干净状态和源快照。源快照覆盖 HEAD、二进制补丁与索引组合摘要及未跟踪文件清单摘要。索引和工作区同时变更会阻断交付。对暂存删除路径及重命名前的路径另做 `lstat` 核查，防止遗漏被忽略的同名实体。此检查不遍历其他 ignored 文件。补丁模式只交付净内容，不能证明每个中间提交已合并。源有新提交或未提交的跟踪文件改动但净补丁为空时拒绝补丁交付。完全空的源跳过，不签发证明。
+3. Commit-first 合入固定提交 ID，并核对预期合并树、提交祖先关系和目标干净状态。多源预演使用临时 detached Worktree，源锁不改变 `revision` 或 `updated_at`。退出时核对临时目录和 Git 注册记录，无法确认清理时返回 `WORKTREE_CLEANUP_FAILED`、`previewPath` 和恢复建议。预演仍会在共享 Git 对象库中生成可由 Git 回收的对象。
+4. 正式集成区登记为 `kind = 'integration'`。补丁与未跟踪文件进入索引后，用 `git write-tree` 固定预期树，再提交并核对 `HEAD^{tree}`。每个成功步骤必须产生可验证的提交。全部通过才写入有序的 `sources_json`，记录源路径、策略、快照摘要、集成提交和树 OID。中途失败保留 `cleanup_required` 供诊断，缺少完整清单或树证明时禁止最终交付。联合验证由调用方执行。最终交付要求集成区干净、HEAD 与清单末次提交一致，目标漂移时重新预检。交付成功后逐个锁定并复核源，只为仍匹配的源签发证明，无法核验时在 `sourceProofs` 中说明原因。
+5. 默认清理重新检查分歧与交付摘要，要求 HEAD 仍附着于登记分支，登记分支的实际 OID 必须等于 `applied_source_head`。未交付且完全空的工作区仅接受原始基线 OID。移除目录后通过 `git update-ref --no-deref -d <ref> <expectedOid>` 条件删除分支，期间发生移动则保留分支并标记 `cleanup_required`。显式强制清理仍会丢弃未交付内容。
+6. 仓库锁仅协调共用此 SQLite 库的 Bridge 操作。外部 Git 或文件系统写入仍可能并发发生。失败时尽力中止合并、撤销本次补丁和移除本次新建文件，不承诺 Git、文件系统与 SQLite 之间的整批原子回滚。
 
 ### 3.3 Artifact 生命周期（持久化 `result_state` vs 读取派生结果）
 
@@ -198,7 +215,7 @@ stateDiagram-v2
 | **I4** | `cancel_failed` 持续占幂等唯一索引保护 | `lib/db.mjs` 幂等部分唯一索引覆盖 `cancel_failed` |
 | **I5** | Session Fencing `generation` 单调递增 | `session_generations` 表与 `withCrossProcessSessionLock` |
 | **I6** | Result 落盘写入 SHA-256 摘要并校验 | `lib/job_worker.mjs`、`lib/jobs.mjs` `result_digest` |
-| **I7** | Worktree 正向干净与交付证明 | `lib/worktrees.mjs` `computeWorktreeDeliverySnapshot`（注：apply 前同一文件同时存在暂存区与工作区分歧时的完整证明为 `Partial` 缺口） |
+| **I7** | Worktree 正向干净与交付证明 | `lib/worktrees.mjs` `computeWorktreeDeliverySnapshot`、`deliveryStrategy` 与默认清理共同拒绝索引分歧，Suite 17 覆盖最终交付前后的证明边界 |
 | **I8** | 跨进程取消强制实时核验 PID 身份（含历史 `\|unknown` -> `UNKNOWN` 与未确认退出占位） | `lib/proc.mjs` `safeKillVerifiedProcessTree`（注：Worker 内部超时/中止对自身子进程使用 `killProcessTreeRaw`） |
 | **I9** | SQLite 驱动安全 GC，永不触碰活动任务 | `lib/jobs.mjs` `gcOldJobArtifacts` |
 | **I10** | 超时可恢复空 Worktree 保留与隔离续聊保护 | `core/execution.mjs`、`lib/jobs.mjs`、`lib/worktrees.mjs` |
@@ -218,7 +235,7 @@ stateDiagram-v2
 | 取消时无法确认子进程退出 | 标记 `cancel_failed`，通过活跃任务表与部分唯一索引持续占配额、阻止同会话重入与 Worktree 清理；`job_cancel` 返回 `status: "cancel_failed"`（**不会**自动置 MCP `isError: true`） | 调用者须检查返回 `status`，重试 `job_cancel` 或在系统层面手工核查进程 |
 | 同一 `sessionId` 并发调用 | 拒绝后到请求并返回 `SESSION_ALREADY_ACTIVE`（带 `activeJobId` 与 `nextAction`） | 等待活动任务完成后再续聊 |
 | Worktree `apply` 冲突或中途复制失败 | 保持源 Worktree 完整、执行尽力补偿恢复（`merge --abort` / 反向补丁 / 清理已创建文件）、返回 `WORKTREE_APPLY_CONFLICT` | 调用 `worktree_inspect` 检查差异后手工解决或让 Agent 续聊调整 |
-| 目标仓库存在未提交改动时调用 `apply` | 拒绝写入并返回 `WORKTREE_DIRTY_TARGET`，防止污染未提交工作 | 先提交或执行 `git stash -u`（仅 `git add` 仍不通过干净检查），或采用 `v1.9` 的 Commit-first / 独立 Integration Worktree 集成路径 |
+| 目标仓库存在未提交改动时调用 `apply` | 拒绝写入并返回 `WORKTREE_DIRTY_TARGET`，防止污染未提交工作 | 先提交或执行 `git stash -u`（仅 `git add` 仍不通过干净检查）。两条集成路径均要求目标干净 |
 | 结果已被 GC 清理 | 明确返回 `RESULT_EXPIRED` 与过期时间，不返回虚假空结果 | 决定重新执行或查阅日志/Worktree 产物 |
 | 配置文件语法或 Schema 损坏 | 启动与调用立即 Fail-Closed 拒绝执行型工具，返回 `CONFIG_CORRUPT` 并保持 `bridge_status` / `doctor` 可用 | 修复 `bridge.config.json` 后重试 |
 | 预算耗尽 | 拒绝新的受限提交或续聊，返回预算超限错误码与汇总统计 | 人类调整预算上限或结束任务 |
@@ -232,7 +249,7 @@ stateDiagram-v2
 
 | 应当稳定承诺（外部契约） | 应当保留演进空间（内部实现） |
 |---|---|
-| Job 终态不可逆语义与活跃态占位规则 | SQLite 具体表结构与 Schema 版本号（当前 v10） |
+| Job 终态不可逆语义与活跃态占位规则 | SQLite 具体表结构与 Schema 版本号（当前 v11） |
 | 同一会话并发互斥语义 | Fencing 租约轮询间隔与内部表设计 |
 | 主控断连不杀后台 Worker | Detached Worker 启动方式与心跳周期（当前 15s） |
 | `request_key` 幂等作用域（活动 + 成功） | 内部索引与指纹哈希算法 |

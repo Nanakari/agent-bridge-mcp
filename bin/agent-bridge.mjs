@@ -47,6 +47,7 @@ const READ_ONLY_AUTO_APPROVE_TOOLS = new Set([
 const SIDE_EFFECT_TOOLS_NO_AUTO_APPROVE = new Set([
   "job_cancel",
   "board_archive",
+  "worktree_integrate",
   "worktree_apply",
   "worktree_cleanup",
 ]);

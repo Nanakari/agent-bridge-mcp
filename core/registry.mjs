@@ -20,6 +20,7 @@ export const CORE_RESERVED_TOOL_NAMES = Object.freeze(
     "job_list",
     "worktree_list",
     "worktree_inspect",
+    "worktree_integrate",
     "worktree_apply",
     "worktree_cleanup",
     "board_post",

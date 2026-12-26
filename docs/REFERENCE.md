@@ -1,12 +1,12 @@
-# Agent Bridge MCP 技术参考手册（Reference, v1.8.0 + v1.9 第一阶段）
+# Agent Bridge MCP 技术参考手册（Reference, v1.8.0 + v1.9 第二阶段）
 
-> 本文档对应 `v1.8.0` 基线及 v1.9 第一阶段（P0-1 至 P0-3）的代码契约，提供工具清单、推荐调用路径、Adapter 能力矩阵、默认配置、错误码与 CLI 速查。
+> 本文档对应 `v1.8.0` 基线及 v1.9 第二阶段（P0-1 至 P0-5）的代码契约，提供工具清单、推荐调用路径、Adapter 能力矩阵、默认配置、错误码与 CLI 速查。
 
 ---
 
 ## 1. MCP 工具面总览
 
-全部内置 Adapter 启用时，Server 暴露 **25 个基础工具**（19 个核心协调工具 + 6 个内置 Adapter 工具）；当客户端在 `initialize` 握手阶段声明支持 MCP Apps 扩展（`capabilities.extensions["io.modelcontextprotocol/ui"]`）时，额外暴露 **4 个 UI 工具**（1 个模型可见 + 3 个 `visibility: ["app"]` 内部工具）与资源 `ui://agent-bridge/monitor.html`。
+全部内置 Adapter 启用时，Server 暴露 **26 个基础工具**（20 个核心协调工具 + 6 个内置 Adapter 工具）；当客户端在 `initialize` 握手阶段声明支持 MCP Apps 扩展（`capabilities.extensions["io.modelcontextprotocol/ui"]`）时，额外暴露 **4 个 UI 工具**（1 个模型可见 + 3 个 `visibility: ["app"]` 内部工具）与资源 `ui://agent-bridge/monitor.html`。
 
 ### 1.1 按意图推荐的调用路径
 
@@ -23,12 +23,12 @@
 | 多 Agent 共享看板接力 | `board_post` / `board_list` / `board_read` / `board_update` / `board_archive` | 支持 `expected_revision` 乐观锁与 `claim=true` / `release_claim` 原子认领 |
 | 人类可视化实时监看（Antigravity） | `bridge_monitor` | 内部使用 `app_monitor_snapshot` / `app_job_cancel` / `app_job_resume`，零额外模型 Token 轮询 |
 
-### 1.2 保留核心工具名（`CORE_RESERVED_TOOL_NAMES`，23 个）
+### 1.2 保留核心工具名（`CORE_RESERVED_TOOL_NAMES`，24 个）
 
 以下名称受 `core/registry.mjs` 保护，外部插件不可注册同名工具：
 - 诊断：`bridge_status`、`agent_list`
 - 作业：`job_submit`、`job_resume`、`job_wait`、`job_status`、`job_events`、`job_result`、`job_cancel`、`job_list`
-- 工作区：`worktree_list`、`worktree_inspect`、`worktree_apply`、`worktree_cleanup`
+- 工作区：`worktree_list`、`worktree_inspect`、`worktree_integrate`、`worktree_apply`、`worktree_cleanup`
 - 看板：`board_post`、`board_list`、`board_read`、`board_update`、`board_archive`
 - UI 监视面板：`bridge_monitor`、`app_monitor_snapshot`、`app_job_cancel`、`app_job_resume`
 
@@ -47,6 +47,28 @@
 | `maxGroupWallClockSec` | `AGENT_BRIDGE_MAX_GROUP_WALL_CLOCK_SEC` | 86400 | 从首个 Worker 启动起算，含空闲间隔 |
 
 各字段取整数，最大 31536000，除续聊次数外最小为 1。文件、环境变量、请求与已接受的组限制逐项取最小值。组内限制随成功准入持久化，后续请求不能放宽。未归组时仅谱系续聊限制生效。累计额度按单次最大有效执行窗口保守预留，可能暂时拒绝并发任务，提前结束后退回未用部分。组预算耗尽须人工核查，禁止自动重试。
+
+### 1.4 Worktree 基线与连续交付
+
+请求 `worktree: true` 时，`job_submit` 和直接调用返回 `baselinePrecheck`。以 Worker 实际创建的 `baseline` 为准，可从 `job_status`、直接调用结果、`worktree_list`、`worktree_inspect` 和 Monitor 快照的 `jobs[]` 读取。事件文件中 `kind = "worktree_baseline"` 的 `data` 为同一结构。
+
+| 字段 | 含义 |
+|---|---|
+| `baseCommit` | 实际使用的 HEAD 提交 ID，预检无法解析时为 null |
+| `gitStatusKnown`、`targetDirty` | 状态可读时脏态为布尔值。读取失败时分别为 `false` 和 `"unknown"` |
+| `stagedCount`、`unstagedCount`、`untrackedCount` | 依次统计暂存、未暂存、未跟踪文件。同一文件可同时计入前两项 |
+| `files`、`totalFiles`、`truncated` | 最多 50 条 `{ code, path }`、状态记录总数与截断标记。未知时清单为空，计数为 null |
+| `warning` | 目标不干净或状态未知时提示本地修改不会带入，干净时为 null |
+
+**路径 A，独立提交。** 对每个源依次调用 `worktree_inspect`、`worktree_apply({ job_id })`、`worktree_apply({ job_id, dry_run: false })`，验证后再处理下一份。检查 `divergedFiles` 和 `warning`，先处理暂存区分歧。返回的 `targetHeadBefore`、`targetHeadAfter`、`plannedCommits`、`mergedCommits` 分别说明目标前后状态、计划与实际合入的提交摘要。冲突时查看 `error.details` 中的 `targetHeadAfter`、`targetDirty`、`previousCommits`（源基线到当前目标的历史）和 `recovery`。提交摘要最多 50 条。
+
+**路径 B，多份未提交成果。** `worktree_integrate` 要求 `workspace-write`，不自动批准。传入非空 `worktree_paths` 或 `job_ids` 数组，或单个 `group_id`，三者互斥。组内按创建顺序选取关联工作区，按规范化路径去重保序。每个源须经鉴权、空闲、属于同一目标仓库且没有索引分歧。集成区直接走最终交付，不嵌套集成。
+
+1. 调用 `worktree_integrate({ group_id: "feature" })`。默认 `dry_run: true` 在临时工作区预演并尽力清除。检查 `plan`、`canApplyCleanly`。默认 `strategy: "auto"` 将干净的新提交按 `merge` 处理，其他成果按 `patch` 处理，可显式选择其一。计划中的类型为 `commit` 或 `patch+untracked`。
+2. 传 `dry_run: false` 得到受管集成区 `path`。每份源对应一次集成提交。冲突时查看 `completed`、从 1 开始的 `failedIndex`、`failedSource`、`reason` 和 `integrationPath`。正式集成失败会保留部分结果，修正源后重新集成。
+3. 在该路径运行联合测试。验证失败时保留源成果。验证成功且集成区仍干净、HEAD 未变化时，用 `worktree_apply({ worktree_path: path })` 预检，再传 `dry_run: false` 正式交付。检查 `sourceProofs` 中每一项的 `applied`，漂移或无法复核的源不会获签。只对已确认的版本执行默认 `worktree_cleanup`。
+
+两条路径均要求主仓库干净。直接应用单份补丁会留下未提交修改，继续交付前须先提交或暂存到 stash。集成区的临时提交不算主仓库交付。Git 和文件系统失败只做尽力补偿。
 
 ---
 
@@ -155,11 +177,12 @@
 | `RESULT_EXPIRED` | `false` | — | 产物已被 GC 清理 → 查 `job_status` 或重新执行 |
 | `WORKTREE_MISSING` | `false` | — | 受管 Worktree 或目标仓库目录不存在 → `worktree_list` |
 | `WORKTREE_ACTIVE_JOBS` | `true` | `5000` | Worktree 正被活跃作业占用 → `job_status` 等待 |
-| `WORKTREE_OPERATION_BUSY` | `true` | `3000` | 另一操作持有 `operation_token` → 稍后查 `worktree_list` |
+| `WORKTREE_OPERATION_BUSY` | `true` | `3000` | 另一操作持有源工作区或目标仓库锁 → 稍后查 `worktree_list` |
+| `WORKTREE_STAGED_DIVERGENCE` | `false` | — | 同一路径有暂存区与工作区分歧 → 先核对并协调两份内容，再重新预检 |
 | `WORKTREE_HAS_UNAPPLIED_CHANGES` | `false` | — | 默认清理拦截未交付改动 → `worktree_inspect` 或显式 `force=true` |
 | `WORKTREE_HAS_UNCOMMITTED_CHANGES` | `false` | — | `merge` 策略检测到未提交改动 → `worktree_inspect` |
 | `WORKTREE_DIRTY_TARGET` | `false` | — | 目标仓库有未提交改动，拒绝 `apply` → 先提交或 `git stash -u`（仅 `git add` 仍无法通过干净检查） |
-| `WORKTREE_APPLY_CONFLICT` | `false` | — | 补丁或合并冲突（已执行补偿）→ `worktree_inspect` |
+| `WORKTREE_APPLY_CONFLICT` | `false` | — | 补丁、合并冲突或快照漂移（尽力补偿）→ `worktree_inspect` |
 | `WORKTREE_UNSAFE_PATH` | `false` | — | 路径越界、符号链接或 Junction 逃逸被拦截 → `worktree_inspect` |
 | `BOARD_ALREADY_CLAIMED` | `false` | — | 看板事项已被他人原子认领 → `board_read` |
 | `REVISION_CONFLICT` | `true` | `500` | 看板 `expected_revision` 过期 → `board_read` 刷新后重试 |
@@ -192,7 +215,7 @@ node bin/agent-bridge.mjs gc --dry-run [--keep <N>] [--min-age-hours <H>]
 # 重新打包 Monitor UI 单文件 HTML（仅修改 ui/ 时执行）
 npm run build:ui
 
-# 离线确定性回归与门禁测试（15 套套件，含 I1-I12 与 G01-G20）
+# 离线确定性回归与门禁测试（17 套，含 I1-I12、G01-G20、任务组、交付与基线）
 npm test
 
 # 真实多端集成测试（需本机已登录 Codex / DSH / Antigravity）

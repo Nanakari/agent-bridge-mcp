@@ -54,9 +54,8 @@
 - **运行时默认策略**（`core/config.mjs`）：`policy.maxSandbox` 默认为 `"workspace-write"`、`allowDangerous` 默认为 `false`（允许在显式传入 `sandbox="workspace-write"` 时执行写任务；各 CLI 工具入参默认 `sandbox="read-only"`）。
 - **客户端自动批准列表**（`bin/agent-bridge.mjs`）：源码定义 10 个只读白名单工具（`READ_ONLY_AUTO_APPROVE_TOOLS`：`bridge_status`、`agent_list`、`job_status`、`job_events`、`job_result`、`job_list`、`worktree_list`、`worktree_inspect`、`board_list`、`board_read`）；注：当前 `init --write-clients` 写入 Codex TOML 的默认候选列表实际只包含其中 **8 项**（暂未纳入 `worktree_list` 与 `worktree_inspect`）。即使显式传入 `--approve-exec`，4 个高副作用工具（`job_cancel`、`board_archive`、`worktree_apply`、`worktree_cleanup`）仍被明确排除在自动批准之外。
 
-### 3.3 策略分级合入与代码基线安全约定（`Proposed`, v1.9 / v1.x）
-- **合入控制权分级**：默认允许主控 Agent 在**验证通过后允许执行 `worktree_apply`**，而强制丢弃未交付变更（`force=true`）与超预算继续执行等高危动作默认须人工显式确认；支持通过策略配置切换为“所有正式 `worktree_apply`（不含 `dry_run=true`）均须人工批准”模式。
-- **可信授权与版本分界**：绝不凭模型入参 `approved: true` 认定为人工确认。`v1.9` 需具备最低限度的可信人工授权来源与写入前重验（若授权跨请求完成则同步绑定快照与目标 HEAD）；`v1.x` 后续补全 Monitor UI 的完整跨请求审批流与快照绑定契约。
+### 3.3 策略分级合入与代码基线安全约定（`Implemented`, v1.9.0）
+- **合入控制权分级**：通过 `policy.applyApproval`（`"auto_after_verify"` 默认 / `"require_human"`）及环境变量 `AGENT_BRIDGE_APPLY_APPROVAL` 取最严格交集（非法值 Fail-Closed 拒绝执行）。默认允许主控 Agent 在**验证通过后执行 `worktree_apply`**；切换为 `"require_human"` 后，`dry_run=true` 仍放行预检，正式 `worktree_apply(dry_run=false)` 必须提交由本机人类 CLI（`agent-bridge worktree approve`，拒绝在 `AGENT_BRIDGE_CALL_DEPTH > 0` 的委派子进程中签发）生成的快照绑定一次性令牌，绝不信任模型入参自签；任一源快照或目标 `HEAD` 漂移立即作废令牌并返回 `APPROVAL_STALE`。
 - **基线干净隔离**：派生 Worktree 默认严格基于干净 `HEAD` 并返回主仓库脏态警告，不默认隐式复制未提交文件，防止将本地临时调试配置或敏感草稿误带入子 Agent 工作区。
 
 ---

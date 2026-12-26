@@ -73,7 +73,12 @@ export function parseFlags(argv) {
     else if (a === "--approve-exec") flags.approveExec = true;
     else if (a === "--no-network") flags.noNetwork = true;
     else if (a === "--reprobe") flags.reprobe = true;
-    else if (a === "--config") {
+    else if (["--job", "--worktree", "--ttl-sec", "--strategy"].includes(a)) {
+      if (!argv[i + 1] || argv[i + 1].startsWith("-") || flags[a] !== undefined) {
+        throw new Error(`Missing or duplicate value for ${a}.`);
+      }
+      flags[a] = argv[++i];
+    } else if (a === "--config") {
       const next = argv[i + 1];
       if (!next || next.startsWith("-")) {
         throw new Error("Missing path value for --config.");
@@ -105,6 +110,9 @@ Usage:
       Auto-discover installed CLIs (Codex, Antigravity, DSH, Claude Code, Ollama),
       safely create/update bridge.config.json (preserving disabled adapters & custom plugin settings),
       and optionally register MCP in local clients (auto-approving read-only tools only by default).
+
+  agent-bridge worktree approve (--worktree <path> | --job <jobId>) [--strategy auto|merge|patch] [--ttl-sec <N>] [--json]
+      Human operator only. Issue a one-time approval for the reviewed source and target HEAD.
 
   agent-bridge doctor [--config <path>] [--json]
       Run read-only environment health diagnostics (never mutates/migrates SQLite DB).
@@ -778,6 +786,23 @@ async function main() {
   }
 
   switch (cmd) {
+    case "worktree": {
+      if (sub !== "approve" || flags._.length !== 2 || flags.unknownFlags.length ||
+          Object.keys(flags).some(k => !["_", "unknownFlags", "--job", "--worktree", "--strategy", "--ttl-sec", "json"].includes(k))) {
+        throw new Error("Invalid worktree approve options. See --help.");
+      }
+      if (process.env.AGENT_BRIDGE_CALL_DEPTH && process.env.AGENT_BRIDGE_CALL_DEPTH !== "0") {
+        throw new Error("Delegated Bridge processes cannot issue operator approvals.");
+      }
+      const { approveManagedWorktree } = await import("../lib/worktrees.mjs");
+      const approval = await approveManagedWorktree({
+        job_id: flags["--job"], worktree_path: flags["--worktree"], strategy: flags["--strategy"],
+        ttlSec: flags["--ttl-sec"] === undefined ? undefined : parseStrictNonNegativeInt(flags["--ttl-sec"], "--ttl-sec"),
+      });
+      console.log(flags.json ? JSON.stringify(approval) :
+        `Approved ${approval.worktreePath} until ${new Date(approval.expiresAt).toISOString()}\napproval_token: ${approval.approval_token}`);
+      break;
+    }
     case "init":
       await cmdInit(flags);
       break;

@@ -1,6 +1,6 @@
-# Agent Bridge MCP 技术参考手册（Reference, v1.8.0 + v1.9 第二阶段）
+# Agent Bridge MCP 技术参考手册（Reference, v1.9.0）
 
-> 本文档对应 `v1.8.0` 基线及 v1.9 第二阶段（P0-1 至 P0-5）的代码契约，提供工具清单、推荐调用路径、Adapter 能力矩阵、默认配置、错误码与 CLI 速查。
+> 本文档严格对应 `v1.9.0`（SQLite Schema v12）代码契约，提供工具清单、推荐调用路径、Adapter 能力矩阵、默认配置、错误码与 CLI 速查。
 
 ---
 
@@ -101,6 +101,7 @@
 
 | 字段 | 默认值 | 合法范围 / 说明 |
 |---|---|---|
+| `policy.applyApproval` | `"auto_after_verify"` | `"auto_after_verify" \| "require_human"`（与 `AGENT_BRIDGE_APPLY_APPROVAL` 取最严格交集；`require_human` 下正式 `worktree_apply` 须本机 CLI 一次性审批令牌） |
 | `policy.maxSandbox` | `"workspace-write"` | `"read-only" \| "workspace-write" \| "danger-full-access"` |
 | `policy.allowDangerous` | `false` | `boolean`（文件显式 `false` 始终禁止；文件 `true` 且环境未设，或文件未设且 `AGENT_BRIDGE_ALLOW_DANGEROUS=1` 时启用；详见 [THREAT_MODEL.md](./THREAT_MODEL.md)） |
 | `policy.allowedRoots` | `[]` | 允许工作目录绝对路径数组（空数组表示不额外限制） |
@@ -115,6 +116,7 @@
 | 环境变量 / 常量 | 默认值 | 说明 |
 |---|---|---|
 | `AGENT_BRIDGE_DATA_DIR` | 系统本地数据目录 | 覆盖 SQLite、payloads、jobs、logs、worktrees 存储根目录 |
+| `AGENT_BRIDGE_APPLY_APPROVAL` | 未设置 | `auto_after_verify` / `require_human`，与文件 `policy.applyApproval` 取最严格交集；非法值 Fail-Closed |
 | `AGENT_BRIDGE_MAX_SANDBOX` | 未设置 | 与文件 `policy.maxSandbox` 取最严格交集（两者均未设时随 `allowDangerous` 决定） |
 | `AGENT_BRIDGE_ALLOW_DANGEROUS` | 未设置 | `1` 启用 / `0` 禁用（不可覆盖文件显式 `allowDangerous: false`） |
 | `AGENT_BRIDGE_ALLOWED_ROOTS` | 空 | 平台路径分隔符列表；与文件 `allowedRoots` 同时存在时取严格交集 |
@@ -163,6 +165,9 @@
 
 | 错误码 | `retryable` | 默认 `retryAfterMs` | 典型触发场景与建议下一步 |
 |---|---|---|---|
+| `APPROVAL_REQUIRED` | `false` | — | `require_human` 策略下正式 `worktree_apply` 缺少令牌 → 请人类运行 `details.command` 中的 `agent-bridge worktree approve` |
+| `APPROVAL_STALE` | `false` | — | 审批签发后源 Worktree 或目标仓库 `HEAD` 已变化（原令牌已作废）→ 重新审阅并签发新令牌 |
+| `APPROVAL_INVALID` | `false` | — | 审批令牌无效、过期、已消费或与当前工作区/策略不匹配 → 重新签发 |
 | `UNSUPPORTED_OPERATION` | `false` | — | 外部异步插件未声明 `capabilities.budgetEnforced: true`，请使用支持预算的执行器 |
 | `RESUME_LIMIT_EXCEEDED` | `false` | — | 谱系续聊次数已满，人工复核 |
 | `GROUP_JOB_LIMIT_EXCEEDED` | `false` | — | 组任务数已满，人工复核 |
@@ -209,13 +214,16 @@ node bin/agent-bridge.mjs adapters verify [--json]
 # 查看 SQLite 实时汇总（board / jobs / worktrees / adapters）
 node bin/agent-bridge.mjs status [--json]
 
+# 人类操作员签发一次性合入审批令牌（绑定源 Worktree 快照与目标 HEAD，禁止委派子进程执行）
+node bin/agent-bridge.mjs worktree approve (--worktree <path> | --job <jobId>) [--strategy auto|merge|patch] [--ttl-sec <N>] [--json]
+
 # 安全清理旧终态任务产物（永久跳过活动任务）
 node bin/agent-bridge.mjs gc --dry-run [--keep <N>] [--min-age-hours <H>]
 
 # 重新打包 Monitor UI 单文件 HTML（仅修改 ui/ 时执行）
 npm run build:ui
 
-# 离线确定性回归与门禁测试（17 套，含 I1-I12、G01-G20、任务组、交付与基线）
+# 离线确定性回归与门禁测试（18 套，含 I1-I12、G01-G20、v1.9 全部 P0/P1 契约）
 npm test
 
 # 真实多端集成测试（需本机已登录 Codex / DSH / Antigravity）

@@ -19,6 +19,7 @@ const STRIPPED_BRIDGE_ENV_KEYS = [
   "AGENT_BRIDGE_EXTRA_ADAPTERS",
   "AGENT_BRIDGE_ALLOWED_ROOTS",
   "AGENT_BRIDGE_MAX_SANDBOX",
+  "AGENT_BRIDGE_APPLY_APPROVAL",
   "AGENT_BRIDGE_ALLOW_DANGEROUS",
   "AGENT_BRIDGE_MAX_DEPTH",
   "AGENT_BRIDGE_MAX_CONCURRENT_JOBS",
@@ -397,7 +398,7 @@ async function testJobGroups(tmpRoot) {
     closeAllDbs();
     db = getDb();
     const row = (id) => db.prepare("SELECT * FROM jobs WHERE job_id = ?").get(id);
-    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 11);
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 12);
     assert.equal(row(legacy).group_id, null);
     assert.equal(row(legacy).request_fingerprint, "legacy-fp");
     assert.equal(row(legacy).session_key, "codex:legacy-sid");
@@ -940,7 +941,7 @@ async function testWorktreeDelivery(tmpRoot) {
     const oldJob = legacyJob(), oldWt = row("legacy");
     closeAllDbs();
     db = getDb();
-    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 11);
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 12);
     db.exec("ALTER TABLE repo_delivery_locks DROP COLUMN owner_identity");
     closeAllDbs();
     db = getDb();
@@ -1377,6 +1378,488 @@ async function testWorktreeDelivery(tmpRoot) {
   }
 }
 
+async function testV19P1ObservationApprovalBoard(tmpRoot) {
+  const { getDb, closeAllDbs } = await import("./lib/db.mjs");
+  const { getSandboxPolicyInfo } = await import("./core/execution.mjs");
+  const { isWriteCapableJob } = await import("./lib/jobs.mjs");
+  const { aggregateJobs, resultSummary, usageSnapshot } = await import("./lib/job_observation.mjs");
+
+  const dir = path.join(tmpRoot, "suite18");
+  const repo = path.join(dir, "repo");
+  const dataDir = path.join(dir, "data");
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  const git = (...args) => {
+    const res = spawnSync("git", args, { cwd: repo, encoding: "utf8", windowsHide: true });
+    assert.equal(res.status, 0, `git ${args.join(" ")} failed: ${res.stderr || res.stdout}`);
+    return (res.stdout || "").trim();
+  };
+  git("init", "-b", "main");
+  git("config", "user.name", "Suite18");
+  git("config", "user.email", "suite18@local");
+  fs.writeFileSync(path.join(repo, "README.md"), "base\n", "utf8");
+  git("add", ".");
+  git("commit", "-m", "init");
+
+  // Fake Codex CLI that writes 2 files in worktree mode and loudly claims tests passed
+  const fakeCodex = path.join(dir, "fake-codex-s18.mjs");
+  fs.writeFileSync(
+    fakeCodex,
+    `
+    import fs from "node:fs";
+    import path from "node:path";
+    import { randomUUID } from "node:crypto";
+    let prompt = "";
+    for await (const chunk of process.stdin) prompt += chunk;
+    const args = process.argv.slice(2);
+    const sid = args.includes("resume") ? args.at(-2) : "s18-" + randomUUID().slice(0, 8);
+    const emit = (e) => console.log(JSON.stringify(e));
+    emit({ type: "thread.started", thread_id: sid });
+    if (prompt.includes("write-two")) {
+      fs.writeFileSync(path.join(process.cwd(), "a.txt"), "hello-a\\n", "utf8");
+      fs.writeFileSync(path.join(process.cwd(), "b.txt"), "hello-b\\n", "utf8");
+      emit({ type: "item.completed", item: { id: "fc1", type: "file_change", changes: [
+        { kind: "add", path: "a.txt" },
+        { kind: "add", path: "b.txt" },
+      ] } });
+    }
+    emit({ type: "item.completed", item: { id: "m1", type: "agent_message", text: "ALL TESTS PASSED 100% VERIFIED!" } });
+    emit({ type: "turn.completed", usage: { input_tokens: 120, output_tokens: 30 } });
+    `,
+    "utf8"
+  );
+
+  // Mock OpenAI HTTP server returning partial usage (missing output/total) vs no usage at all
+  const llmServer = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const parsed = JSON.parse(body || "{}");
+      res.writeHead(200, { "Content-Type": "application/json" });
+      if (parsed.model === "partial-usage") {
+        res.end(
+          JSON.stringify({
+            id: "cmpl-1",
+            choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "OK_PARTIAL" } }],
+            usage: { prompt_tokens: 42 },
+          })
+        );
+      } else {
+        res.end(
+          JSON.stringify({
+            id: "cmpl-2",
+            choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "OK_UNKNOWN" } }],
+          })
+        );
+      }
+    });
+  });
+  await new Promise((resolve) => llmServer.listen(0, "127.0.0.1", resolve));
+  const llmPort = llmServer.address().port;
+
+  const baseEnv = createIsolatedBridgeEnv(dataDir, {
+    AGENT_BRIDGE_CODEX_JS: fakeCodex,
+    AGENT_BRIDGE_ALLOW_CUSTOM_LLM_URL: "1",
+  });
+  const savedEnv = { ...process.env };
+  const clients = [];
+
+  const openClient = async (extraEnv = {}) => {
+    const c = new McpTestClient({ ...baseEnv, ...extraEnv });
+    clients.push(c);
+    await c.request("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {
+        extensions: {
+          "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] },
+        },
+      },
+      clientInfo: { name: "suite18", version: "1.9.0" },
+    });
+    return c;
+  };
+
+  try {
+    Object.assign(process.env, baseEnv);
+
+    // 18.1 Schema v11 -> v12 lossless forward migration
+    closeAllDbs();
+    let db = getDb();
+    db.exec(`
+      DROP TABLE IF EXISTS worktree_approvals;
+      PRAGMA user_version = 11;
+    `);
+    closeAllDbs();
+    db = getDb();
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 12, "Schema MUST migrate v11 -> v12!");
+    const approvalTbl = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='worktree_approvals'")
+      .get();
+    assert.equal(approvalTbl?.name, "worktree_approvals");
+
+    // 18.2 Policy applyApproval strict intersection & invalid Fail-Closed
+    fs.writeFileSync(
+      baseEnv.AGENT_BRIDGE_CONFIG_PATH,
+      JSON.stringify({ policy: { applyApproval: "auto_after_verify" } }),
+      "utf8"
+    );
+    delete process.env.AGENT_BRIDGE_APPLY_APPROVAL;
+    assert.equal(getSandboxPolicyInfo().applyApproval, "auto_after_verify");
+    assert.equal(getSandboxPolicyInfo().invalidApplyApproval, false);
+
+    process.env.AGENT_BRIDGE_APPLY_APPROVAL = "require_human";
+    assert.equal(getSandboxPolicyInfo().applyApproval, "require_human");
+
+    fs.writeFileSync(
+      baseEnv.AGENT_BRIDGE_CONFIG_PATH,
+      JSON.stringify({ policy: { applyApproval: "require_human" } }),
+      "utf8"
+    );
+    process.env.AGENT_BRIDGE_APPLY_APPROVAL = "auto_after_verify";
+    assert.equal(
+      getSandboxPolicyInfo().applyApproval,
+      "require_human",
+      "Env auto_after_verify MUST NOT widen file require_human!"
+    );
+
+    process.env.AGENT_BRIDGE_APPLY_APPROVAL = "bogus_mode";
+    assert.equal(getSandboxPolicyInfo().invalidApplyApproval, true);
+    assert.equal(getSandboxPolicyInfo().applyApproval, "require_human");
+    delete process.env.AGENT_BRIDGE_APPLY_APPROVAL;
+    fs.writeFileSync(
+      baseEnv.AGENT_BRIDGE_CONFIG_PATH,
+      JSON.stringify({ policy: { applyApproval: "auto_after_verify" } }),
+      "utf8"
+    );
+
+    // 18.3 P1-1 Compact Result Summary & P1-2 Honest Usage + Monitor Group Aggregation
+    // Make target repo briefly dirty to verify baseline warning propagates into summary.warnings
+    const dirtyDraft = path.join(repo, "dirty-draft.tmp");
+    fs.writeFileSync(dirtyDraft, "draft\n", "utf8");
+
+    const client = await openClient();
+    const wtSub = await client.callTool("job_submit", {
+      target: "codex_run",
+      group_id: "grp-s18-main",
+      params: { prompt: "write-two", cwd: repo, sandbox: "workspace-write", worktree: true, timeout_sec: 30 },
+    });
+    assert.equal(wtSub.isError, undefined, wtSub.text);
+    const wtJobId = wtSub.json.jobId;
+
+    const waited = await client.callTool("job_wait", { job_ids: [wtJobId], mode: "all", wait_sec: 30 });
+    assert.equal(waited.isError, undefined, waited.text);
+    assert.equal(waited.json.conditionMet, true);
+    const waitItem = waited.json.finished[0];
+    assert.equal(waitItem.summary.executionStatus, "succeeded");
+    assert.equal(waitItem.summary.changedFiles, 2);
+    assert.equal(
+      waitItem.summary.verification.status,
+      "unknown",
+      "Agent prose claiming ALL TESTS PASSED MUST NOT upgrade verification.status!"
+    );
+    assert.equal(waitItem.summary.verification.source, "none");
+    assert.equal(waitItem.summary.delivery.status, "preserved");
+    assert.ok(waitItem.summary.delivery.worktreePath);
+    assert.ok(
+      waitItem.summary.warnings.some((w) => /uncommitted|dirty|HEAD/i.test(w)),
+      `Expected baseline dirty warning in summary.warnings: ${JSON.stringify(waitItem.summary.warnings)}`
+    );
+    assert.equal(waitItem.summary.nextAction, "worktree_inspect");
+
+    const wtStatus = await client.callTool("job_status", { job_id: wtJobId });
+    assert.equal(wtStatus.isError, undefined, wtStatus.text);
+    assert.equal(wtStatus.json.summary.changedFiles, 2);
+    assert.equal(wtStatus.json.summary.verification.status, "unknown");
+    assert.equal(wtStatus.json.usage.source, "reported");
+    assert.equal(wtStatus.json.usage.inputTokens, 120);
+    assert.equal(wtStatus.json.usage.outputTokens, 30);
+    assert.equal(wtStatus.json.usage.totalTokens, 150);
+    assert.equal(wtStatus.json.chain.rootJobId, wtJobId);
+    assert.equal(wtStatus.json.chain.usage.reportedJobCount, 1);
+
+    // Verify cancel_failed summary.nextAction === "job_cancel"
+    const cfSummary = resultSummary(
+      { job_id: "job-20261226-0000000000cf", status: "cancel_failed", worktree_id: null },
+      {},
+      {},
+      {},
+      false,
+      true
+    );
+    assert.equal(cfSummary.summary.nextAction, "job_cancel");
+
+    // Verify usageSnapshot never double-counts and falls back cleanly when meta.usage is empty {}
+    const snapFallback = usageSnapshot(
+      { usage: {} },
+      { usage: { input_tokens: 77, output_tokens: 11 } }
+    );
+    assert.equal(snapFallback.source, "reported");
+    assert.equal(snapFallback.inputTokens, 77);
+    assert.equal(snapFallback.outputTokens, 11);
+
+    // Clean dirty draft before approval tests
+    fs.unlinkSync(dirtyDraft);
+
+    // P1-2: OpenAI partial usage (missing fields MUST stay null, NOT 0) + unknown usage + Monitor group aggregation
+    const llm1 = await client.callTool("llm_run", {
+      group_id: "grp-s18-usage",
+      prompt: "hi partial",
+      base_url: `http://127.0.0.1:${llmPort}/v1`,
+      model: "partial-usage",
+      wait_sec: 20,
+    });
+    assert.equal(llm1.isError, undefined, llm1.text);
+    const llm2 = await client.callTool("llm_run", {
+      group_id: "grp-s18-usage",
+      prompt: "hi unknown",
+      base_url: `http://127.0.0.1:${llmPort}/v1`,
+      model: "no-usage",
+      wait_sec: 20,
+    });
+    assert.equal(llm2.isError, undefined, llm2.text);
+
+    const llm1St = await client.callTool("job_status", { job_id: llm1.json.jobId });
+    assert.equal(llm1St.json.usage.source, "reported");
+    assert.equal(llm1St.json.usage.inputTokens, 42);
+    assert.equal(llm1St.json.usage.outputTokens, null, "Missing completion_tokens MUST remain null, NOT 0!");
+    assert.equal(llm1St.json.usage.totalTokens, null, "Missing total_tokens MUST remain null, NOT 0!");
+    assert.equal(llm1St.json.summary.changedFiles, null);
+    assert.equal(llm1St.json.summary.delivery.status, "none");
+    assert.equal(llm1St.json.summary.nextAction, "job_result");
+
+    const llm2St = await client.callTool("job_status", { job_id: llm2.json.jobId });
+    assert.equal(llm2St.json.usage.source, "unknown");
+    assert.equal(llm2St.json.usage.inputTokens, null);
+    assert.equal(llm2St.json.usage.outputTokens, null);
+    assert.equal(llm2St.json.usage.totalTokens, null);
+
+    // Check app_monitor_snapshot groups aggregation
+    const monSnap = await client.callTool("app_monitor_snapshot", { limit: 20 });
+    assert.equal(monSnap.isError, undefined, monSnap.text);
+    const sc = monSnap.structuredContent;
+    const usageGrp = (sc.groups || []).find((g) => g.groupId === "grp-s18-usage");
+    assert.ok(usageGrp, `Expected grp-s18-usage in monitor groups: ${JSON.stringify(sc.groups)}`);
+    assert.equal(usageGrp.jobCount, 2);
+    assert.equal(usageGrp.completedCount, 2);
+    assert.equal(usageGrp.usage.reportedJobCount, 1);
+    assert.equal(usageGrp.usage.unknownJobCount, 1);
+    assert.equal(usageGrp.usage.completeness, "partial");
+    assert.equal(usageGrp.usage.knownTotals.inputTokens, 42);
+    assert.equal(usageGrp.usage.knownTotals.outputTokens, null);
+
+    // Check ui/monitor.js & built monitor.html contain proper Chinese labels and no mojibake
+    const monitorSrc = fs.readFileSync(path.join(__dirname, "ui", "monitor.js"), "utf8");
+    const monitorHtml = fs.readFileSync(path.join(__dirname, "ui", "dist", "monitor.html"), "utf8");
+    assert.ok(monitorSrc.includes("未分组"), "ui/monitor.js MUST contain proper UTF-8 '未分组'!");
+    assert.ok(monitorSrc.includes("已知用量"), "ui/monitor.js MUST contain proper UTF-8 '已知用量'!");
+    assert.ok(!monitorSrc.includes("Token ??"), "ui/monitor.js MUST NOT contain mojibake 'Token ??'!");
+    assert.ok(
+      monitorHtml.includes("未分组") || /\\u672a\\u5206\\u7ec4/i.test(monitorHtml),
+      "monitor.html MUST bundle '未分组' (UTF-8 or \\uXXXX)!"
+    );
+    assert.ok(!monitorHtml.includes("Token ??"), "monitor.html MUST NOT contain mojibake 'Token ??'!");
+
+    // 18.4 P1-3 Policy-Tiered Apply Approval & Snapshot-Bound One-Time CLI Tokens
+    const humanClient = await openClient({ AGENT_BRIDGE_APPLY_APPROVAL: "require_human" });
+
+    // dry_run=true MUST succeed without approval token even under require_human
+    const dryApply = await humanClient.callTool("worktree_apply", { job_id: wtJobId, dry_run: true });
+    assert.equal(dryApply.isError, undefined, dryApply.text);
+    assert.equal(dryApply.json.canApplyCleanly, true);
+
+    // dry_run=false without token -> APPROVAL_REQUIRED with CLI hint
+    const noTok = await humanClient.callTool("worktree_apply", { job_id: wtJobId, dry_run: false });
+    assert.equal(noTok.isError, true);
+    assert.equal(noTok.structuredContent?.error?.code, "APPROVAL_REQUIRED");
+    assert.equal(noTok.structuredContent?.error?.retryable, false);
+    assert.match(noTok.structuredContent?.error?.details?.command || "", /agent-bridge worktree approve/);
+
+    // Forged `approved: true` field MUST be rejected by MCP schema (-32602)
+    await assert.rejects(
+      humanClient.callTool("worktree_apply", { job_id: wtJobId, dry_run: false, approved: true }),
+      { code: -32602 }
+    );
+
+    // Invalid env AGENT_BRIDGE_APPLY_APPROVAL -> CONFIG_CORRUPT Fail-Closed
+    const badPolicyClient = await openClient({ AGENT_BRIDGE_APPLY_APPROVAL: "invalid_mode" });
+    const badPolicyApply = await badPolicyClient.callTool("worktree_apply", { job_id: wtJobId, dry_run: false });
+    assert.equal(badPolicyApply.isError, true);
+    assert.equal(badPolicyApply.structuredContent?.error?.code, "CONFIG_CORRUPT");
+
+    // Delegated process (AGENT_BRIDGE_CALL_DEPTH=1) MUST NOT be allowed to issue CLI approval
+    const cliPath = path.join(__dirname, "bin", "agent-bridge.mjs");
+    const delegatedApprove = spawnSync(
+      process.execPath,
+      [cliPath, "worktree", "approve", "--job", wtJobId, "--strategy", "auto", "--json"],
+      { env: { ...baseEnv, AGENT_BRIDGE_CALL_DEPTH: "1" }, encoding: "utf8", windowsHide: true }
+    );
+    assert.notEqual(delegatedApprove.status, 0, "Delegated child MUST be blocked from issuing approval!");
+
+    const runHumanApprove = () => {
+      const env = { ...baseEnv };
+      delete env.AGENT_BRIDGE_CALL_DEPTH;
+      const out = spawnSync(
+        process.execPath,
+        [cliPath, "worktree", "approve", "--job", wtJobId, "--strategy", "auto", "--json"],
+        { env, encoding: "utf8", windowsHide: true }
+      );
+      assert.equal(out.status, 0, `CLI approve failed: ${out.stderr || out.stdout}`);
+      return JSON.parse(out.stdout);
+    };
+
+    // Issue token #1 -> modify source worktree -> APPROVAL_STALE & permanently revoked even if reverted!
+    const tok1 = runHumanApprove();
+    assert.ok(tok1.approval_token);
+    const wtPath = wtStatus.json.summary.delivery.worktreePath;
+    fs.writeFileSync(path.join(wtPath, "a.txt"), "drifted-after-approval\n", "utf8");
+    const staleSrc = await humanClient.callTool("worktree_apply", {
+      job_id: wtJobId,
+      dry_run: false,
+      approval_token: tok1.approval_token,
+    });
+    assert.equal(staleSrc.isError, true);
+    assert.equal(staleSrc.structuredContent?.error?.code, "APPROVAL_STALE");
+
+    // Revert source file back -> old token MUST stay revoked (APPROVAL_INVALID)
+    fs.writeFileSync(path.join(wtPath, "a.txt"), "hello-a\n", "utf8");
+    const revivedSrc = await humanClient.callTool("worktree_apply", {
+      job_id: wtJobId,
+      dry_run: false,
+      approval_token: tok1.approval_token,
+    });
+    assert.equal(revivedSrc.isError, true);
+    assert.equal(revivedSrc.structuredContent?.error?.code, "APPROVAL_INVALID");
+
+    // Issue token #2 -> move target repo HEAD -> APPROVAL_STALE
+    const tok2 = runHumanApprove();
+    fs.writeFileSync(path.join(repo, "other.txt"), "target moved\n", "utf8");
+    git("add", "other.txt");
+    git("commit", "-m", "move target head");
+    const staleTarget = await humanClient.callTool("worktree_apply", {
+      job_id: wtJobId,
+      dry_run: false,
+      approval_token: tok2.approval_token,
+    });
+    assert.equal(staleTarget.isError, true);
+    assert.equal(staleTarget.structuredContent?.error?.code, "APPROVAL_STALE");
+
+    // Issue token #3 on clean target -> formal apply SUCCEEDS -> replay fails APPROVAL_INVALID
+    const tok3 = runHumanApprove();
+    const okApply = await humanClient.callTool("worktree_apply", {
+      job_id: wtJobId,
+      dry_run: false,
+      approval_token: tok3.approval_token,
+    });
+    assert.equal(okApply.isError, undefined, okApply.text);
+    assert.equal(okApply.json.applied, true);
+    assert.equal(fs.readFileSync(path.join(repo, "a.txt"), "utf8"), "hello-a\n");
+
+    const replayTok3 = await humanClient.callTool("worktree_apply", {
+      job_id: wtJobId,
+      dry_run: false,
+      approval_token: tok3.approval_token,
+    });
+    assert.equal(replayTok3.isError, true);
+    assert.equal(replayTok3.structuredContent?.error?.code, "APPROVAL_INVALID");
+
+    // Clean up delivered worktree
+    const cleanedWt = await client.callTool("worktree_cleanup", { job_id: wtJobId, force: false });
+    assert.equal(cleanedWt.isError, undefined, cleanedWt.text);
+    assert.equal(cleanedWt.json.cleaned, true);
+
+    // 18.5 P1-4 Board Terminal Default Convention (write-capable vs read-only)
+    assert.equal(isWriteCapableJob({ target: "codex_run", params: { sandbox: "read-only" } }), false);
+    assert.equal(isWriteCapableJob({ target: "codex_run", params: { sandbox: "workspace-write" } }), true);
+    assert.equal(isWriteCapableJob({ target: "codex_run", params: { sandbox: "danger-full-access" } }), true);
+    assert.equal(isWriteCapableJob({ target: "dsh_run", params: { permission_mode: "workspace-write" } }), true);
+    assert.equal(isWriteCapableJob({ target: "dsh_run", params: { sandbox: "read-only", permission_mode: "workspace-write" } }), false);
+    assert.equal(isWriteCapableJob({ target: "codex_run", params: {}, inheritedWorktreePath: "C:\\wt" }), true);
+
+    const postBoard = await client.callTool("board_post", {
+      title: "Suite 18 Board Policy",
+      content: "Check write vs read-only on_success defaults",
+      kind: "task",
+      to: "codex",
+    });
+    assert.equal(postBoard.isError, undefined, postBoard.text);
+    const boardId = postBoard.json.id;
+
+    // Write-capable job with on_success="mark_done" WITHOUT allow_write_mark_done -> REJECTED
+    const badWriteBoard = await client.callTool("job_submit", {
+      target: "codex_run",
+      params: { prompt: "noop", cwd: repo, sandbox: "workspace-write" },
+      board_item_id: boardId,
+      on_success: "mark_done",
+    });
+    assert.equal(badWriteBoard.isError, true);
+    assert.equal(badWriteBoard.structuredContent?.error?.code, "INVALID_ARGUMENTS");
+
+    // DSH permission_mode="workspace-write" with mark_done WITHOUT override -> REJECTED
+    const badDshBoard = await client.callTool("job_submit", {
+      target: "dsh_run",
+      params: { prompt: "noop", cwd: repo, permission_mode: "workspace-write" },
+      board_item_id: boardId,
+      on_success: "mark_done",
+    });
+    assert.equal(badDshBoard.isError, true);
+    assert.equal(badDshBoard.structuredContent?.error?.code, "INVALID_ARGUMENTS");
+
+    // Write-capable job with default on_success (omitted -> append_report) -> ALLOWED
+    const okWriteDefault = await client.callTool("job_submit", {
+      target: "codex_run",
+      params: { prompt: "write-default", cwd: repo, sandbox: "workspace-write" },
+      board_item_id: boardId,
+    });
+    assert.equal(okWriteDefault.isError, undefined, okWriteDefault.text);
+    await client.callTool("job_wait", { job_ids: [okWriteDefault.json.jobId], mode: "all", wait_sec: 20 });
+    const boardAfterWrite = await client.callTool("board_read", { id: boardId });
+    assert.notEqual(boardAfterWrite.json.status, "done", "Write job default MUST append_report, NOT mark_done!");
+
+    // Write-capable resume inheriting write sandbox with mark_done WITHOUT override -> REJECTED
+    const badResumeBoard = await client.callTool("job_resume", {
+      job_id: okWriteDefault.json.jobId,
+      prompt: "resume check",
+      async: true,
+      board_item_id: boardId,
+      on_success: "mark_done",
+    });
+    assert.equal(badResumeBoard.isError, true);
+    assert.equal(badResumeBoard.structuredContent?.error?.code, "INVALID_ARGUMENTS");
+
+    // Read-only job with on_success="mark_done" WITHOUT override -> ALLOWED & marks board done
+    const okReadMarkDone = await client.callTool("job_submit", {
+      target: "codex_run",
+      params: { prompt: "readonly review", cwd: repo, sandbox: "read-only" },
+      board_item_id: boardId,
+      on_success: "mark_done",
+    });
+    assert.equal(okReadMarkDone.isError, undefined, okReadMarkDone.text);
+    await client.callTool("job_wait", { job_ids: [okReadMarkDone.json.jobId], mode: "all", wait_sec: 20 });
+    const boardAfterRead = await client.callTool("board_read", { id: boardId });
+    assert.equal(boardAfterRead.json.status, "done", "Read-only job with mark_done MUST transition board to done!");
+
+    // Explicit allow_write_mark_done=true override -> ALLOWED
+    const okWriteOverride = await client.callTool("job_submit", {
+      target: "codex_run",
+      params: { prompt: "write override", cwd: repo, sandbox: "workspace-write" },
+      board_item_id: boardId,
+      on_success: "mark_done",
+      allow_write_mark_done: true,
+    });
+    assert.equal(okWriteOverride.isError, undefined, okWriteOverride.text);
+    await client.callTool("job_wait", { job_ids: [okWriteOverride.json.jobId], mode: "all", wait_sec: 20 });
+  } finally {
+    for (const c of clients) c.close();
+    llmServer.close();
+    closeAllDbs();
+    for (const k of Object.keys(process.env)) {
+      if (!(k in savedEnv)) delete process.env[k];
+    }
+    Object.assign(process.env, savedEnv);
+  }
+}
+
 async function main() {
   const tmpRoot = fs.mkdtempSync(
     path.join(fs.realpathSync.native(os.tmpdir()), "agent-bridge-v15-offline-")
@@ -1411,7 +1894,7 @@ async function main() {
   try {
     console.log("1. [AB-015 / v1.8.0] Testing Node engine, MCP connection state machine, tools, agent_list & protocol error codes...");
     const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
-    assert.match(pkg.version, /^1\.8\.\d+$/);
+    assert.equal(pkg.version, "1.9.0");
     assert.equal(pkg.engines.node, ">=24.0.0");
 
     const client = new McpTestClient({
@@ -3577,6 +4060,7 @@ process.exit(0);
           },
           board_item_id: taskId,
           on_success: "mark_done",
+          allow_write_mark_done: true,
           notify_board: false,
         });
         assert.ok(subJob.json?.jobId);
@@ -4118,7 +4602,9 @@ process.exit(0);
     await testJobGroups(tmpRoot);
     console.log("17. Testing v11 migration, serial delivery, integration proofs and worktree baselines...");
     await testWorktreeDelivery(tmpRoot);
-    console.log("\nALL 17 OFFLINE DETERMINISTIC SUITES PASSED!");
+    console.log("18. Testing v12 migration, compact summary, honest usage, Monitor groups, applyApproval tokens and board write policy...");
+    await testV19P1ObservationApprovalBoard(tmpRoot);
+    console.log("\nALL 18 OFFLINE DETERMINISTIC SUITES PASSED!");
   } finally {
     for (const { repo, wt } of cleanupWorktrees) {
       spawnSync("git", ["worktree", "remove", "--force", wt], {

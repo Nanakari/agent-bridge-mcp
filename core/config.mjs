@@ -27,6 +27,7 @@ export function validateBudget(budget) {
 const DEFAULT_CONFIG = Object.freeze({
   schemaVersion: "1.7",
   policy: {
+    applyApproval: "auto_after_verify",
     maxSandbox: "workspace-write",
     allowDangerous: false,
     allowedRoots: [],
@@ -63,6 +64,9 @@ function validateFileConfig(parsed) {
       errors.push("`policy` must be an object.");
     } else {
       const p = parsed.policy;
+      if (p.applyApproval !== undefined && !["auto_after_verify", "require_human"].includes(p.applyApproval)) {
+        errors.push("Invalid policy.applyApproval.");
+      }
       for (const key of Object.keys(BUDGET_FIELDS)) {
         if (p[key] === undefined) continue;
         const error = validateBudget({ [key]: p[key] });
@@ -169,6 +173,7 @@ export function loadBridgeConfig(customPath = null) {
         ...DEFAULT_CONFIG,
         policy: {
           ...DEFAULT_CONFIG.policy,
+          applyApproval: "require_human",
           maxSandbox: "read-only",
           allowDangerous: false,
         },

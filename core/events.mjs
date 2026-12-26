@@ -87,6 +87,7 @@ function normalizeCodex(e) {
         return [
           ev("file_change", `Files changed (${(it.changes || []).length})`, {
             status,
+            data: { paths: (it.changes || []).map(c => c.path) },
             text: (it.changes || []).map((c) => `${c.kind || "update"} ${c.path}`).join("\n"),
             itemId: it.id,
           }),

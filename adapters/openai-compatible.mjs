@@ -255,9 +255,9 @@ export async function runOpenAiCompatibleLlm(
           fullText = content.trim();
           if (data.usage && typeof data.usage === "object") {
             usage = {
-              inputTokens: Number(data.usage.prompt_tokens || 0),
-              outputTokens: Number(data.usage.completion_tokens || 0),
-              totalTokens: Number(data.usage.total_tokens || 0),
+              inputTokens: data.usage.prompt_tokens ?? null,
+              outputTokens: data.usage.completion_tokens ?? null,
+              totalTokens: data.usage.total_tokens ?? null,
             };
           }
           if (finishReason === "length" || finishReason === "content_filter") {

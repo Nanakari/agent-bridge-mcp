@@ -229,12 +229,7 @@ async function runDshHeadlessImpl(
     reason: null,
     textChunks: [],
     textBytes: 0,
-    usage: {
-      inputTokens: 0,
-      outputTokens: 0,
-      totalTokens: 0,
-      cacheReadTokens: 0,
-    },
+    usage: null,
   };
 
   const onStdoutLine = (rawLine) => {
@@ -271,11 +266,15 @@ async function runDshHeadlessImpl(
               : evt.text.slice(0, MAX_STDOUT_BYTES);
         }
         if (evt.reason) parsed.reason = evt.reason;
-      } else if (evt.type === "status" && evt.phase === "step_end" && evt.usage) {
-        parsed.usage.inputTokens += Number(evt.usage.inputTokens || 0);
-        parsed.usage.outputTokens += Number(evt.usage.outputTokens || 0);
-        parsed.usage.totalTokens += Number(evt.usage.totalTokens || 0);
-        parsed.usage.cacheReadTokens += Number(evt.usage.cacheReadTokens || 0);
+      } else if (evt.type === "status" && evt.phase === "step_end") {
+        // A per-step field missing anywhere cannot establish a job-wide total.
+        const totals = {};
+        for (const key of ["inputTokens", "outputTokens", "totalTokens", "cacheReadTokens"]) {
+          const value = evt.usage?.[key];
+          const prior = parsed.usage === null ? 0 : parsed.usage[key];
+          totals[key] = prior !== null && Number.isSafeInteger(value) && value >= 0 ? prior + value : null;
+        }
+        parsed.usage = totals;
       }
     } catch {}
   };

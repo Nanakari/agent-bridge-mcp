@@ -21,6 +21,7 @@ import {
   getWorktreesSummary,
   assertCallGuard,
 } from "./core/execution.mjs";
+import { monitorStats } from "./lib/job_observation.mjs";
 import { BUILTIN_ADAPTERS, getDefaultRegistry } from "./adapters/index.mjs";
 import {
   migrateLegacyJsonBoardToSqlite,
@@ -198,7 +199,7 @@ const CORE_TOOLS = [
   {
     name: "bridge_status",
     description:
-      "Inspect local Agent Bridge v1.8 health: SQLite WAL storage path, config metadata, log mode, caller identity, call-depth & sandbox policy, all registered Adapter probe results, and board/job/worktree summaries.",
+      "Inspect local Agent Bridge health: SQLite WAL storage path, config metadata, log mode, caller identity, call-depth & sandbox policy, all registered Adapter probe results, and board/job/worktree summaries.",
     annotations: { readOnlyHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",
@@ -256,6 +257,7 @@ const CORE_TOOLS = [
           description:
             "Optional existing Shared Board item ID to link with this job (automatically appends result/error comment on terminal state).",
         },
+        allow_write_mark_done: { type: "boolean", description: "Explicitly allow mark_done for a write-capable job. Defaults to false." },
         on_success: {
           type: "string",
           enum: ["append_report", "mark_done"],
@@ -317,6 +319,7 @@ const CORE_TOOLS = [
           type: "string",
           description: "Optional Board item ID to link (defaults to parent job's linked item if any).",
         },
+        allow_write_mark_done: { type: "boolean", description: "Explicitly allow mark_done for a write-capable resume. Defaults to false." },
         on_success: {
           type: "string",
           enum: ["append_report", "mark_done"],
@@ -543,6 +546,7 @@ const CORE_TOOLS = [
       properties: {
         job_id: { type: "string", description: "Job ID associated with the worktree." },
         worktree_path: { type: "string", description: "Absolute managed worktree path." },
+        approval_token: { type: "string", description: "One-time token from the human operator's local CLI, required for formal apply under require_human." },
         strategy: {
           type: "string",
           enum: ["auto", "merge", "patch"],
@@ -836,7 +840,7 @@ function getActiveTool(name) {
 }
 
 const SERVER_INSTRUCTIONS = [
-  `Local Agent Bridge v1.8 (SQLite WAL + plugin Adapter Registry + Wait-then-Promote + job_resume + Worktree delivery loop + Board linkage) exposing ${ASYNC_TARGETS.join(", ")}.`,
+  `Local Agent Bridge v${SERVER_VERSION} (SQLite WAL + plugin Adapter Registry + Wait-then-Promote + job_resume + Worktree delivery loop + Board linkage) exposing ${ASYNC_TARGETS.join(", ")}.`,
   "Discovery: call `agent_list` or `bridge_status` to inspect installed adapters, capabilities, and health.",
   "Wait-then-Promote & Live Visibility: all adapter calls run in detached workers with 15s heartbeats and JSONL event streaming. Direct calls wait up to ~110s (`wait_sec`), support `request_key` idempotency, and seamlessly promote to background returning `jobId` without killing the worker. Use `job_events(job_id, after_seq, byte_offset)` or `bridge_monitor` to inspect progress.",
   "Autonomous Recovery: call `job_resume(job_id, prompt)` to safely resume timed-out or completed sessions while automatically restoring adapter, managed worktree, sandbox, model, lineage, and linked board items.",
@@ -1043,6 +1047,7 @@ async function buildMonitorSnapshot({
     selectedJobId,
     switchedJob,
     jobs,
+    ...monitorStats(jobs),
     events,
     result,
     worktreeDiff,

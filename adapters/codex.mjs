@@ -389,10 +389,9 @@ async function runCodexExecImpl(
       ...(parsed.usage ? { usage: parsed.usage } : {}),
     };
     const resumable = !ephemeral && Boolean(meta.sessionId);
-    if (!meta.tokensUsed && parsed.usage) {
-      const total =
-        Number(parsed.usage.input_tokens || 0) + Number(parsed.usage.output_tokens || 0);
-      if (total > 0) meta.tokensUsed = total.toLocaleString("en-US");
+    if (!meta.tokensUsed && Number.isSafeInteger(parsed.usage?.input_tokens) &&
+        Number.isSafeInteger(parsed.usage?.output_tokens)) {
+      meta.tokensUsed = (parsed.usage.input_tokens + parsed.usage.output_tokens).toLocaleString("en-US");
     }
     const worktreeInfo = await finalizeWorktreeAfterRun(createdWorktree, ok, {
       preserveIfResumable: Boolean(res.timedOut && resumable),

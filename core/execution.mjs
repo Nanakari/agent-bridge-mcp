@@ -113,6 +113,7 @@ export function getSandboxPolicyInfo() {
   if (corruptConfig) {
     return {
       allowDangerous: false,
+      applyApproval: "require_human",
       maxSandbox: "read-only",
       invalidMaxSandboxConfig: true,
       corruptConfig: true,
@@ -122,6 +123,12 @@ export function getSandboxPolicyInfo() {
   }
 
   const validModes = new Set(["read-only", "workspace-write", "danger-full-access"]);
+  const rawEnvApproval = process.env.AGENT_BRIDGE_APPLY_APPROVAL;
+  const envApproval = rawEnvApproval !== undefined && rawEnvApproval.trim() !== ""
+    ? rawEnvApproval.trim()
+    : undefined;
+  const invalidApplyApproval = envApproval !== undefined &&
+    !["auto_after_verify", "require_human"].includes(envApproval);
   const rank = { "read-only": 0, "workspace-write": 1, "danger-full-access": 2 };
 
   // Policy intersection (FIX-01 / AB16-002): env var can tighten a file policy, NEVER silently widen it!
@@ -179,6 +186,9 @@ export function getSandboxPolicyInfo() {
 
   return {
     allowDangerous,
+    applyApproval: invalidApplyApproval || envApproval === "require_human" ||
+      cfg.policy.applyApproval === "require_human" ? "require_human" : "auto_after_verify",
+    invalidApplyApproval,
     maxSandbox,
     invalidMaxSandboxConfig,
     corruptConfig: false,
@@ -726,28 +736,30 @@ export async function runGitAsync(args, cwd, { timeoutSec = 20, signal = null } 
   });
 }
 
-export async function inspectGitSummary(cwd, signal = null) {
-  const statusRes = await runGitAsync(["status", "--porcelain"], cwd, { signal });
-  if (statusRes.exitCode !== 0 || statusRes.timedOut || statusRes.cancelled) {
+export async function inspectGitSummary(cwd, signal = null, baseCommit = null) {
+  const statusRes = await runGitAsync(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd, { signal });
+  if (statusRes.exitCode !== 0 || statusRes.timedOut || statusRes.cancelled || statusRes.stdoutOverflow) {
     return null;
   }
-  const staged = [];
-  const unstaged = [];
-  const untracked = [];
-  const uniqueFiles = new Set();
-  for (const rawLine of (statusRes.stdout || "").split(/\r?\n/)) {
-    const line = rawLine.trimEnd();
-    if (!line || line.length < 4) continue;
-    const x = line[0];
-    const y = line[1];
-    const file = line.slice(3);
-    uniqueFiles.add(file);
-    if (x === "?" && y === "?") {
-      untracked.push(file);
-    } else {
-      if (x !== " " && x !== "?") staged.push(`${x} ${file}`);
-      if (y !== " " && y !== "?") unstaged.push(`${y} ${file}`);
+  const staged = [], unstaged = [], untracked = [];
+  const uniqueFiles = new Set(), stagedPaths = new Set();
+  const entries = parsePorcelainZ(statusRes.stdout, cwd);
+  for (const { code, relPath } of entries) {
+    uniqueFiles.add(relPath);
+    if (code === "??") untracked.push(relPath);
+    else {
+      if (code[0] !== " ") {
+        staged.push(`${code[0]} ${relPath}`);
+        stagedPaths.add(relPath);
+      }
+      if (code[1] !== " ") unstaged.push(`${code[1]} ${relPath}`);
     }
+  }
+  const stagedWorktreeDivergence = entries.some(e => e.code[1] !== " " && stagedPaths.has(e.relPath));
+  if (baseCommit) {
+    const committed = await runGitAsync(["diff", "--name-only", "-z", baseCommit, "HEAD"], cwd, { signal });
+    if (committed.exitCode !== 0 || committed.stdoutOverflow || committed.timedOut || committed.cancelled) return null;
+    for (const file of committed.stdout.split("\0")) if (file) uniqueFiles.add(file);
   }
   const diffStatRes = await runGitAsync(["diff", "HEAD", "--stat"], cwd, { signal });
   const branchRes = await runGitAsync(["rev-parse", "--abbrev-ref", "HEAD"], cwd, { signal });
@@ -761,6 +773,7 @@ export async function inspectGitSummary(cwd, signal = null) {
     untracked: untracked.slice(0, 50),
     changedFiles: changedFiles.slice(0, 50),
     changedFileCount: uniqueFiles.size,
+    stagedWorktreeDivergence,
     diffStat: diffStatRes.exitCode === 0 ? (diffStatRes.stdout || "").trim() : "",
   };
 }
@@ -1038,7 +1051,7 @@ async function finalizeWorktreeState(createdWorktree, ok, { preserveIfResumable,
       preserved: true,
       cleanupRequired: true,
       cleanupReason: "termination_unconfirmed",
-      ...((await inspectGitSummary(createdWorktree.path)) || {}),
+      ...((await inspectGitSummary(createdWorktree.path, null, createdWorktree.baseCommit)) || {}),
     };
   }
   if (!ok && preserveIfResumable) {
@@ -1052,7 +1065,7 @@ async function finalizeWorktreeState(createdWorktree, ok, { preserveIfResumable,
       sharedGitCommonDir: true,
       preserved: true,
       cleanupReason: "resumable_timeout_preserved",
-      ...((await inspectGitSummary(createdWorktree.path)) || {}),
+      ...((await inspectGitSummary(createdWorktree.path, null, createdWorktree.baseCommit)) || {}),
     };
   }
   if (!ok) {
@@ -1068,7 +1081,7 @@ async function finalizeWorktreeState(createdWorktree, ok, { preserveIfResumable,
           preserved: Boolean(cleanup.preserved),
           cleanupRequired: Boolean(cleanup.cleanupRequired),
           cleanupReason: cleanup.reason,
-          ...(cleanup.summary || (await inspectGitSummary(createdWorktree.path)) || {}),
+          ...(cleanup.summary || (await inspectGitSummary(createdWorktree.path, null, createdWorktree.baseCommit)) || {}),
         };
   }
   updateWorktreeRecordStatus(createdWorktree.path, "preserved");
@@ -1078,7 +1091,7 @@ async function finalizeWorktreeState(createdWorktree, ok, { preserveIfResumable,
     repoRoot: createdWorktree.repoRoot,
     baseCommit: createdWorktree.baseCommit,
     sharedGitCommonDir: true,
-    ...((await inspectGitSummary(createdWorktree.path)) || {}),
+    ...((await inspectGitSummary(createdWorktree.path, null, createdWorktree.baseCommit)) || {}),
   };
 }
 

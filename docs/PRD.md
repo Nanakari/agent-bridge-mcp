@@ -1,12 +1,12 @@
 # Agent Bridge MCP 产品需求文档（PRD）
 
-- **文档版本**：v1.8.0 现状基线 + v1.9 并行协作已定稿需求
-- **对应代码基线**：`agent-bridge-mcp` `main` (`v1.8.0`, SQLite Schema v9)
+- **文档版本**：v1.9.0 已落地基线 + v1.x 后续演进规划
+- **对应代码基线**：`agent-bridge-mcp` `main` (`v1.9.0`, SQLite Schema v12)
 - **目标受众与定位**：个人主力高频多智能体协作工具 + 顺带开源分享（以真实多 Agent 并行工作流为核心，兼顾外部开发者易上手）
 - **状态标记约定**：
-  - `Implemented`：已在 `v1.8.0` 实现并纳入离线测试门禁
-  - `Partial`：已有基础能力，但闭环、体验或契约尚有缺口（在 `v1.9` 补齐）
-  - `Proposed`：已确认纳入 `v1.9` / `v1.x` 演进规划，尚未实现
+  - `Implemented`：已在 `v1.9.0` 实现并纳入离线测试门禁
+  - `Partial`：已有基础能力，但闭环、体验或契约尚有缺口（在 `v1.x` 后续补齐）
+  - `Proposed`：已确认纳入 `v1.x` 后续演进规划，尚未实现
   - `Deferred`：暂缓观察项（`v1.9` 不做，按后续真实使用痛点再决定是否引入）
   - `Non-goal`：明确不在当前产品边界内，避免范围蔓延
 
@@ -135,7 +135,7 @@
 - **验收标准**：客户端断连或发送 `notifications/cancelled` 仅解除前台等待，绝不误杀后台 Worker。
 
 ### FR-03：等待汇聚、取消与会话恢复
-- **状态**：取消与恢复 `Implemented`；多任务汇聚等待 `job_wait` 为 `Proposed`（v1.9 P0）
+- **状态**：`Implemented`（取消、恢复与 `job_wait` 全部落地于 `v1.9.0`）
 - **适用角色**：Orchestrator Agent、Human Operator
 - **行为契约**：
   - **显式取消（`job_cancel`）**：跨进程取消路径实时核验进程 PID 身份匹配后发送终止信号；退出未确认时标记 `cancel_failed`，通过活跃任务表与部分唯一索引持续占用并发配额、阻止同会话重入并阻止受管 Worktree 清理。注意：`job_cancel` 返回结构中的 `status: "cancel_failed"` **不会**自动触发 MCP `isError: true`，调用者必须检查返回体中的 `status`（`TERMINATION_UNCONFIRMED` 见于错误规则与 Worker 失败记录）。
@@ -144,7 +144,7 @@
 - **验收标准**：4 路并行任务在窗口内完成时，主控仅需 1 次等待调用即可拿到汇总终态；等待集合边界清晰且不会饿死 `job_cancel` / `job_status`。
 
 ### FR-04：会话互斥与任务关联模型
-- **状态**：单会话互斥与续聊链 `Implemented`；轻量级 `Job Group`（`group_id`）为 `Proposed`（v1.9 P0）
+- **状态**：`Implemented`（单会话互斥、续聊链与轻量级 `Job Group (group_id)` 全部落地于 `v1.9.0`）
 - **适用角色**：Orchestrator Agent、Human Operator
 - **行为契约**：
   - 同一外部会话（`adapter:sessionId`）通过 SQLite 活跃任务部分唯一索引 `idx_jobs_active_session` + 跨进程 Fencing 租约（单调 `generation` + 不可逆 `leaseLost`）严格串行化，拒绝并发写入与执行中切换 Session ID。
@@ -153,7 +153,7 @@
 - **验收标准**：并发操作同一 `sessionId` 必有一方收到 `SESSION_ALREADY_ACTIVE`；续聊链与并行任务组语义不混淆。
 
 ### FR-05：隔离工作区与代码基线管理
-- **状态**：隔离创建与状态管理 `Implemented`；基线脏态告警为 `Proposed`（v1.9 P0）；显式 opt-in 带入未提交改动为 `Proposed`（v1.x 后续）
+- **状态**：隔离创建、状态管理与基线脏态告警 `Implemented`（`v1.9.0`）；显式 opt-in 带入未提交改动为 `Proposed`（v1.x 后续）
 - **适用角色**：Orchestrator Agent、Human Operator
 - **行为契约**：
   - 在 `sandbox="workspace-write"` 下支持 `worktree: true` 派生受管 Git Worktree；所有路径操作经 `authorizeManagedWorktree` 统一鉴权，交付/清理等操作经 `operation_token` 互斥锁定。
@@ -162,7 +162,7 @@
 - **验收标准**：受管 Worktree 不会因直接传 `cwd` 绕过操作互斥锁；主仓库存在未提交改动时主控可立即收到明确文件清单警告。
 
 ### FR-06：成果验证、策略分级审批与安全交付闭环
-- **状态**：单 Worktree 交付 `Implemented`（其中 apply 前同一文件存在暂存区与工作区分歧时的完整交付证明为 `Partial`，纳入 `v1.9` 修复）；多 Worktree 连续集成交付与策略分级审批配置为 `Proposed`（v1.9）；Monitor 完整跨请求审批快照绑定为 `Proposed`（v1.x 后续）
+- **状态**：单/多 Worktree 连续集成交付、暂存区分歧保护与策略分级审批（含本机 CLI 快照绑定一次性令牌）`Implemented`（`v1.9.0`）；Monitor UI 跨请求审批交互按钮为 `Proposed`（v1.x 后续）
 - **适用角色**：Orchestrator Agent、Human Operator
 - **行为契约**：
   - **语义分离**：区分 `Execution`（执行退出）、`Verification`（测试/检查验证）、`Delivery`（合入目标仓库）、`Acceptance`（业务验收），不将进程退出码为 0 等同于任务验收通过。
@@ -172,7 +172,7 @@
 - **验收标准**：默认清理绝不静默丢失可识别未交付改动；多 Worktree 并行编码后有清晰无阻塞的集成闭环。
 
 ### FR-07：共享看板并发协作
-- **状态**：`Partial`（并发乐观锁、原子认领与 `append_report` 默认值已 `Implemented`；按有效写入权限区分任务性质与显式覆盖回归为 `Proposed` v1.9 P1）
+- **状态**：`Implemented`（并发乐观锁、原子认领与按有效写入权限区分任务性质的 `append_report` / `allow_write_mark_done` 约定均已落地于 `v1.9.0`）
 - **适用角色**：Orchestrator Agent、Human Operator
 - **行为契约**：
   - 支持 `board_post` / `board_read` / `board_list` / `board_update` / `board_archive`。
@@ -182,7 +182,7 @@
 - **验收标准**：多 Agent 并发认领与更新不产生丢写或旧状态覆盖；编码类子任务不会仅因进程退出 0 而误将业务看板标为已完成。
 
 ### FR-08：实时过程观测、紧凑摘要与关键处置台
-- **状态**：事件流与基础 Monitor `Implemented`；紧凑结果摘要与 Monitor 分组/用量汇总为 `Proposed`（v1.9 P1）；Monitor 处置动作为 `Proposed`（v1.x 后续）；多维过滤与现场恢复聚合视图为 `Deferred`
+- **状态**：事件流、紧凑结果摘要、诚实用量观测与 Monitor 按 `group_id` 分组折叠 `Implemented`（`v1.9.0`）；Monitor UI 审批/打回处置按钮为 `Proposed`（v1.x 后续）；多维过滤与现场恢复聚合视图为 `Deferred`
 - **适用角色**：Human Operator、Orchestrator Agent
 - **行为契约**：
   - 流式 CLI Adapter 将思考、命令、工具调用、文件变更、用量脱敏写入 JSONL 事件流（`openai-compatible` 为 `streaming=false`，不承诺过程流）。
@@ -192,7 +192,7 @@
 - **验收标准**：主控在无需读取完整长输出的前提下即可判断并行子任务的变更规模与下一步动作；人类在面板中能按任务组一眼看清进度与总耗时/Token。
 
 ### FR-09：预算护栏与诚实用量观测
-- **状态**：单任务超时/并发/深度 `Implemented`；防跑飞硬护栏与诚实用量观测为 `Proposed`（v1.9 P0/P1）；美元账单计费为 `Non-goal`
+- **状态**：单任务超时/并发/深度、四项执行预算硬护栏与诚实用量观测 `Implemented`（`v1.9.0`）；美元账单计费为 `Non-goal`
 - **适用角色**：Human Operator、Orchestrator Agent
 - **行为契约**：
   - **四项执行硬护栏（`Proposed`, v1.9 P0）**：

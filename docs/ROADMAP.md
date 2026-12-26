@@ -1,7 +1,7 @@
 # Agent Bridge MCP 演进路线图（Roadmap: v1.8 → v1.9 → v2.0）
 
-- **当前基线**：`v1.8.0`（`35cf1f8`）已完成可靠执行运行时、单会话续聊、单 Worktree 交付闭环、看板并发协作与 15 套离线测试门禁。
-- **下一阶段核心目标**：停止以“新增工具数量”衡量进步，聚焦**缩短「并行任务全部结束」到「成果安全交付」的距离**，让主控 Agent 在不背熟二十多个底层工具的前提下，可靠完成并行委派、等待、恢复、集成与交付。
+- **当前基线**：`v1.9.0` 已完整落地全部 5 项 P0 与 4 项 P1（SQLite Schema v12，18 套离线测试门禁），打通并行提交 → 归组等待 → 硬预算防跑飞 → 基线透明 → 多成果集成交付 → 策略分级审批与诚实用量观测闭环。
+- **后续演进重心**：在 `v1.x` 后续版本中按需补全 Monitor UI 关键处置按钮与隐私增强，并基于真实使用数据决定 `v2.0` 是否收敛接口。
 
 ---
 
@@ -16,13 +16,13 @@
 
 ---
 
-## 2. v1.9：`Reliable Parallel Collaboration`（已确认定稿范围）
+## 2. v1.9.0：`Reliable Parallel Collaboration`（全部 `Implemented`）
 
-> **最小高价值发布切分**：`v1.9.0` 优先交付下方 **5 项 P0**（打通“并行提交 → 归组等待 → 硬预算防跑飞 → 基线透明 → 多成果集成交付”核心闭环）；`v1.9.x` 交付 **4 项 P1** 体验与观测增强。
+> 全部 **5 项 P0** 与 **4 项 P1** 已于 `v1.9.0` 完整实现并通过 Suite 16 / 17 / 18 离线测试门禁（共 18 套离线测试）。
 
-### 2.1 P0 核心需求（必须优先落地）
+### 2.1 P0 核心需求（已全部 `Implemented`）
 
-#### P0-1：多任务汇聚等待原语 `job_wait`（`Proposed`）
+#### P0-1：多任务汇聚等待原语 `job_wait`（`Implemented`）
 - **解决痛点**：目前 Fan-out 提交多个并行任务后，主控 Agent 只能反复轮询 `job_status` / `job_list`，白白消耗推理轮次和 Token。等待属于运行时职责，如何利用结果属于编排层职责。
 - **确定最小接口**（`job_ids` 与 `group_id` **必须且只能二选一**）：
   ```json
@@ -57,7 +57,7 @@
   6. **总准入层槽位保护**：当前 `server.mjs` 在 `tools/call` 总入口即限制每进程 `MAX_CONCURRENT_SYNC_CALLS = 16`；必须在总准入层为控制类请求（`job_cancel` / `job_status` / `bridge_status` 等）预留独立容量并明确 `job_wait` 过载行为，不能只在工具函数内部限流。
 - **克制不做**：DAG 调度器、条件表达式语言、自动重试编排、`first_success` 自动杀其他任务。
 
-#### P0-2：轻量级 `Job Group`（`group_id`）（`Proposed`）
+#### P0-2：轻量级 `Job Group`（`group_id`）（`Implemented`）
 - **解决痛点**：现有 `rootJobId` 只表达单条续聊链，无法把一次 Fan-out 并发出来的多个独立子 Job 归为同一任务组。
 - **冻结语义（后端基础归 P0，Monitor UI 折叠归 P1-2）**：
   1. **组身份与作用域**：支持显式传入或由调用端显式申请生成 `group_id`（默认不按时间或仓库自动猜测归组），明确单机唯一性及是否允许跨调用者归入同一组。
@@ -66,7 +66,7 @@
   4. **按组查询与批量取消**：支持按精确 `group_id` 查询（不提前引入已 `Deferred` 的多维过滤器）、配合 `job_wait` 等待、汇总预算与批量取消（批量取消基于调用时成员快照，逐任务返回取消状态与部分失败详情，不阻止明确报告并发新提交）。
   5. **设计红线**：只做关联与汇聚，不做 DAG 调度；不与 `boardItemId`、`sessionId`、`rootJobId` 强行合并。
 
-#### P0-3：防跑飞执行硬护栏（`Proposed`）
+#### P0-3：防跑飞执行硬护栏（`Implemented`）
 - **解决痛点**：`job_resume` 具备超时阶梯放宽机制，并行任务叠加自动续聊容易演变为失控的长耗时与 Token 消耗。
 - **四项硬护栏计量规则（默认值待本地真实数据校准，但计量与执行语义先行冻结）**：
 
@@ -83,7 +83,7 @@
   - **防绕过一致生效**：直接传 `session_id` 续聊、从历史祖先 Job 重复 resume、Monitor 界面续聊均走同一套预算校验与计数。
   - **克制不做**：美元价格表与跨供应商账单核算。
 
-#### P0-4：多 Worktree 连续集成交付方案与暂存区保护补齐（`Proposed`，两者结合）
+#### P0-4：多 Worktree 连续集成交付方案与暂存区保护补齐（`Implemented`，两者结合）
 - **解决痛点**：两个并行 Worktree 产出未提交修改时，第一份 `patch` 会使目标仓库变脏从而阻断第二份；同时补齐 `v1.8.0` 中“apply 前同一文件同时存在暂存区与工作区分歧”的交付证明缺口。
 - **铁律**：**绝不为了支持批量交付而放宽主仓库干净检查。**
 - **两条确定路径（两者结合）**：
@@ -94,7 +94,7 @@
   - **交付与清理证明**：集成到临时集成区**不计为**已交付主仓库；联合验证失败时保留所有源 Worktree 成果；仅在最终成功交付回主仓库后才为各源 Worktree 写入可清理证明；单份及多份失败补偿均为尽力恢复，不无条件承诺跨 Git/FS 的整批原子回滚。
   - **补齐暂存区分歧证明（修复 `v1.8.0` `Partial` 缺口）**：在 `apply` / `cleanup` 前明确检测并拒绝存在未被交付的索引/工作区分歧，或提供独立的已交付内容证明。
 
-#### P0-5：Worktree 代码基线与脏态警告（`Proposed`）
+#### P0-5：Worktree 代码基线与脏态警告（`Implemented`）
 - **解决痛点**：Worktree 从 Git `HEAD` 派生，主仓库未提交的接口定义或草稿默认不会进入 Worktree，易导致子 Agent 基于旧代码开发产生返工。
 - **确定契约与返回时机**：
   - 默认仍从干净 `HEAD` 创建 Worktree，绝不默认隐式拷贝主仓库未提交文件。
@@ -104,14 +104,14 @@
 
 ---
 
-### 2.2 P1 体验与协作增强（v1.9.x，已确认范围）
+### 2.2 P1 体验与协作增强（已全部 `Implemented`）
 
-| 编号 | 需求项 | 核心价值 | 冻结边界与约束 |
+| 编号 | 需求项 | 状态 | 核心价值与已落地边界 |
 |---|---|---|---|
-| **P1-1** | **紧凑结果摘要契约（`Result Summary Contract`）** | 让主控不拉取数万字符原文也能先做决策（返回 `executionStatus`、变更文件数、客观观察事实、验证状态、交付状态与 `nextAction`） | 验证与交付状态允许 `unknown`；Agent 自述测试通过不得自动升级为 Bridge 已验证；保留现有 `job_result` 分页接口；**不默认二次调 LLM 生成摘要** |
-| **P1-2** | **诚实用量观测 + Monitor 按组聚合** | 按 `rootJobId` 与 `group_id` 汇总耗时、失败/恢复次数与 Token，并在 `bridge_monitor` 提供按 `group_id` 分组折叠与汇总展示 | 显式标注来源 `reported / estimated / unknown`；部分缺失时区分已知小计与未知任务数；避免事件流与最终 usage 重复累计；修正 `openai-compatible.mjs` 把缺失字段强转为 `0` 的采集问题 |
-| **P1-3** | **策略分级合入审批配置** | 默认保持主控在**验证通过后允许合入**、高危动作须人工确认；支持通过策略配置切为“所有正式 `worktree_apply` 均须人工批准”模式 | `dry_run=true` 不触发正式合入审批；明确可信人工授权来源（绝不信模型传 `approved: true`）、作用域、一次性消费与写入前重验（若授权跨请求完成，须同步绑定快照与目标 HEAD） |
-| **P1-4** | **看板终态默认约定校准（`Partial`）** | 基于 `v1.8.0` 已有的 `append_report` 默认值，按实际有效写入权限校准写入类与只读类的默认行为、显式 `mark_done` 覆盖规则与回归测试 | 写入类判定覆盖 `workspace-write`、`danger-full-access`、DSH `permission_mode` 与继承 Worktree 的续聊任务；分离 `Execution / Verification / Delivery / Acceptance` 四层语义 |
+| **P1-1** | **紧凑结果摘要契约（`Result Summary Contract`）** | `Implemented` | `job_status` / `job_wait` / Monitor 返回 `summary`（`executionStatus`、`changedFiles`、`verification`、`delivery`、`warnings`、`nextAction`），验证诚实保持 `unknown`，不二次调 LLM |
+| **P1-2** | **诚实用量观测 + Monitor 按组聚合** | `Implemented` | 修正采集层假零，`lib/job_observation.mjs` 按 `rootJobId` / `group_id` 聚合 `reported / estimated / unknown` 与已知小计/未知数；Monitor 侧边栏支持按 `group_id` 分组折叠与汇总展示 |
+| **P1-3** | **策略分级合入审批配置** | `Implemented` | 新增 `policy.applyApproval`（`auto_after_verify \| require_human`）与 `AGENT_BRIDGE_APPLY_APPROVAL` 最严格交集；`require_human` 下仅放行 `dry_run=true`，正式 `apply` 须本机 CLI `agent-bridge worktree approve` 签发快照绑定一次性令牌（漂移即作废报 `APPROVAL_STALE`） |
+| **P1-4** | **看板终态默认约定校准** | `Implemented` | `isWriteCapableJob` 按有效写入权限判定，`on_success="mark_done"` 对写入类任务默认拒绝，须显式传 `allow_write_mark_done=true`；只读任务自由可用 `mark_done` |
 
 ---
 

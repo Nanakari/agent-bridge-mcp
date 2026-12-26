@@ -1,6 +1,6 @@
 # Agent Bridge MCP 系统架构文档（Architecture）
 
-- **对应基线**：`v1.8.0` + v1.9 第二阶段（P0-1 至 P0-5，SQLite Schema v11）
+- **对应基线**：`v1.9.0`（SQLite Schema v12）
 - **配套文档**：[PRD.md](./PRD.md) · [THREAT_MODEL.md](./THREAT_MODEL.md) · [ROADMAP.md](./ROADMAP.md) · [REFERENCE.md](./REFERENCE.md)
 
 ---
@@ -35,7 +35,7 @@ flowchart TD
     end
 
     subgraph Store["Local Persistent State"]
-        DB["SQLite WAL Schema v11 (lib/db.mjs)"]
+        DB["SQLite WAL Schema v12 (lib/db.mjs)"]
         Art["Artifacts: payloads / results / events.jsonl / logs"]
     end
 
@@ -69,7 +69,8 @@ flowchart TD
 
 | 模块 / 存储 | 状态所有权 | 允许写入者 | 崩溃后恢复责任 |
 |---|---|---|---|
-| `job_groups` 表 | 组标识、创建者、创建时间、首启动毫秒时间戳与持久化预算 | `lib/job_budget.mjs` 在提交及认领事务内维护，同库调用者共享 |
+| `job_groups` 表 | 组标识、创建者、创建时间、首启动毫秒时间戳与持久化预算 | `lib/job_budget.mjs` 在提交及认领事务内维护，同库调用者共享 | 组内限额与首启动时间单调持久化，对账仅补结算作业时长 |
+| `worktree_approvals` 表 | 本机人工 CLI 签发的一次性合入审批令牌哈希、源快照摘要、目标 HEAD 与消费状态 | `lib/worktrees.mjs`（CLI `agent-bridge worktree approve` 签发，`worktree_apply` 校验/消费） | 过期或检测到源/目标漂移即标记 `consumed_at` 永久作废，不可复活 |
 | `jobs` 表 | 作业全生命周期、谱系、心跳、Outbox 终态事件 | `server.mjs`（提交/取消/对账）、`job_worker.mjs`（运行/心跳/终态） | 下一次 `server.mjs` 启动或读取时经 `reconcileAllStaleActiveJobs` 核验 PID 身份并收敛 |
 | `session_locks` / `session_generations` | 外部会话跨进程排他租约与单调世代号 | `withCrossProcessSessionLock`（Worker 内） | 租约到期（35s）或持有者失活后由新世代抢占，旧持有者因 `leaseLost` 不可逆中止 |
 | `worktrees` 表 | 受管工作区元信息、交付快照摘要与互斥操作令牌 | `core/execution.mjs`、`lib/worktrees.mjs`、`lib/jobs.mjs`、`lib/job_worker.mjs` | 过期或孤儿操作锁经活跃作业核验后回收；异常目录标记 `cleanup_required` |

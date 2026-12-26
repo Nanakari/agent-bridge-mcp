@@ -39,6 +39,8 @@ function toSafeFileUri(absPath) {
 
 const state = {
   jobs: [],
+  groups: new Map(),
+  collapsed: new Set(),
   selectedJobId: null,
   manualSelection: false,
   filter: "all",
@@ -104,7 +106,7 @@ function reconcileTabForSelection() {
   }
 }
 
-const app = new App({ name: "Agent Bridge Monitor", version: "1.8.0" }, {});
+const app = new App({ name: "Agent Bridge Monitor", version: "1.9.0" }, {});
 
 function esc(s) {
   return String(s ?? "")
@@ -129,18 +131,79 @@ function fmtClock(iso) {
   return d.toTimeString().slice(0, 8);
 }
 
-function fmtTokens(usage, tokensUsed) {
-  if (usage && typeof usage === "object") {
-    const inp = usage.input_tokens ?? usage.inputTokens ?? usage.prompt_tokens;
-    const out = usage.output_tokens ?? usage.outputTokens ?? usage.completion_tokens;
-    const tot = usage.total_tokens ?? usage.totalTokens;
-    if (inp !== undefined || out !== undefined) {
-      return `in ${Number(inp || 0).toLocaleString()} / out ${Number(out || 0).toLocaleString()}`;
-    }
-    if (tot !== undefined) return `${Number(tot).toLocaleString()} tok`;
+function fmtTokens(usage) {
+  const n = (value) => (value == null ? "未知" : value.toLocaleString());
+  if (!usage || usage.source === "unknown") return "Token 未知";
+  const { inputTokens, outputTokens, totalTokens } = usage;
+  const parts = [];
+  if (totalTokens != null) parts.push(`${n(totalTokens)} tok`);
+  if (inputTokens != null || outputTokens != null) parts.push(`入 ${n(inputTokens)} / 出 ${n(outputTokens)}`);
+  return parts.join(" · ") || "Token 未知";
+}
+
+function groupLine(group) {
+  const { usage, jobCount, activeCount, completedCount, cumulativeMs, wallClockMs } = group;
+  return `${jobCount} 项 · ${activeCount} 活跃 · ${completedCount} 终态 · 墙钟 ${fmtDuration(wallClockMs)} · 累计 ${fmtDuration(cumulativeMs)} · 已知用量 ${fmtTokens(usage.knownTotals)} · 实报 ${usage.reportedJobCount} / 估算 ${usage.estimatedJobCount} / 未知 ${usage.unknownJobCount}`;
+}
+
+function jobCard(j, selected) {
+  const isSel = selected && selected.jobId === j.jobId;
+  const stepPreview =
+    j.progress?.lastEventTitle ||
+    (j.status === "succeeded"
+      ? `输出 ${Number(j.totalChars || 0).toLocaleString()} 字符`
+      : statusLabel(j.status));
+  return `
+    <button class="job-card ${isSel ? "selected" : ""}" data-select-job="${esc(j.jobId)}">
+      <div class="job-card-top">
+        <span class="job-target">
+          <span class="dot dot-${esc(j.status)}"></span>
+          <span>${esc(j.target)}</span>
+        </span>
+        <span class="badge">${esc(fmtDuration(j.elapsedMs))}</span>
+      </div>
+      <div class="job-meta-row">
+        <span>${esc(j.meta?.model || j.paramsSummary?.model || j.origin || "")}</span>
+        <span>${Number(j.eventCount || 0) ? `${Number(j.eventCount || 0)} 步` : statusLabel(j.status)}</span>
+      </div>
+      <div class="job-step-preview" title="${esc(stepPreview)}">${esc(stepPreview)}</div>
+    </button>
+  `;
+}
+
+function renderGroups(jobs, selected) {
+  const sections = new Map();
+  for (const job of jobs) {
+    const id = job.groupId || "";
+    if (!sections.has(id)) sections.set(id, []);
+    sections.get(id).push(job);
   }
-  if (tokensUsed) return `${tokensUsed} tok`;
-  return null;
+  return [...sections].map(([id, members]) => {
+    const group = state.groups.get(id);
+    const open = !state.collapsed.has(id);
+    return `<section class="job-group">
+      <button class="group-toggle" data-group="${esc(id)}" aria-expanded="${open}">
+        <strong>${open ? "▾" : "▸"} ${esc(id || "未分组")}</strong>
+        <span>${group ? esc(groupLine(group)) : `${members.length} 项`}</span>
+      </button>
+      ${open ? members.map(j => jobCard(j, selected)).join("") : ""}
+    </section>`;
+  }).join("");
+}
+
+function renderSummary(job) {
+  const group = state.groups.get(job.groupId);
+  const summary = job.summary;
+  const budget = group?.budget;
+  const limit = budget?.maxGroupWallClockSec ? ` · 限额 ${budget.maxGroupJobs} 项 / 墙钟 ${budget.maxGroupWallClockSec}s / 累计 ${budget.maxCumulativeExecutionSec}s` : "";
+  const warnings = new Set(summary?.warnings || []);
+  if (job.baseline?.warning) warnings.add(job.baseline.warning);
+  return `<div class="job-summary">
+    ${group ? `<div><b>${esc(group.groupId)}</b> · ${esc(groupLine(group) + limit)}</div>` : ""}
+    ${summary ? `<div>变更文件 ${summary.changedFiles ?? "未知"} · 验证 ${esc(summary.verification.status)} · 交付 ${esc(summary.delivery.status)} · 下一步 ${esc(summary.nextAction)}</div>` : ""}
+    ${job.baseline ? `<div>基线 ${esc(job.baseline.baseCommit?.slice(0, 10) || "未知")} · 主仓库 ${job.baseline.targetDirty === true ? "有未提交改动" : job.baseline.targetDirty === false ? "干净" : "未知"}</div>` : ""}
+    ${[...warnings].map(w => `<div class="summary-warning">⚠ ${esc(w)}</div>`).join("")}
+  </div>`;
 }
 
 function statusLabel(status) {
@@ -220,6 +283,7 @@ function applySnapshot(snap) {
       lruSet(state.lastStatusByJob, j.jobId, j.status, MAX_CACHED_JOBS * 2);
     }
     state.jobs = snap.jobs;
+    state.groups = new Map((snap.groups || []).map(group => [group.groupId, group]));
     if (!state.selectedJobId || !state.jobs.some((j) => j.jobId === state.selectedJobId)) {
       const preferred =
         (snap.selectedJobId && state.jobs.find((j) => j.jobId === snap.selectedJobId)) ||
@@ -748,32 +812,7 @@ function render() {
         ${
           visibleJobs.length === 0
             ? `<div class="empty">暂无任务</div>`
-            : visibleJobs
-                .map((j) => {
-                  const isSel = selected && selected.jobId === j.jobId;
-                  const stepPreview =
-                    j.progress?.lastEventTitle ||
-                    (j.status === "succeeded"
-                      ? `输出 ${Number(j.totalChars || 0).toLocaleString()} 字符`
-                      : statusLabel(j.status));
-                  return `
-                    <button class="job-card ${isSel ? "selected" : ""}" data-select-job="${esc(j.jobId)}">
-                      <div class="job-card-top">
-                        <span class="job-target">
-                          <span class="dot dot-${esc(j.status)}"></span>
-                          <span>${esc(j.target)}</span>
-                        </span>
-                        <span class="badge">${esc(fmtDuration(j.elapsedMs))}</span>
-                      </div>
-                      <div class="job-meta-row">
-                        <span>${esc(j.meta?.model || j.paramsSummary?.model || j.origin || "")}</span>
-                        <span>${Number(j.eventCount || 0) ? `${Number(j.eventCount || 0)} 步` : statusLabel(j.status)}</span>
-                      </div>
-                      <div class="job-step-preview" title="${esc(stepPreview)}">${esc(stepPreview)}</div>
-                    </button>
-                  `;
-                })
-                .join("")
+            : renderGroups(visibleJobs, selected)
         }
       </div>
     </aside>
@@ -781,7 +820,10 @@ function render() {
 
   let mainHtml = `<main class="main"><div class="empty">在左侧选择一个任务，或调用 codex_run / dsh_run / agy_run 开始协同开发。</div></main>`;
   if (selected) {
-    const tokens = fmtTokens(selected.meta?.usage || selected.progress?.usage, selected.meta?.tokensUsed);
+    const usageSource = selected.usage?.source || "unknown";
+    const tokens = usageSource === "unknown"
+      ? "Token 未知 (unknown)"
+      : `${fmtTokens(selected.usage)} · ${usageSource}`;
     const isRunning = ACTIVE_STATUSES.has(selected.status);
     mainHtml = `
       <main class="main">
@@ -820,6 +862,7 @@ function render() {
             ${tokens ? `<span class="chip">${esc(tokens)}</span>` : ""}
             ${selected.sessionId ? `<span class="chip" title="点击复制 Session ID" data-copy-sid="${esc(selected.sessionId)}" style="cursor:pointer;">sid: ${esc(selected.sessionId)}</span>` : ""}
           </div>
+          ${renderSummary(selected)}
         </div>
         ${
           state.showResumeBox && canResume
@@ -896,6 +939,13 @@ function render() {
 }
 
 function bindEvents() {
+  document.querySelectorAll("[data-group]").forEach(el => {
+    el.addEventListener("click", () => {
+      const id = el.dataset.group;
+      if (!state.collapsed.delete(id)) state.collapsed.add(id);
+      render();
+    });
+  });
   document.querySelectorAll("[data-filter]").forEach((el) => {
     el.addEventListener("click", () => {
       state.filter = el.dataset.filter;

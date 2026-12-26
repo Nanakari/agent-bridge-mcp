@@ -9,13 +9,71 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.join(__dirname, "server.mjs");
 
+const STRIPPED_BRIDGE_ENV_KEYS = [
+  "AGENT_BRIDGE_DATA_DIR",
+  "AGENT_BRIDGE_DB_PATH",
+  "AGENT_BRIDGE_LOGS_DIR",
+  "AGENT_BRIDGE_CONFIG_PATH",
+  "AGENT_BRIDGE_EXTRA_ADAPTERS",
+  "AGENT_BRIDGE_ALLOWED_ROOTS",
+  "AGENT_BRIDGE_MAX_SANDBOX",
+  "AGENT_BRIDGE_ALLOW_DANGEROUS",
+  "AGENT_BRIDGE_MAX_DEPTH",
+  "AGENT_BRIDGE_MAX_CONCURRENT_JOBS",
+  "AGENT_BRIDGE_LOG_MODE",
+  "AGENT_BRIDGE_ENABLE_UI",
+  "AGENT_BRIDGE_SYNC_WAIT_SEC",
+  "AGENT_BRIDGE_SYNC_MAX_TIMEOUT_SEC",
+  "AGENT_BRIDGE_DEFAULT_JOB_TIMEOUT_SEC",
+  "AGENT_BRIDGE_ALLOW_CUSTOM_LLM_URL",
+  "AGENT_BRIDGE_ALLOW_LOCAL_HTTP",
+  "AGENT_BRIDGE_ALLOW_FREEFORM_COMMANDS",
+  "AGENT_BRIDGE_MAX_OUTPUT_CHARS",
+  "AGENT_BRIDGE_CODEX_JS",
+  "AGENT_BRIDGE_CODEX_EXE",
+  "AGENT_BRIDGE_DSH_EXE",
+  "AGENT_BRIDGE_DSH_HOME",
+  "AGENT_BRIDGE_AGY_EXE",
+  "AGENT_BRIDGE_CLAUDE_EXE",
+  "AGENT_BRIDGE_MONITOR_HTML",
+  "AGENT_BRIDGE_CALL_DEPTH",
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_COMMON_DIR",
+];
+
+function createIsolatedBridgeEnv(baseDataDir, extraEnv = {}) {
+  const clean = { ...process.env };
+  for (const k of STRIPPED_BRIDGE_ENV_KEYS) {
+    delete clean[k];
+  }
+  const effectiveDataDir = extraEnv.AGENT_BRIDGE_DATA_DIR || baseDataDir;
+  const resolved = {
+    ...clean,
+    BRIDGE_CALLER: "antigravity",
+    AGENT_BRIDGE_DATA_DIR: effectiveDataDir,
+    AGENT_BRIDGE_DB_PATH: path.join(effectiveDataDir, "bridge.sqlite"),
+    AGENT_BRIDGE_LOGS_DIR: path.join(effectiveDataDir, "logs"),
+    AGENT_BRIDGE_CONFIG_PATH: path.join(effectiveDataDir, "bridge.config.json"),
+    ...extraEnv,
+  };
+  for (const [k, v] of Object.entries(resolved)) {
+    if (v === undefined) delete resolved[k];
+  }
+  return resolved;
+}
+
+let activeTestDataDir = null;
+
 class McpTestClient {
   constructor(extraEnv = {}) {
     this.nextId = 1;
     this.pending = new Map();
+    const baseDir = extraEnv.AGENT_BRIDGE_DATA_DIR || activeTestDataDir || process.env.AGENT_BRIDGE_DATA_DIR;
     this.child = spawn(process.execPath, [serverPath], {
       cwd: __dirname,
-      env: { ...process.env, BRIDGE_CALLER: "antigravity", ...extraEnv },
+      env: createIsolatedBridgeEnv(baseDir, extraEnv),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -104,8 +162,13 @@ function createTempGitRepo() {
   const repoDir = fs.mkdtempSync(
     path.join(fs.realpathSync.native(os.tmpdir()), "agent-bridge-v13-git-")
   );
+  const cleanGitEnv = { ...process.env };
+  delete cleanGitEnv.GIT_DIR;
+  delete cleanGitEnv.GIT_WORK_TREE;
+  delete cleanGitEnv.GIT_INDEX_FILE;
+  delete cleanGitEnv.GIT_COMMON_DIR;
   const run = (args) => {
-    const r = spawnSync("git", args, { cwd: repoDir, encoding: "utf8", windowsHide: true });
+    const r = spawnSync("git", args, { cwd: repoDir, env: cleanGitEnv, encoding: "utf8", windowsHide: true });
     if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr}`);
   };
   run(["init"]);
@@ -122,10 +185,18 @@ function createTempGitRepo() {
 }
 
 async function main() {
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
   const tmpDataDir = fs.mkdtempSync(
-    path.join(fs.realpathSync.native(os.tmpdir()), "agent-bridge-v13-test-")
+    path.join(fs.realpathSync.native(os.tmpdir()), "agent-bridge-live-test-")
   );
+  activeTestDataDir = tmpDataDir;
+  for (const k of STRIPPED_BRIDGE_ENV_KEYS) {
+    delete process.env[k];
+  }
   process.env.AGENT_BRIDGE_DATA_DIR = tmpDataDir;
+  process.env.AGENT_BRIDGE_DB_PATH = path.join(tmpDataDir, "bridge.sqlite");
+  process.env.AGENT_BRIDGE_LOGS_DIR = path.join(tmpDataDir, "logs");
+  process.env.AGENT_BRIDGE_CONFIG_PATH = path.join(tmpDataDir, "bridge.config.json");
 
   const cleanupWorktrees = [];
   let tmpRepo = null;
@@ -135,21 +206,47 @@ async function main() {
   const client = new McpTestClient({ AGENT_BRIDGE_DATA_DIR: tmpDataDir });
 
   try {
-    console.log("1. Testing v1.6.3 MCP initialize, 18 tools & recursive job_submit schema validation...");
+    console.log(`1. Testing v${pkg.version} MCP initialize, core tools & recursive job_submit schema validation...`);
     const initRes = await client.request("initialize", {
       protocolVersion: "2025-06-18",
       capabilities: {},
-      clientInfo: { name: "bridge-v163-selftest", version: "1.6.3" },
+      clientInfo: { name: "bridge-live-selftest", version: pkg.version },
     });
-    assert.equal(initRes.serverInfo.version, "1.6.3");
+    assert.equal(initRes.serverInfo.version, pkg.version);
     client.notify("notifications/initialized", {});
 
     const listRes = await client.request("tools/list", {});
-    assert.equal(listRes.tools.length, 18);
-    assert.ok(listRes.tools.some((t) => t.name === "agy_run"), "Expected agy_run tool in tools/list");
-    assert.ok(listRes.tools.some((t) => t.name === "claude_run"), "Expected claude_run tool in tools/list");
-    assert.ok(listRes.tools.some((t) => t.name === "llm_run"), "Expected llm_run tool in tools/list");
-    assert.ok(listRes.tools.some((t) => t.name === "agent_list"), "Expected agent_list tool in tools/list");
+    const toolNames = new Set(listRes.tools.map((t) => t.name));
+    const expectedCoreTools = [
+      "bridge_status",
+      "agent_list",
+      "job_submit",
+      "job_resume",
+      "job_status",
+      "job_events",
+      "job_result",
+      "job_cancel",
+      "job_list",
+      "worktree_list",
+      "worktree_inspect",
+      "worktree_apply",
+      "worktree_cleanup",
+      "board_post",
+      "board_list",
+      "board_read",
+      "board_update",
+      "board_archive",
+      "codex_run",
+      "codex_review",
+      "dsh_run",
+      "agy_run",
+      "claude_run",
+      "llm_run",
+    ];
+    for (const requiredTool of expectedCoreTools) {
+      assert.ok(toolNames.has(requiredTool), `Expected "${requiredTool}" tool in tools/list`);
+    }
+    assert.equal(listRes.tools.length, expectedCoreTools.length);
 
     // P1-03 / AB-015: job_submit.params must be validated against target runner schema -> JSON-RPC -32602
     await assert.rejects(
@@ -191,7 +288,7 @@ async function main() {
         }),
       (err) => err.code === -32602 && /must be an integer/.test(err.message)
     );
-    console.log("   15 tools, agy_run self-call guard & recursive schema validation OK.");
+    console.log(`   ${listRes.tools.length} tools, agy_run self-call guard & recursive schema validation OK.`);
 
     console.log("2. Testing SQLite WAL status, agy entry & fail-closed AGENT_BRIDGE_MAX_SANDBOX...");
     const st = await client.callTool("bridge_status", {});
@@ -542,6 +639,10 @@ async function main() {
           "mcp_servers.node_repl.enabled=false",
           "-c",
           `mcp_servers.agent-bridge.env.AGENT_BRIDGE_DATA_DIR=${JSON.stringify(liveDataDir)}`,
+          "-c",
+          `mcp_servers.agent-bridge.env.AGENT_BRIDGE_DB_PATH=${JSON.stringify(path.join(liveDataDir, "bridge.sqlite"))}`,
+          "-c",
+          `mcp_servers.agent-bridge.env.AGENT_BRIDGE_CONFIG_PATH=${JSON.stringify(path.join(liveDataDir, "bridge.config.json"))}`,
           "-",
         ],
         {
@@ -676,7 +777,7 @@ async function main() {
       } catch {}
     }
 
-    console.log("\nALL 13 V1.6.3 LIVE REGRESSION & FAULT-INJECTION TESTS PASSED!");
+    console.log(`\nALL 13 V${pkg.version} LIVE REGRESSION & FAULT-INJECTION TESTS PASSED!`);
   } finally {
     client.close();
     for (const { repo, wt } of cleanupWorktrees) {

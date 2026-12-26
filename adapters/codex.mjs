@@ -392,7 +392,10 @@ async function runCodexExecImpl(
         Number(parsed.usage.input_tokens || 0) + Number(parsed.usage.output_tokens || 0);
       if (total > 0) meta.tokensUsed = total.toLocaleString("en-US");
     }
-    const worktreeInfo = await finalizeWorktreeAfterRun(createdWorktree, ok);
+    const worktreeInfo = await finalizeWorktreeAfterRun(createdWorktree, ok, {
+      preserveIfResumable: Boolean(res.timedOut && resumable),
+      terminationUnconfirmed: Boolean(res.terminationUnconfirmed),
+    });
     const { caller, depth } = getCallerInfo();
 
     const logFile = writeCallLog({
@@ -429,6 +432,9 @@ async function runCodexExecImpl(
       timedOut: res.timedOut,
       cancelled: res.cancelled,
       stdoutOverflow: res.stdoutOverflow,
+      childExitConfirmed: res.childExitConfirmed,
+      terminationStatus: res.terminationStatus,
+      ...(res.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
       durationMs: res.durationMs,
       cwd: effectiveCwd,
       sandbox: effectiveSandbox,
@@ -574,6 +580,9 @@ export async function runCodexReview(
       exitCode: execRes.exitCode,
       timedOut: execRes.timedOut,
       cancelled: execRes.cancelled,
+      childExitConfirmed: execRes.childExitConfirmed,
+      terminationStatus: execRes.terminationStatus,
+      ...(execRes.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
       durationMs: execRes.durationMs,
       cwd: workdir,
       effectiveSandbox: "read-only",
@@ -677,6 +686,9 @@ export async function runCodexReview(
     exitCode: res.exitCode,
     timedOut: res.timedOut,
     cancelled: res.cancelled,
+    childExitConfirmed: res.childExitConfirmed,
+    terminationStatus: res.terminationStatus,
+    ...(res.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
     durationMs: res.durationMs,
     cwd: workdir,
     ...meta,
@@ -766,6 +778,10 @@ export const codexAdapter = {
             description:
               "Foreground wait window in seconds before seamlessly promoting to background (default: 110s).",
           },
+          request_key: {
+            type: "string",
+            description: "Optional idempotency key to prevent duplicate runs on client retry/disconnect.",
+          },
           timeout_sec: {
             type: "integer",
             minimum: 5,
@@ -805,6 +821,10 @@ export const codexAdapter = {
             minimum: 1,
             maximum: 150,
             description: "Foreground wait window in seconds before seamlessly promoting to background.",
+          },
+          request_key: {
+            type: "string",
+            description: "Optional idempotency key to prevent duplicate runs on client retry/disconnect.",
           },
           timeout_sec: {
             type: "integer",

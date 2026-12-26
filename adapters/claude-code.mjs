@@ -158,14 +158,18 @@ async function runClaudeCodeImpl(
     try {
       const evt = JSON.parse(line);
       emitAgentEvent(runtimeOpts, "claude", evt);
-      if (evt.session_id && !parsed.sessionId) {
-        parsed.sessionId = String(evt.session_id);
-        try {
-          runtimeOpts.onSessionId?.(parsed.sessionId, {
-            resumable: true,
-            resumeTarget: "claude_run",
-          });
-        } catch {}
+      if (evt.session_id) {
+        const cleanSid = String(evt.session_id).trim();
+        if (cleanSid) {
+          if (!parsed.sessionId) parsed.sessionId = cleanSid;
+          // P1-06: Always invoke onSessionId so late/conflicting session switches are caught!
+          try {
+            runtimeOpts.onSessionId?.(cleanSid, {
+              resumable: true,
+              resumeTarget: "claude_run",
+            });
+          } catch {}
+        }
       }
       if (evt.type === "system" && evt.subtype === "init") {
         if (evt.model) parsed.model = String(evt.model);
@@ -184,7 +188,7 @@ async function runClaudeCodeImpl(
         // Strict completion validation (FIX-08 / AB16-012): missing is_error is NOT assumed false!
         parsed.isError = typeof evt.is_error === "boolean" ? evt.is_error : true;
         if (evt.subtype) parsed.subtype = String(evt.subtype);
-        if (evt.session_id) parsed.sessionId = String(evt.session_id);
+        if (evt.session_id && !parsed.sessionId) parsed.sessionId = String(evt.session_id).trim();
         if (typeof evt.result === "string") {
           parsed.resultText =
             Buffer.byteLength(evt.result, "utf8") <= MAX_STDOUT_BYTES
@@ -281,7 +285,11 @@ async function runClaudeCodeImpl(
       },
     };
 
-    const worktreeInfo = await finalizeWorktreeAfterRun(createdWorktree, ok);
+    const resumable = Boolean(parsed.sessionId || session_id);
+    const worktreeInfo = await finalizeWorktreeAfterRun(createdWorktree, ok, {
+      preserveIfResumable: Boolean(res.timedOut && resumable),
+      terminationUnconfirmed: Boolean(res.terminationUnconfirmed),
+    });
     const { caller, depth } = getCallerInfo();
 
     const logFile = writeCallLog({
@@ -320,6 +328,9 @@ async function runClaudeCodeImpl(
       timedOut: res.timedOut,
       cancelled: res.cancelled,
       stdoutOverflow: res.stdoutOverflow,
+      childExitConfirmed: res.childExitConfirmed,
+      terminationStatus: res.terminationStatus,
+      ...(res.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
       durationMs: res.durationMs,
       cwd: effectiveCwd,
       sandbox: effectiveSandbox,
@@ -365,7 +376,7 @@ export const claudeCodeAdapter = {
     {
       name: "claude_run",
       description:
-        "Synchronously delegate a short task (<=150s) to local Claude Code CLI (`claude -p --output-format stream-json`). For heavy tasks (>2 min), use `job_submit(target='claude_run', ...)`. Defaults to read-only (`plan` + disallowed write/bash tools); supports `workspace-write`, Bridge-managed Git worktree isolation, and `session_id` resume.",
+        "Delegate a task to local Claude Code CLI (`claude -p --output-format stream-json`) inside a detached worker with Wait-then-Promote (auto-promotes to background after `wait_sec`, up to `timeout_sec` 1800s). Defaults to read-only (`plan` + disallowed write/bash tools); supports `workspace-write`, Bridge-managed Git worktree isolation, live event streaming, and `session_id` resume.",
       supportsAsyncJob: true,
       inputSchema: {
         type: "object",
@@ -405,6 +416,10 @@ export const claudeCodeAdapter = {
             minimum: 1,
             maximum: 150,
             description: "Foreground wait window in seconds before seamlessly promoting to background (Wait-then-Promote).",
+          },
+          request_key: {
+            type: "string",
+            description: "Optional idempotency key to prevent duplicate runs on client retry/disconnect.",
           },
           timeout_sec: {
             type: "integer",

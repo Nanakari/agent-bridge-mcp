@@ -21,7 +21,34 @@ import { validateAdapterContract } from "../core/registry.mjs";
 import { createDefaultRegistry } from "../adapters/index.mjs";
 
 const SERVER_ENTRY = path.resolve(PROJECT_ROOT, "server.mjs");
-const SIDE_EFFECT_TOOLS_NO_AUTO_APPROVE = new Set(["job_cancel", "board_archive"]);
+const PKG_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8")).version || "1.7.3";
+  } catch {
+    return "1.7.3";
+  }
+})();
+// P0-08: Default auto-approve in client configs is strictly restricted to read-only inspection tools.
+// Delegating execution tools (`*_run`, `job_submit`) and side-effect tools (`job_cancel`, `board_archive`)
+// are excluded by default unless explicitly opted in via `--approve-exec`.
+const READ_ONLY_AUTO_APPROVE_TOOLS = new Set([
+  "bridge_status",
+  "agent_list",
+  "job_status",
+  "job_events",
+  "job_result",
+  "job_list",
+  "worktree_list",
+  "worktree_inspect",
+  "board_list",
+  "board_read",
+]);
+const SIDE_EFFECT_TOOLS_NO_AUTO_APPROVE = new Set([
+  "job_cancel",
+  "board_archive",
+  "worktree_apply",
+  "worktree_cleanup",
+]);
 
 function parseStrictNonNegativeInt(raw, flagName) {
   if (raw === undefined || raw === null || raw.startsWith("-") || !/^\d+$/.test(String(raw))) {
@@ -41,6 +68,7 @@ export function parseFlags(argv) {
     if (a === "--json") flags.json = true;
     else if (a === "--dry-run") flags.dryRun = true;
     else if (a === "--write-clients") flags.writeClients = true;
+    else if (a === "--approve-exec") flags.approveExec = true;
     else if (a === "--no-network") flags.noNetwork = true;
     else if (a === "--reprobe") flags.reprobe = true;
     else if (a === "--config") {
@@ -68,27 +96,30 @@ export function parseFlags(argv) {
 }
 
 function printHelp() {
-  console.log(`Agent Bridge CLI v1.7.2 — Local-first Multi-Agent MCP Runtime
+  console.log(`Agent Bridge CLI v${PKG_VERSION} — Local-first Multi-Agent MCP Runtime
 
 Usage:
-  agent-bridge init [--dry-run] [--write-clients] [--no-network] [--reprobe] [--config <path>] [--json]
+  agent-bridge init [--dry-run] [--write-clients] [--approve-exec] [--no-network] [--reprobe] [--config <path>] [--json]
       Auto-discover installed CLIs (Codex, Antigravity, DSH, Claude Code, Ollama),
-      safely create/update bridge.config.json (preserving disabled adapters & custom settings),
-      and optionally register MCP in local clients without widening sandbox policies.
+      safely create/update bridge.config.json (preserving disabled adapters & custom plugin settings),
+      and optionally register MCP in local clients (auto-approving read-only tools only by default).
 
-  agent-bridge doctor [--json]
+  agent-bridge doctor [--config <path>] [--json]
       Run read-only environment health diagnostics (never mutates/migrates SQLite DB).
 
-  agent-bridge adapters list [--json]
+  agent-bridge gc [--keep <N>] [--min-age-hours <H>] [--dry-run] [--json]
+      Safely expire and remove old terminal job result/event artifacts (never touches active jobs).
+
+  agent-bridge adapters list [--config <path>] [--json]
       List all registered adapters, capabilities, tools, and probe status.
 
-  agent-bridge adapters verify [--json]
+  agent-bridge adapters verify [--config <path>] [--json]
       Validate Adapter Contract compliance and plugin load errors (exits non-zero on error).
 
-  agent-bridge status [--json]
+  agent-bridge status [--config <path>] [--json]
       Show live SQLite summaries for board items, async jobs, worktrees, and adapters.
 
-  agent-bridge serve
+  agent-bridge serve [--config <path>]
       Start the MCP stdio server (equivalent to \`node server.mjs\`).
 `);
 }
@@ -183,12 +214,13 @@ export function patchJsonMcpClient(filePath, caller, dryRun, extraEnv = {}) {
       ? prevEntry.env
       : {};
 
+  // P0-08: Do NOT inject AGENT_BRIDGE_MAX_DEPTH="2" (which could widen file policy.maxDepth=1);
+  // preserve any explicit user env values while setting BRIDGE_CALLER.
   data.mcpServers["agent-bridge"] = {
     ...prevEntry,
     command: process.execPath,
     args: [SERVER_ENTRY],
     env: {
-      AGENT_BRIDGE_MAX_DEPTH: "2",
       ...prevEnv,
       ...extraEnv,
       BRIDGE_CALLER: caller,
@@ -202,7 +234,13 @@ export function patchJsonMcpClient(filePath, caller, dryRun, extraEnv = {}) {
   return { path: filePath, action: existed ? "updated" : "created", backupPath };
 }
 
-export function patchCodexToml(filePath, enabledToolNames, dryRun, extraEnv = {}) {
+export function patchCodexToml(
+  filePath,
+  enabledToolNames,
+  dryRun,
+  extraEnv = {},
+  { approveExec = false } = {}
+) {
   if (!fs.existsSync(filePath)) {
     return { path: filePath, action: "skipped_not_found" };
   }
@@ -261,8 +299,8 @@ export function patchCodexToml(filePath, enabledToolNames, dryRun, extraEnv = {}
     return { path: filePath, action: "already_configured" };
   }
 
-  // FIX-03: NEVER write AGENT_BRIDGE_MAX_SANDBOX="workspace-write" (never widen file policy!),
-  // and exclude side-effect tools (job_cancel, board_archive) from default auto-approve.
+  // FIX-03 / P0-08: NEVER write AGENT_BRIDGE_MAX_SANDBOX or AGENT_BRIDGE_MAX_DEPTH (never widen file policy!),
+  // and default auto-approve strictly to read-only inspection tools unless `--approve-exec` is explicitly set.
   const blockLines = [
     "",
     "[mcp_servers.agent-bridge]",
@@ -273,7 +311,6 @@ export function patchCodexToml(filePath, enabledToolNames, dryRun, extraEnv = {}
     "",
     "[mcp_servers.agent-bridge.env]",
     'BRIDGE_CALLER = "codex"',
-    'AGENT_BRIDGE_MAX_DEPTH = "2"',
     ...Object.entries(extraEnv)
       .filter(([k, v]) => /^[A-Z0-9_]+$/.test(k) && v !== undefined && v !== null)
       .map(([k, v]) => `${k} = ${JSON.stringify(String(v))}`),
@@ -281,6 +318,7 @@ export function patchCodexToml(filePath, enabledToolNames, dryRun, extraEnv = {}
   for (const t of enabledToolNames) {
     if (t === "codex_run" || t === "codex_review") continue;
     if (SIDE_EFFECT_TOOLS_NO_AUTO_APPROVE.has(t)) continue;
+    if (!approveExec && !READ_ONLY_AUTO_APPROVE_TOOLS.has(t)) continue;
     if (!/^[a-z0-9_]+$/i.test(t)) continue;
     blockLines.push("", `[mcp_servers.agent-bridge.tools.${t}]`, 'approval_mode = "approve"');
   }
@@ -313,19 +351,36 @@ async function cmdInit(flags) {
     ? { reachable: false, models: [], skipped: true }
     : await checkOllamaReachable(existing.providers?.ollama?.baseUrl);
 
+  // P0-08 + P1-H03: Preserve ALL existing external plugin adapter entries from raw file config
+  // (including `enabled: false` and custom fields), and distinguish explicit user values from defaults!
+  const rawAdapters =
+    existing._rawFileConfig?.adapters &&
+    typeof existing._rawFileConfig.adapters === "object" &&
+    !Array.isArray(existing._rawFileConfig.adapters)
+      ? existing._rawFileConfig.adapters
+      : {};
   const adaptersSection = {};
+  for (const [k, v] of Object.entries(rawAdapters)) {
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      adaptersSection[k] = { ...v };
+    }
+  }
   for (const item of probed) {
+    const rawPrev =
+      rawAdapters[item.id] && typeof rawAdapters[item.id] === "object" && !Array.isArray(rawAdapters[item.id])
+        ? rawAdapters[item.id]
+        : {};
     const prev = existing.adapters?.[item.id] || {};
-    const hadExplicitEnabled = existing._meta.exists && typeof prev.enabled === "boolean";
+    const hadExplicitEnabled = existing._meta.exists && typeof rawPrev.enabled === "boolean";
     // Preserve administrator's explicit disabled choice unless `--reprobe` is passed (AB16-014)
     const enabled =
       hadExplicitEnabled && !flags.reprobe
-        ? prev.enabled
+        ? rawPrev.enabled
         : item.id === "openai-compatible"
           ? true
           : Boolean(item.probe?.ok);
 
-    const entry = { ...prev, enabled };
+    const entry = { ...prev, ...rawPrev, enabled };
     if (item.probe?.ok) {
       if (item.probe.script && !entry.script) entry.script = item.probe.script;
       if (item.probe.executable && item.probe.mode !== "node-js" && !entry.executable) {
@@ -336,6 +391,7 @@ async function cmdInit(flags) {
     adaptersSection[item.id] = entry;
   }
 
+  const rawOllama = existing._rawFileConfig?.providers?.ollama || {};
   const prevOllama = existing.providers?.ollama || {};
   const nextConfig = {
     schemaVersion: "1.7",
@@ -345,10 +401,10 @@ async function cmdInit(flags) {
       ...(existing.providers || {}),
       ollama: {
         ...prevOllama,
-        baseUrl: prevOllama.baseUrl || "http://localhost:11434/v1",
-        apiKeyEnv: prevOllama.apiKeyEnv ?? "",
+        baseUrl: rawOllama.baseUrl || prevOllama.baseUrl || "http://localhost:11434/v1",
+        apiKeyEnv: rawOllama.apiKeyEnv ?? prevOllama.apiKeyEnv ?? "",
         defaultModel:
-          prevOllama.defaultModel || ollama.models[0] || "qwen3:8b",
+          rawOllama.defaultModel || ollama.models[0] || prevOllama.defaultModel || "qwen3:8b",
       },
     },
     // Only persist file-declared pluginAdapters, never env-injected AGENT_BRIDGE_EXTRA_ADAPTERS (AB16-014)
@@ -385,7 +441,11 @@ async function cmdInit(flags) {
       "board_update",
       ...probed.filter((p) => adaptersSection[p.id]?.enabled && p.probe?.ok).flatMap((p) => p.tools),
     ];
-    clientActions.push(patchCodexToml(codexCfg, enabledTools, Boolean(flags.dryRun), clientExtraEnv));
+    clientActions.push(
+      patchCodexToml(codexCfg, enabledTools, Boolean(flags.dryRun), clientExtraEnv, {
+        approveExec: Boolean(flags.approveExec),
+      })
+    );
 
     const claudeCfg = path.join(home, ".claude.json");
     if (fs.existsSync(claudeCfg)) {
@@ -570,7 +630,7 @@ async function cmdDoctor(flags) {
   if (flags.json) {
     console.log(JSON.stringify(report, null, 2));
   } else {
-    console.log(`Agent Bridge v1.7.2 Doctor (${process.platform} / Node ${process.version})\n`);
+    console.log(`Agent Bridge v${PKG_VERSION} Doctor (${process.platform} / Node ${process.version})\n`);
     for (const c of checks) {
       const tag = c.status === "ok" ? "[OK]  " : c.status === "warn" ? "[WARN]" : "[FAIL]";
       console.log(`  ${tag} ${c.name.padEnd(26)} ${c.detail}`);
@@ -637,7 +697,7 @@ async function cmdAdapters(subcmd, flags) {
 async function cmdStatus(flags) {
   const registry = await createDefaultRegistry({ configPath: flags.config || null });
   const summary = {
-    version: "1.7.2",
+    version: PKG_VERSION,
     dataDir: getDataDir(),
     dbPath: getDbPath(),
     configPath: flags.config ? path.resolve(flags.config) : getConfigPath(),

@@ -173,6 +173,7 @@ export function loadBridgeConfig(customPath = null) {
     ...baseMerged,
     pluginAdapters,
     _filePluginAdapters: filePluginAdapters,
+    _rawFileConfig: fileConfig,
     _meta: {
       configPath,
       exists,
@@ -200,6 +201,7 @@ export function saveBridgeConfig(config, targetPath = null) {
   const clean = { ...config };
   delete clean._meta;
   delete clean._filePluginAdapters;
+  delete clean._rawFileConfig;
   const serialized = JSON.stringify(clean, null, 2) + "\n";
 
   // Atomic write via temp + rename (ENG-05 / AB16-014)

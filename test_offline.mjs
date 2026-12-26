@@ -10,13 +10,71 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.join(__dirname, "server.mjs");
 
+const STRIPPED_BRIDGE_ENV_KEYS = [
+  "AGENT_BRIDGE_DATA_DIR",
+  "AGENT_BRIDGE_DB_PATH",
+  "AGENT_BRIDGE_LOGS_DIR",
+  "AGENT_BRIDGE_CONFIG_PATH",
+  "AGENT_BRIDGE_EXTRA_ADAPTERS",
+  "AGENT_BRIDGE_ALLOWED_ROOTS",
+  "AGENT_BRIDGE_MAX_SANDBOX",
+  "AGENT_BRIDGE_ALLOW_DANGEROUS",
+  "AGENT_BRIDGE_MAX_DEPTH",
+  "AGENT_BRIDGE_MAX_CONCURRENT_JOBS",
+  "AGENT_BRIDGE_LOG_MODE",
+  "AGENT_BRIDGE_ENABLE_UI",
+  "AGENT_BRIDGE_SYNC_WAIT_SEC",
+  "AGENT_BRIDGE_SYNC_MAX_TIMEOUT_SEC",
+  "AGENT_BRIDGE_DEFAULT_JOB_TIMEOUT_SEC",
+  "AGENT_BRIDGE_ALLOW_CUSTOM_LLM_URL",
+  "AGENT_BRIDGE_ALLOW_LOCAL_HTTP",
+  "AGENT_BRIDGE_ALLOW_FREEFORM_COMMANDS",
+  "AGENT_BRIDGE_MAX_OUTPUT_CHARS",
+  "AGENT_BRIDGE_CODEX_JS",
+  "AGENT_BRIDGE_CODEX_EXE",
+  "AGENT_BRIDGE_DSH_EXE",
+  "AGENT_BRIDGE_DSH_HOME",
+  "AGENT_BRIDGE_AGY_EXE",
+  "AGENT_BRIDGE_CLAUDE_EXE",
+  "AGENT_BRIDGE_MONITOR_HTML",
+  "AGENT_BRIDGE_CALL_DEPTH",
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_COMMON_DIR",
+];
+
+function createIsolatedBridgeEnv(baseDataDir, extraEnv = {}) {
+  const clean = { ...process.env };
+  for (const k of STRIPPED_BRIDGE_ENV_KEYS) {
+    delete clean[k];
+  }
+  const effectiveDataDir = extraEnv.AGENT_BRIDGE_DATA_DIR || baseDataDir;
+  const resolved = {
+    ...clean,
+    BRIDGE_CALLER: "antigravity",
+    AGENT_BRIDGE_DATA_DIR: effectiveDataDir,
+    AGENT_BRIDGE_DB_PATH: path.join(effectiveDataDir, "bridge.sqlite"),
+    AGENT_BRIDGE_LOGS_DIR: path.join(effectiveDataDir, "logs"),
+    AGENT_BRIDGE_CONFIG_PATH: path.join(effectiveDataDir, "bridge.config.json"),
+    ...extraEnv,
+  };
+  for (const [k, v] of Object.entries(resolved)) {
+    if (v === undefined) delete resolved[k];
+  }
+  return resolved;
+}
+
+let activeTestDataDir = null;
+
 class McpTestClient {
   constructor(extraEnv = {}) {
     this.nextId = 1;
     this.pending = new Map();
+    const baseDir = extraEnv.AGENT_BRIDGE_DATA_DIR || activeTestDataDir || process.env.AGENT_BRIDGE_DATA_DIR;
     this.child = spawn(process.execPath, [serverPath], {
       cwd: __dirname,
-      env: { ...process.env, BRIDGE_CALLER: "antigravity", ...extraEnv },
+      env: createIsolatedBridgeEnv(baseDir, extraEnv),
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -101,8 +159,13 @@ function createTempGitRepo() {
   const repoDir = fs.mkdtempSync(
     path.join(fs.realpathSync.native(os.tmpdir()), "agent-bridge-v15-git-")
   );
+  const cleanGitEnv = { ...process.env };
+  delete cleanGitEnv.GIT_DIR;
+  delete cleanGitEnv.GIT_WORK_TREE;
+  delete cleanGitEnv.GIT_INDEX_FILE;
+  delete cleanGitEnv.GIT_COMMON_DIR;
   const run = (args) => {
-    const r = spawnSync("git", args, { cwd: repoDir, encoding: "utf8", windowsHide: true });
+    const r = spawnSync("git", args, { cwd: repoDir, env: cleanGitEnv, encoding: "utf8", windowsHide: true });
     if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${r.stderr}`);
   };
   run(["init"]);
@@ -225,16 +288,35 @@ async function main() {
   );
   const tmpDataDir = path.join(tmpRoot, "data");
   fs.mkdirSync(tmpDataDir, { recursive: true });
+  activeTestDataDir = tmpDataDir;
+
+  // P0-06: Strictly isolate process.env so external AGENT_BRIDGE_DB_PATH / CONFIG_PATH / PLUGINS
+  // can NEVER pollute real user collaboration data during offline tests!
+  for (const k of STRIPPED_BRIDGE_ENV_KEYS) {
+    delete process.env[k];
+  }
   process.env.AGENT_BRIDGE_DATA_DIR = tmpDataDir;
+  process.env.AGENT_BRIDGE_DB_PATH = path.join(tmpDataDir, "bridge.sqlite");
+  process.env.AGENT_BRIDGE_LOGS_DIR = path.join(tmpDataDir, "logs");
+  process.env.AGENT_BRIDGE_CONFIG_PATH = path.join(tmpDataDir, "bridge.config.json");
+
+  const { getDbPath } = await import("./lib/paths.mjs");
+  const resolvedDbPath = path.resolve(getDbPath());
+  const normRoot = process.platform === "win32" ? tmpRoot.toLowerCase() : tmpRoot;
+  const normDb = process.platform === "win32" ? resolvedDbPath.toLowerCase() : resolvedDbPath;
+  assert.ok(
+    normDb.startsWith(normRoot + path.sep),
+    `Test DB path "${resolvedDbPath}" MUST reside inside isolated temp root "${tmpRoot}"!`
+  );
 
   const fakeAgyScript = writeFakeAgyMockScript(tmpRoot);
   const cleanupWorktrees = [];
   let gitRepo = null;
 
   try {
-    console.log("1. [AB-015 / v1.7.2] Testing Node engine, MCP connection state machine, tools, agent_list & protocol error codes...");
+    console.log("1. [AB-015 / v1.8.0] Testing Node engine, MCP connection state machine, tools, agent_list & protocol error codes...");
     const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
-    assert.equal(pkg.version, "1.7.2");
+    assert.match(pkg.version, /^1\.8\.\d+$/);
     assert.equal(pkg.engines.node, ">=24.0.0");
 
     const client = new McpTestClient({
@@ -255,12 +337,12 @@ async function main() {
         capabilities: {},
         clientInfo: { name: "offline-suite", version: "1.7.2" },
       });
-      assert.equal(initRes.serverInfo.version, "1.7.2");
+      assert.equal(initRes.serverInfo.version, pkg.version);
       client.notify("notifications/initialized", {});
 
       // P1-08: Without `io.modelcontextprotocol/ui` extension, even BRIDGE_CALLER=antigravity (CLI) gets 19 tools (no UI/app-only tools!)
       const listRes = await client.request("tools/list", {});
-      assert.equal(listRes.tools.length, 19);
+      assert.equal(listRes.tools.length, 24);
       assert.equal(listRes.tools.some((t) => t.name === "app_monitor_snapshot"), false);
       assert.equal(listRes.tools.some((t) => t.name === "bridge_monitor"), false);
       for (const expectedTool of ["agent_list", "job_events", "codex_run", "codex_review", "dsh_run", "agy_run", "claude_run", "llm_run"]) {
@@ -1024,7 +1106,7 @@ export default {
         clientInfo: { name: "plugin-test", version: "1.6.0" },
       });
       const toolsWithPlugin = await pluginClient.request("tools/list", {});
-      assert.equal(toolsWithPlugin.tools.length, 20);
+      assert.equal(toolsWithPlugin.tools.length, 25);
       assert.ok(toolsWithPlugin.tools.some((t) => t.name === "echo_run"));
 
       const syncEcho = await pluginClient.callTool("echo_run", { prompt: "HELLO_PLUGIN" });
@@ -1215,7 +1297,7 @@ export default {
     assert.equal(verifyRes.results.length, 5);
 
     const statusCli = runCli(["status", "--json"]);
-    assert.equal(statusCli.version, "1.7.2");
+    assert.equal(statusCli.version, pkg.version);
     console.log("   [v1.6.3] CLI hardening, PluginManifest, Fail-Closed config & Invariants I1-I7 OK.");
 
     console.log("11. [v1.7.2] Testing Wait-then-Promote, live events.jsonl, Codex --json & safe resume, P1/P2 fixes & MCP App Monitor...");
@@ -1367,7 +1449,7 @@ if (outFile) fs.writeFileSync(outFile, finalMsg, "utf8");
       assert.ok(uiInit.capabilities?.resources, "Server MUST advertise resources capability when client supports UI");
 
       const uiTools = await agyUiClient.request("tools/list", {});
-      assert.equal(uiTools.tools.length, 23);
+      assert.equal(uiTools.tools.length, 28);
       const monTool = uiTools.tools.find((t) => t.name === "bridge_monitor");
       assert.equal(monTool?._meta?.ui?.resourceUri, "ui://agent-bridge/monitor.html");
       assert.ok(monTool?._meta?.["com.google.antigravity/ui"]?.entrypoints?.some((e) => e.type === "aux_pane"));
@@ -1408,7 +1490,13 @@ if (outFile) fs.writeFileSync(outFile, finalMsg, "utf8");
       assert.match(resumeWhileActive.text, /still active/);
 
       // P1-06 + P1-05: Live events MUST preserve real sessionId (NOT evil-foreign-session-999) AND redact password/token!
-      const liveEvts = await agyUiClient.callTool("job_events", { job_id: slowJobId, after_seq: 0 });
+      let liveEvts = null;
+      const liveEvDeadline = Date.now() + 4000;
+      while (Date.now() < liveEvDeadline) {
+        liveEvts = await agyUiClient.callTool("job_events", { job_id: slowJobId, after_seq: 0 });
+        if (liveEvts.json?.events?.length >= 2 && liveEvts.json?.sessionId) break;
+        await delay(150);
+      }
       assert.ok(liveEvts.json.events.length >= 2, `Expected live events, got: ${liveEvts.text}`);
       assert.equal(liveEvts.json.sessionId, "codex-mock-sess-42");
       const rawEventsText = fs.readFileSync(promoted.json.eventsFile, "utf8");
@@ -1767,7 +1855,7 @@ export default {
           clientInfo: { name: "bad-mime-test", version: "1.7.2" },
         });
         const bmTools = await badMimeClient.request("tools/list", {});
-        assert.equal(bmTools.tools.length, 19, `UI should NOT enable for ${JSON.stringify(badMimeExt)}`);
+        assert.equal(bmTools.tools.length, 24, `UI should NOT enable for ${JSON.stringify(badMimeExt)}`);
       } finally {
         badMimeClient.close();
       }
@@ -1977,8 +2065,960 @@ export default {
     assert.equal(expiredRead.content, "");
     console.log("   [v1.7.2] P0-01 (I8), P1-01..P1-06 (I9-I12), camelCase/BigInt redaction, MIME & hot-corrupt guard OK.");
 
+    console.log("13. [v1.7.3] Testing P0 stop-bleeding gates (unconfirmed exit, unknown expectedIdentity, policy intersection, worktree timeout resume, I12 outbox, CLI init preservation, OpenAI strict JSON/finish_reason, minimal job_list & structured jobId errors)...");
+    {
+    // T01 (P0-01): runSubprocess with failing killTreeFn MUST report terminationUnconfirmed=true & childExitConfirmed=false
+    const {
+      runSubprocess,
+      isPathWithinRoot,
+      assertPathWithinAllowedRoots,
+      getCallerInfo,
+      createManagedWorktree,
+      finalizeWorktreeAfterRun,
+      resolveWorkingDir,
+      withCrossProcessSessionLock,
+    } = await import("./core/execution.mjs");
+    const sleeperCode = "setTimeout(() => {}, 30000);";
+    let spawnedSleepPid = null;
+    try {
+      const unconfirmedRes = await runSubprocess({
+        command: process.execPath,
+        args: ["-e", sleeperCode],
+        cwd: tmpRoot,
+        env: process.env,
+        timeoutSec: 5,
+        deadlineMs: Date.now() + 250,
+        forceSettleMs: 120,
+        onSpawn: (pid) => {
+          spawnedSleepPid = pid;
+        },
+        killTreeFn: async () => false,
+      });
+      assert.equal(unconfirmedRes.timedOut, true);
+      assert.equal(unconfirmedRes.terminationUnconfirmed, true, "P0-01: Failed kill MUST mark terminationUnconfirmed=true!");
+      assert.equal(unconfirmedRes.childExitConfirmed, false, "P0-01: Live child MUST mark childExitConfirmed=false!");
+      assert.equal(unconfirmedRes.terminationStatus, "unconfirmed");
+    } finally {
+      if (spawnedSleepPid) {
+        try {
+          process.kill(spawnedSleepPid, "SIGKILL");
+        } catch {}
+      }
+    }
+
+    // T02 (P1-03): Historical expectedIdentity=`node|unknown` vs live reliable identity MUST return UNKNOWN (NEVER IDENTITY_MISMATCH!)
+    const histUnknownCheck = await verifyProcessLiveness(process.pid, "node|unknown", {
+      isAliveFn: () => true,
+      queryIdentityFn: async () => "node|133700000000000000",
+    });
+    assert.equal(histUnknownCheck.state, PROCESS_LIVENESS.UNKNOWN);
+    assert.equal(histUnknownCheck.alive, true);
+
+    // T03 (P0-03): Session Fencing leaseLost MUST be irreversible even if DB row hasn't expired when callback returns!
+    const fencingSid = "v173-irreversible-lease";
+    let leaseLostErr = null;
+    try {
+      await withCrossProcessSessionLock(
+        "codex",
+        fencingSid,
+        null,
+        async ({ signal }) => {
+          // Force renewal failure by transiently corrupting owner_token during renewal tick, then restoring before return
+          // Better: wait for one renew tick after deleting row? Wait: if we delete row, renew sets leaseLost=true;
+          // then even if we re-insert the EXACT same row before callback returns, assertLeaseCurrent MUST STILL throw!
+          const curRow = getDb()
+            .prepare(`SELECT * FROM session_locks WHERE session_id = ?`)
+            .get(`codex:${fencingSid}`);
+          assert.ok(curRow);
+          getDb().prepare(`DELETE FROM session_locks WHERE session_id = ?`).run(`codex:${fencingSid}`);
+          await delay(140);
+          assert.equal(signal.aborted, true, "Renewal loss MUST abort signal");
+          // Re-insert identical unexpired row to simulate transient renewal failure where row still looks valid
+          getDb()
+            .prepare(
+              `INSERT OR REPLACE INTO session_locks (session_id, owner_token, owner_pid, generation, acquired_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)`
+            )
+            .run(
+              curRow.session_id,
+              curRow.owner_token,
+              curRow.owner_pid,
+              curRow.generation,
+              curRow.acquired_at,
+              Date.now() + 60_000
+            );
+          return "SHOULD_BE_REJECTED";
+        },
+        { leaseMs: 10_000, renewIntervalMs: 60 }
+      );
+    } catch (err) {
+      leaseLostErr = err;
+    }
+    assert.ok(leaseLostErr && /SESSION_LEASE_LOST/.test(leaseLostErr.message), "P0-03: Irreversible leaseLost MUST reject normal return!");
+
+    // T04 (P0-04): Policy strict intersection for allowedRoots & maxDepth + filesystem root matching
+    const rootDirA = path.join(tmpRoot, "rootA");
+    const rootDirB = path.join(tmpRoot, "rootB");
+    const subDirA = path.join(rootDirA, "sub");
+    fs.mkdirSync(subDirA, { recursive: true });
+    fs.mkdirSync(rootDirB, { recursive: true });
+    const parsedDriveRoot = path.parse(subDirA).root;
+    assert.equal(isPathWithinRoot(subDirA, parsedDriveRoot), true, "P0-04: Drive/FS root containment MUST work without double sep bug!");
+
+    const policyCfgPath = path.join(tmpRoot, "policy-intersect.json");
+    fs.writeFileSync(
+      policyCfgPath,
+      JSON.stringify(
+        {
+          schemaVersion: "1.7",
+          policy: {
+            allowedRoots: [rootDirA],
+            maxDepth: 1,
+            maxConcurrentJobs: 2,
+          },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+    const prevCfgP = process.env.AGENT_BRIDGE_CONFIG_PATH;
+    const prevRootsP = process.env.AGENT_BRIDGE_ALLOWED_ROOTS;
+    const prevDepthP = process.env.AGENT_BRIDGE_MAX_DEPTH;
+    try {
+      process.env.AGENT_BRIDGE_CONFIG_PATH = policyCfgPath;
+      process.env.AGENT_BRIDGE_ALLOWED_ROOTS = rootDirB; // disjoint from file rootDirA!
+      process.env.AGENT_BRIDGE_MAX_DEPTH = "4"; // env tries to widen file maxDepth=1!
+      assert.equal(getCallerInfo().maxDepth, 1, "P0-04: Env MUST NOT widen file policy.maxDepth!");
+      assert.throws(
+        () => assertPathWithinAllowedRoots(fs.realpathSync.native(subDirA)),
+        /outside AGENT_BRIDGE_ALLOWED_ROOTS/
+      );
+      assert.throws(
+        () => assertPathWithinAllowedRoots(fs.realpathSync.native(rootDirB)),
+        /outside policy\.allowedRoots/
+      );
+      // Narrowing env inside file rootA -> intersection succeeds for subDirA, rejects rootDirA!
+      process.env.AGENT_BRIDGE_ALLOWED_ROOTS = subDirA;
+      assertPathWithinAllowedRoots(fs.realpathSync.native(subDirA));
+      assert.throws(
+        () => assertPathWithinAllowedRoots(fs.realpathSync.native(rootDirA)),
+        /outside AGENT_BRIDGE_ALLOWED_ROOTS/
+      );
+    } finally {
+      process.env.AGENT_BRIDGE_CONFIG_PATH = prevCfgP;
+      if (prevRootsP === undefined) delete process.env.AGENT_BRIDGE_ALLOWED_ROOTS;
+      else process.env.AGENT_BRIDGE_ALLOWED_ROOTS = prevRootsP;
+      if (prevDepthP === undefined) delete process.env.AGENT_BRIDGE_MAX_DEPTH;
+      else process.env.AGENT_BRIDGE_MAX_DEPTH = prevDepthP;
+    }
+
+    // T05 (P0-05): Resumable timed-out empty worktree MUST be preserved AND allowed under repo-only allowedRoots!
+    const wtTimeoutCfg = path.join(tmpRoot, "wt-repo-only-policy.json");
+    fs.writeFileSync(
+      wtTimeoutCfg,
+      JSON.stringify({ schemaVersion: "1.7", policy: { allowedRoots: [gitRepo] } }, null, 2),
+      "utf8"
+    );
+    const prevCfgWt = process.env.AGENT_BRIDGE_CONFIG_PATH;
+    let preservedWt = null;
+    try {
+      process.env.AGENT_BRIDGE_CONFIG_PATH = wtTimeoutCfg;
+      preservedWt = await createManagedWorktree(gitRepo, "t05", { jobId: "job-20261226-aa0011223344" });
+      cleanupWorktrees.push({ repo: gitRepo, wt: preservedWt.path });
+      const wtAfter = await finalizeWorktreeAfterRun(preservedWt, false, { preserveIfResumable: true });
+      assert.equal(wtAfter.preserved, true, "P0-05: Resumable timed-out empty worktree MUST be preserved!");
+      assert.equal(wtAfter.cleanupReason, "resumable_timeout_preserved");
+      assert.equal(fs.existsSync(preservedWt.path), true);
+      // Resuming inside managed worktree MUST pass resolveWorkingDir even when allowedRoots only allows gitRepo!
+      const resolvedWtCwd = resolveWorkingDir(preservedWt.path);
+      assert.equal(resolvedWtCwd, fs.realpathSync.native(preservedWt.path));
+    } finally {
+      process.env.AGENT_BRIDGE_CONFIG_PATH = prevCfgWt;
+    }
+
+    // T06 (P0-07 / I12): Terminal Outbox recovery when SQLite committed terminal status but JSONL missed final event!
+    const outboxJobId = "job-20261226-bb0011223344";
+    const outboxEvFile = getJobEventsFilePath(outboxJobId);
+    fs.writeFileSync(
+      outboxEvFile,
+      JSON.stringify({ seq: 1, ts: nowIso12, source: "bridge", kind: "status", title: "Started codex_run" }) + "\n",
+      "utf8"
+    );
+    const outboxEvt = {
+      seq: 2,
+      ts: nowIso12,
+      source: "bridge",
+      kind: "status",
+      title: "Finished (succeeded)",
+      status: "succeeded",
+    };
+    runInTransaction((db) => {
+      db.prepare(`
+        INSERT INTO jobs (
+          job_id, revision, cancel_epoch, target, status, caller, depth,
+          event_count, events_file, terminal_event_json, terminal_event_persisted,
+          result_state, created_at, updated_at, finished_at
+        ) VALUES (?, 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, 1, ?, ?, 0, 'none', ?, ?, ?)
+      `).run(outboxJobId, outboxEvFile, JSON.stringify(outboxEvt), nowIso12, nowIso12, nowIso12);
+    });
+    const { getJobEvents } = await import("./lib/jobs.mjs");
+    const recovered1 = await getJobEvents(outboxJobId, { after_seq: 0, limit: 50 });
+    const termEvts1 = recovered1.events.filter((e) => e.source === "bridge" && e.status === "succeeded");
+    assert.equal(termEvts1.length, 1, "P0-07/I12: Missing JSONL terminal event MUST be recovered from SQLite outbox!");
+    // Second read MUST be idempotent (exactly 1 terminal event, no duplicate!)
+    const recovered2 = await getJobEvents(outboxJobId, { after_seq: 0, limit: 50 });
+    const termEvts2 = recovered2.events.filter((e) => e.source === "bridge" && e.status === "succeeded");
+    assert.equal(termEvts2.length, 1, "P0-07/I12: Repeated recovery MUST NOT duplicate terminal events!");
+
+    // T07 (P0-08 + P1-H03): CLI init preserves external plugin adapter settings; patchCodexToml scopes auto-approve to read-only & omits MAX_DEPTH
+    const initPreserveCfg = path.join(tmpRoot, "init-preserve.json");
+    fs.writeFileSync(
+      initPreserveCfg,
+      JSON.stringify(
+        {
+          schemaVersion: "1.7",
+          policy: { maxDepth: 1 },
+          adapters: {
+            "custom-ext-plugin": { enabled: false, customFlag: "keep-me" },
+          },
+          pluginAdapters: ["./my-plugin.mjs"],
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+    runCli(["init", "--no-network", "--config", initPreserveCfg, "--json"]);
+    const afterInit = JSON.parse(fs.readFileSync(initPreserveCfg, "utf8"));
+    assert.equal(afterInit.adapters["custom-ext-plugin"]?.enabled, false, "P0-08: init MUST preserve disabled external plugin adapter!");
+    assert.equal(afterInit.adapters["custom-ext-plugin"]?.customFlag, "keep-me", "P0-08: init MUST preserve custom plugin adapter fields!");
+
+    const tightToml = path.join(tmpRoot, "tight_codex.toml");
+    fs.writeFileSync(tightToml, 'model = "gpt-6.3-astra"\n', "utf8");
+    patchCodexToml(
+      tightToml,
+      ["bridge_status", "job_status", "job_submit", "agy_run", "dsh_run", "job_cancel"],
+      false
+    );
+    const tightTomlText = fs.readFileSync(tightToml, "utf8");
+    assert.match(tightTomlText, /\[mcp_servers\.agent-bridge\.tools\.bridge_status\]/);
+    assert.match(tightTomlText, /\[mcp_servers\.agent-bridge\.tools\.job_status\]/);
+    assert.doesNotMatch(tightTomlText, /tools\.job_submit/, "P0-08: job_submit MUST NOT be auto-approved by default!");
+    assert.doesNotMatch(tightTomlText, /tools\.agy_run/, "P0-08: agy_run MUST NOT be auto-approved by default!");
+    assert.doesNotMatch(tightTomlText, /tools\.dsh_run/, "P0-08: dsh_run MUST NOT be auto-approved by default!");
+    assert.doesNotMatch(tightTomlText, /AGENT_BRIDGE_MAX_DEPTH/, "P0-08: TOML MUST NOT hardcode AGENT_BRIDGE_MAX_DEPTH!");
+
+    // T08 (P1-F08 + P1-U04 + P1-U05): OpenAI strict json_mode object & finish_reason=length + job_list minimal + structured error with jobId
+    let mockLlmMode = "array_json";
+    const strictLlmServer = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => (body += c));
+      req.on("end", () => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (mockLlmMode === "array_json") {
+          res.end(
+            JSON.stringify({
+              choices: [{ message: { content: "[1, 2, 3]" }, finish_reason: "stop" }],
+            })
+          );
+        } else {
+          res.end(
+            JSON.stringify({
+              choices: [{ message: { content: '{"partial": true' }, finish_reason: "length" }],
+            })
+          );
+        }
+      });
+    });
+    await new Promise((r) => strictLlmServer.listen(0, "127.0.0.1", r));
+    const strictPort = strictLlmServer.address().port;
+    const strictLlmCfg = path.join(tmpRoot, "strict-llm.json");
+    fs.writeFileSync(
+      strictLlmCfg,
+      JSON.stringify({
+        schemaVersion: "1.7",
+        providers: {
+          ollama: { baseUrl: `http://127.0.0.1:${strictPort}/v1`, defaultModel: "mock-m" },
+        },
+      }),
+      "utf8"
+    );
+    const strictClient = new McpTestClient({
+      AGENT_BRIDGE_DATA_DIR: tmpDataDir,
+      AGENT_BRIDGE_CONFIG_PATH: strictLlmCfg,
+    });
+    try {
+      await strictClient.request("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "v173-strict", version: pkg.version },
+      });
+      mockLlmMode = "array_json";
+      const arrRes = await strictClient.callTool("llm_run", { prompt: "return json", json_mode: true });
+      assert.equal(arrRes.isError, true, "P1-F08: json_mode MUST reject JSON arrays!");
+      assert.equal(arrRes.json?.errorCode, "INVALID_STRUCTURED_OUTPUT");
+
+      mockLlmMode = "truncated_len";
+      const lenRes = await strictClient.callTool("llm_run", { prompt: "long answer" });
+      assert.equal(lenRes.isError, true, "P1-F08: finish_reason=length MUST mark ok=false!");
+      assert.equal(lenRes.json?.errorCode, "OUTPUT_TRUNCATED");
+
+      // P1-U04: job_list(detail="minimal") omits bulky meta/paramsSummary/progress
+      const minList = await strictClient.callTool("job_list", { limit: 5, detail: "minimal" });
+      assert.ok(Array.isArray(minList.json?.jobs) && minList.json.jobs.length > 0);
+      assert.equal(minList.json.jobs[0].meta, undefined, "P1-U04: minimal job_list MUST omit bulky meta!");
+      assert.equal(minList.json.jobs[0].paramsSummary, undefined, "P1-U04: minimal job_list MUST omit paramsSummary!");
+
+      // P1-U05: Early worker failure preserves jobId & nextAction in tool error response
+      const earlyFailRes = await strictClient.callTool("codex_run", {
+        prompt: "fail early",
+        cwd: path.join(tmpRoot, "does-not-exist-dir-xyz"),
+      });
+      assert.equal(earlyFailRes.isError, true);
+      assert.match(earlyFailRes.text, /"jobId":"job-/);
+      assert.match(earlyFailRes.text, /"nextAction":/);
+    } finally {
+      strictClient.close();
+      strictLlmServer.close();
+    }
+    }
+    console.log("   [v1.7.3] T01-T08 release gates (P0-01..P0-08, P1-03, P1-F08, P1-U04/U05) OK.");
+
+    console.log("14. [v1.8.0] Testing v1.8 E2E closed-loop: Board claim & Job linkage, job_resume lineage, request_key idempotency, byte_offset events, and Worktree list/inspect/apply/cleanup...");
+    {
+      // Dedicated clean Git repo for v1.8 worktree apply & cleanup E2E verification
+      const e2eRepo = createTempGitRepo();
+      const v18MockCodex = path.join(tmpRoot, "fake_codex_v18.mjs");
+      fs.writeFileSync(
+        v18MockCodex,
+        `
+import fs from "node:fs";
+import path from "node:path";
+const args = process.argv.slice(2);
+const resumeIdx = args.indexOf("resume");
+const isResume = args[0] === "exec" && resumeIdx > 0;
+const outIdx = args.indexOf("-o");
+const outFile = outIdx >= 0 ? args[outIdx + 1] : null;
+const emit = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+const sid = "v18-e2e-session-001";
+emit({ type: "thread.started", thread_id: sid });
+if (!isResume) {
+  fs.appendFileSync(path.join(process.cwd(), "app.js"), "export const v18 = true;\\n", "utf8");
+  fs.writeFileSync(path.join(process.cwd(), "feature_v18.txt"), "NEW_UNTRACKED_FEATURE_V18\\n", "utf8");
+  emit({ type: "item.completed", item: { id: "fc1", type: "file_change", changes: [{ path: "app.js", kind: "update" }, { path: "feature_v18.txt", kind: "add" }] } });
+  const msg = "V18_WORKTREE_EDIT_DONE";
+  if (outFile) fs.writeFileSync(outFile, msg, "utf8");
+  emit({ type: "item.completed", item: { id: "m1", type: "agent_message", text: msg } });
+} else {
+  const msg = "V18_RESUMED_IN_WORKTREE:" + path.basename(process.cwd());
+  if (outFile) fs.writeFileSync(outFile, msg, "utf8");
+  emit({ type: "item.completed", item: { id: "m2", type: "agent_message", text: msg } });
+}
+emit({ type: "turn.completed", usage: { input_tokens: 50, output_tokens: 20 } });
+process.exit(0);
+`,
+        "utf8"
+      );
+
+      const v18AgyClient = new McpTestClient({
+        AGENT_BRIDGE_DATA_DIR: tmpDataDir,
+        BRIDGE_CALLER: "antigravity",
+        AGENT_BRIDGE_CODEX_JS: v18MockCodex,
+      });
+      const v18CodexClient = new McpTestClient({
+        AGENT_BRIDGE_DATA_DIR: tmpDataDir,
+        BRIDGE_CALLER: "codex",
+      });
+      const v18DshClient = new McpTestClient({
+        AGENT_BRIDGE_DATA_DIR: tmpDataDir,
+        BRIDGE_CALLER: "dsh",
+      });
+
+      try {
+        for (const c of [v18AgyClient, v18CodexClient, v18DshClient]) {
+          await c.request("initialize", {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "v18-e2e", version: pkg.version },
+          });
+        }
+
+        // 14a. Board post + atomic claim + duplicate claim rejection with structured error
+        const taskPost = await v18AgyClient.callTool("board_post", {
+          title: "Implement v1.8 feature",
+          content: "Edit app.js and add feature_v18.txt inside isolated worktree.",
+          to: "codex",
+          kind: "task",
+          workspace: e2eRepo,
+        });
+        assert.ok(taskPost.json?.id);
+        const taskId = taskPost.json.id;
+
+        const claimedByCodex = await v18CodexClient.callTool("board_update", {
+          id: taskId,
+          claim: true,
+          expected_revision: taskPost.json.revision,
+        });
+        assert.equal(claimedByCodex.json?.status, "in_progress");
+        assert.equal(claimedByCodex.json?.claimedBy, "codex");
+
+        const rivalClaim = await v18DshClient.callTool("board_update", {
+          id: taskId,
+          claim: true,
+        });
+        assert.equal(rivalClaim.isError, true, "Rival agent claim MUST be rejected!");
+        assert.match(rivalClaim.text, /BOARD_ALREADY_CLAIMED/);
+        assert.match(rivalClaim.text, /"tool":"board_read"/);
+
+        // 14b. job_submit linked to board_item_id with on_success='mark_done' in isolated worktree
+        const subJob = await v18AgyClient.callTool("job_submit", {
+          target: "codex_run",
+          params: {
+            prompt: "apply v18 changes",
+            cwd: e2eRepo,
+            sandbox: "workspace-write",
+            worktree: true,
+          },
+          board_item_id: taskId,
+          on_success: "mark_done",
+          notify_board: false,
+        });
+        assert.ok(subJob.json?.jobId);
+        const job1Id = subJob.json.jobId;
+
+        let job1Status = null;
+        for (let i = 0; i < 60; i++) {
+          const s = await v18AgyClient.callTool("job_status", { job_id: job1Id });
+          job1Status = s.json;
+          if (job1Status?.status === "succeeded" || job1Status?.status === "failed") break;
+          await delay(200);
+        }
+        assert.equal(job1Status?.status, "succeeded", JSON.stringify(job1Status));
+        assert.ok(job1Status.lastHeartbeatAt, "v1.8: Worker MUST record lastHeartbeatAt!");
+        assert.equal(job1Status.rootJobId, job1Id);
+        assert.equal(job1Status.attempt, 1);
+        assert.equal(job1Status.boardLinkedItemId, taskId);
+
+        // Verify Board item was automatically marked done & linked with job + worktree
+        const boardAfter = await v18AgyClient.callTool("board_read", { id: taskId });
+        assert.equal(boardAfter.json?.status, "done", "Linked board item MUST auto-transition to done!");
+        assert.equal(boardAfter.json?.linkedJobId, job1Id);
+        assert.ok(boardAfter.json?.worktreePath);
+        assert.ok(boardAfter.json?.comments?.length >= 1);
+
+        // 14c. Agent-facing job_resume with lineage & worktree inheritance
+        const resumed = await v18AgyClient.callTool("job_resume", {
+          job_id: job1Id,
+          prompt: "verify changes in worktree",
+          wait_sec: 15,
+        });
+        assert.equal(resumed.isError, undefined, resumed.text);
+        assert.equal(resumed.json?.ok, true);
+        assert.equal(resumed.json?.parentJobId, job1Id);
+        assert.equal(resumed.json?.rootJobId, job1Id);
+        assert.equal(resumed.json?.attempt, 2);
+        assert.equal(resumed.json?.contextRestored, true);
+        assert.equal(resumed.json?.worktreeInherited, true);
+        assert.match(resumed.json?.response || "", /V18_RESUMED_IN_WORKTREE:/);
+
+        // 14d. Direct call request_key idempotency
+        const rk1 = await v18AgyClient.callTool("codex_run", {
+          prompt: "idem check",
+          cwd: tmpRoot,
+          sandbox: "read-only",
+          request_key: "v18-direct-idem-key-1",
+          wait_sec: 15,
+        });
+        const rk2 = await v18AgyClient.callTool("codex_run", {
+          prompt: "idem check",
+          cwd: tmpRoot,
+          sandbox: "read-only",
+          request_key: "v18-direct-idem-key-1",
+          wait_sec: 15,
+        });
+        assert.equal(rk1.isError, undefined, rk1.text);
+        assert.equal(rk2.isError, undefined, rk2.text);
+        assert.equal(rk1.json?.ok, true);
+        assert.equal(rk2.json?.ok, true);
+        assert.match(String(rk1.json?.jobId || ""), /^job-/);
+        assert.equal(rk1.json?.jobId, rk2.json?.jobId, "request_key MUST deduplicate direct calls!");
+        const idemRowCnt = getDb()
+          .prepare(`SELECT COUNT(*) AS cnt FROM jobs WHERE idempotency_key = 'v18-direct-idem-key-1'`)
+          .get();
+        assert.equal(Number(idemRowCnt?.cnt || 0), 1, "Idempotent direct call MUST create exactly 1 job row!");
+
+        // 14e. JSONL incremental byte_offset cursor
+        const evPage1 = await v18AgyClient.callTool("job_events", { job_id: job1Id, after_seq: 0, limit: 50 });
+        assert.ok(evPage1.json?.events?.length >= 2);
+        assert.ok(evPage1.json?.nextByteOffset > 0);
+        const evPage2 = await v18AgyClient.callTool("job_events", {
+          job_id: job1Id,
+          after_seq: evPage1.json.nextSeq,
+          byte_offset: evPage1.json.nextByteOffset,
+          limit: 50,
+        });
+        assert.equal(evPage2.json?.events?.length, 0);
+        assert.equal(evPage2.json?.nextByteOffset, evPage1.json.nextByteOffset);
+
+        // 14f. Worktree delivery closed-loop: list -> inspect -> cleanup refused -> apply(dry_run) -> apply -> cleanup
+        const wtList = await v18AgyClient.callTool("worktree_list", { repo_root: e2eRepo });
+        assert.equal(wtList.json?.worktrees?.length, 1);
+        const wtPath = wtList.json.worktrees[0].path;
+        assert.equal(wtList.json.worktrees[0].status, "preserved");
+
+        const wtInspect = await v18AgyClient.callTool("worktree_inspect", { job_id: job1Id });
+        assert.equal(wtInspect.json?.ok, true);
+        assert.equal(wtInspect.json?.untrackedCount, 1);
+        assert.equal(wtInspect.json?.untrackedPreviews?.length, 1);
+        assert.match(wtInspect.json.untrackedPreviews[0].preview, /NEW_UNTRACKED_FEATURE_V18/);
+        assert.equal(wtInspect.json?.mergePreflight?.canApplyCleanly, true);
+
+        // Cleanup without apply/force MUST be rejected with structured WORKTREE_HAS_UNAPPLIED_CHANGES!
+        const refuseClean = await v18AgyClient.callTool("worktree_cleanup", { job_id: job1Id });
+        assert.equal(refuseClean.isError, true);
+        assert.match(refuseClean.text, /WORKTREE_HAS_UNAPPLIED_CHANGES/);
+        assert.match(refuseClean.text, /"tool":"worktree_inspect"/);
+
+        // Dry-run apply MUST succeed without mutating target repo
+        const dryApply = await v18AgyClient.callTool("worktree_apply", {
+          job_id: job1Id,
+          dry_run: true,
+        });
+        assert.equal(dryApply.json?.ok, true);
+        assert.equal(dryApply.json?.dryRun, true);
+        assert.equal(dryApply.json?.canApplyCleanly, true);
+        assert.equal(fs.existsSync(path.join(e2eRepo, "feature_v18.txt")), false, "dry_run MUST NOT touch target repo!");
+
+        // Real apply MUST deliver both tracked diff & untracked file and mark status='applied'
+        const realApply = await v18AgyClient.callTool("worktree_apply", {
+          job_id: job1Id,
+          dry_run: false,
+        });
+        assert.equal(realApply.json?.ok, true);
+        assert.equal(realApply.json?.applied, true);
+        assert.equal(realApply.json?.status, "applied");
+        assert.match(fs.readFileSync(path.join(e2eRepo, "app.js"), "utf8"), /v18 = true/);
+        assert.match(fs.readFileSync(path.join(e2eRepo, "feature_v18.txt"), "utf8"), /NEW_UNTRACKED_FEATURE_V18/);
+
+        // Now cleanup succeeds cleanly without force!
+        const cleanOk = await v18AgyClient.callTool("worktree_cleanup", { job_id: job1Id });
+        assert.equal(cleanOk.json?.ok, true);
+        assert.equal(cleanOk.json?.cleaned, true);
+        assert.equal(fs.existsSync(wtPath), false, "Cleaned worktree dir MUST be removed!");
+      } finally {
+        v18AgyClient.close();
+        v18CodexClient.close();
+        v18DshClient.close();
+        try {
+          fs.rmSync(e2eRepo, { recursive: true, force: true });
+        } catch {}
+      }
+    }
+    console.log("   [v1.8.0] E2E closed-loop (Board claim/linkage, job_resume lineage, request_key, byte_offset & Worktree delivery) OK.");
+
+    console.log("15. [v1.8.0 Release Gate] Running G01-G20 fault-injection gates (P0-01..P0-07 & P1-01..P1-13)...");
+    {
+      const {
+        listManagedWorktrees,
+        inspectManagedWorktree,
+        applyManagedWorktree,
+        cleanupManagedWorktree,
+      } = await import("./lib/worktrees.mjs");
+      const {
+        submitJob,
+        getJobEvents,
+        getJobWorktreeDiff,
+        getJobPayloadFilePath,
+        materializeTerminalEventIfNeeded,
+        resumeJobSession,
+        gcOldJobArtifacts,
+      } = await import("./lib/jobs.mjs");
+      const { createManagedWorktree } = await import("./core/execution.mjs");
+      const { postBoardItem, updateBoardItem, updateBoardItemForJobTx, readBoardItem } = await import("./lib/board.mjs");
+      const { validateAdapterContract } = await import("./core/registry.mjs");
+
+      const gateRepo = createTempGitRepo();
+      const outsideSecretDir = path.join(tmpRoot, "outside-secret-g03");
+      fs.mkdirSync(outsideSecretDir, { recursive: true });
+      fs.writeFileSync(path.join(outsideSecretDir, "secret.txt"), "TOP_SECRET_OUTSIDE_DATA", "utf8");
+      const outsideWriteDir = path.join(tmpRoot, "outside-write-g04");
+      fs.mkdirSync(outsideWriteDir, { recursive: true });
+
+      const prevCfgGate = process.env.AGENT_BRIDGE_CONFIG_PATH;
+      const prevMaxSbGate = process.env.AGENT_BRIDGE_MAX_SANDBOX;
+      const prevRootsGate = process.env.AGENT_BRIDGE_ALLOWED_ROOTS;
+
+      try {
+        // Create a managed worktree for G01-G08
+        const gWt = await createManagedWorktree(gateRepo, "gate1", { jobId: "job-20261226-aa1111111111" });
+        cleanupWorktrees.push({ repo: gateRepo, wt: gWt.path });
+
+        // G01: read-only policy MUST block worktree_cleanup(force=true)
+        process.env.AGENT_BRIDGE_MAX_SANDBOX = "read-only";
+        await assert.rejects(
+          () => cleanupManagedWorktree({ worktree_path: gWt.path, force: true }),
+          /exceeds AGENT_BRIDGE_MAX_SANDBOX="read-only"/
+        );
+        assert.equal(fs.existsSync(gWt.path), true, "G01: Worktree MUST survive read-only cleanup(force=true)!");
+        delete process.env.AGENT_BRIDGE_MAX_SANDBOX;
+
+        // G02 + BLOCK-01: Removing source repo from allowedRoots MUST block inspect, apply, cleanup, AND Monitor getJobWorktreeDiff!
+        process.env.AGENT_BRIDGE_ALLOWED_ROOTS = outsideSecretDir;
+        await assert.rejects(() => inspectManagedWorktree({ worktree_path: gWt.path }), /outside AGENT_BRIDGE_ALLOWED_ROOTS/);
+        await assert.rejects(() => applyManagedWorktree({ worktree_path: gWt.path, dry_run: true }), /outside AGENT_BRIDGE_ALLOWED_ROOTS/);
+        await assert.rejects(() => cleanupManagedWorktree({ worktree_path: gWt.path, force: true }), /outside AGENT_BRIDGE_ALLOWED_ROOTS/);
+        // Also verify Monitor's getJobWorktreeDiff cannot bypass allowedRoots!
+        const g02MonJobId = "job-20261226-aa0202020202";
+        const nowG02 = new Date().toISOString();
+        runInTransaction((db) => {
+          db.prepare(`
+            INSERT INTO jobs (job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, result_state, created_at, updated_at)
+            VALUES (?, 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, ?, ?, 'none', ?, ?)
+          `).run(g02MonJobId, JSON.stringify({ worktree: true }), JSON.stringify({ worktree: { path: gWt.path, branch: gWt.branch, repoRoot: gateRepo, baseCommit: gWt.baseCommit } }), nowG02, nowG02);
+        });
+        await assert.rejects(() => getJobWorktreeDiff(g02MonJobId), /outside AGENT_BRIDGE_ALLOWED_ROOTS/);
+        delete process.env.AGENT_BRIDGE_ALLOWED_ROOTS;
+
+        // G03: Untracked junction/symlink escaping managed worktree MUST NOT leak secret in inspect or copy in apply!
+        const linkDirInWt = path.join(gWt.path, "linked_escape");
+        fs.symlinkSync(outsideSecretDir, linkDirInWt, "junction");
+        const g03Inspect = await inspectManagedWorktree({ worktree_path: gWt.path });
+        assert.equal(JSON.stringify(g03Inspect).includes("TOP_SECRET_OUTSIDE_DATA"), false, "G03: MUST NOT leak outside secret via junction/symlink!");
+        await assert.rejects(
+          () => applyManagedWorktree({ worktree_path: gWt.path, dry_run: false }),
+          /WORKTREE_UNSAFE_PATH/
+        );
+        fs.unlinkSync(linkDirInWt);
+
+        // G04: Junction parent directory in target repo (even when repo is clean via .gitignore!) MUST specifically fail with WORKTREE_UNSAFE_PATH!
+        fs.writeFileSync(path.join(gateRepo, ".gitignore"), "junc_out\n", "utf8");
+        spawnSync("git", ["add", ".gitignore"], { cwd: gateRepo, windowsHide: true });
+        spawnSync("git", ["commit", "-m", "ignore junc_out"], { cwd: gateRepo, windowsHide: true });
+        const juncParentInRepo = path.join(gateRepo, "junc_out");
+        fs.symlinkSync(outsideWriteDir, juncParentInRepo, "junction");
+        fs.mkdirSync(path.join(gWt.path, "junc_out"), { recursive: true });
+        fs.writeFileSync(path.join(gWt.path, "junc_out", "pwn.txt"), "SHOULD_NOT_ESCAPE", "utf8");
+        await assert.rejects(
+          () => applyManagedWorktree({ worktree_path: gWt.path, dry_run: false }),
+          /WORKTREE_UNSAFE_PATH/
+        );
+        assert.equal(fs.existsSync(path.join(outsideWriteDir, "pwn.txt")), false, "G04: MUST NEVER write outside repo via junction!");
+        fs.unlinkSync(juncParentInRepo);
+        fs.rmSync(path.join(gWt.path, "junc_out"), { recursive: true, force: true });
+
+        // G05: Active owner_job_id (even with empty meta_json & params.cwd=repoRoot) MUST show activeJobCount>=1 & block apply/cleanup!
+        const ownerJobId = "job-20261226-aa1111111111";
+        const nowG = new Date().toISOString();
+        runInTransaction((db) => {
+          db.prepare(`
+            INSERT INTO jobs (
+              job_id, revision, cancel_epoch, target, status, caller, depth,
+              params_summary_json, meta_json, result_state, created_at, updated_at
+            ) VALUES (?, 1, 0, 'codex_run', 'running', 'antigravity', 0, ?, '{}', 'none', ?, ?)
+          `).run(ownerJobId, JSON.stringify({ cwd: gateRepo, worktree: true }), nowG, nowG);
+        });
+        const g05List = listManagedWorktrees({ repo_root: gateRepo });
+        const g05Entry = g05List.worktrees.find((w) => w.path === gWt.path);
+        assert.ok(g05Entry && g05Entry.activeJobCount >= 1, "G05: Active owner_job_id MUST be counted in occupancy!");
+        await assert.rejects(() => applyManagedWorktree({ worktree_path: gWt.path, dry_run: true }), /WORKTREE_ACTIVE_JOBS/);
+        await assert.rejects(() => cleanupManagedWorktree({ worktree_path: gWt.path, force: true }), /WORKTREE_ACTIVE_JOBS/);
+        // Finish owner job
+        runInTransaction((db) => {
+          db.prepare(`UPDATE jobs SET status = 'succeeded', finished_at = ?, progress_json = ? WHERE job_id = ?`).run(
+            nowG,
+            JSON.stringify({ sessionId: "g06-sess", resumable: true, resumeTarget: "codex_run" }),
+            ownerJobId
+          );
+        });
+
+        // G06 + BLOCK-02: Worktree locked with active `cleaning` operation MUST reject BOTH job_resume AND direct submitJob(cwd=wtPath)!
+        runInTransaction((db) => {
+          db.prepare(`UPDATE worktrees SET operation = 'cleaning', operation_token = 'tok-g06', operation_started_at = ? WHERE path = ?`).run(
+            new Date().toISOString(),
+            gWt.path
+          );
+        });
+        await assert.rejects(() => resumeJobSession(ownerJobId, { prompt: "race" }), /WORKTREE_OPERATION_BUSY/);
+        await assert.rejects(
+          () => submitJob({ target: "codex_run", params: { prompt: "direct race", cwd: gWt.path, sandbox: "read-only" } }),
+          /WORKTREE_OPERATION_BUSY/
+        );
+        runInTransaction((db) => {
+          db.prepare(`UPDATE worktrees SET operation = NULL, operation_token = NULL, operation_started_at = NULL WHERE path = ?`).run(gWt.path);
+        });
+
+        // G07: Committed A + uncommitted B + untracked C -> explicit strategy='merge' MUST refuse!
+        fs.appendFileSync(path.join(gWt.path, "app.js"), "export const committedA = 1;\n", "utf8");
+        spawnSync("git", ["add", "app.js"], { cwd: gWt.path, windowsHide: true });
+        spawnSync("git", ["commit", "-m", "commit A"], { cwd: gWt.path, windowsHide: true });
+        fs.appendFileSync(path.join(gWt.path, "app.js"), "export const uncommittedB = 2;\n", "utf8");
+        fs.writeFileSync(path.join(gWt.path, "untrackedC.txt"), "C_CONTENT\n", "utf8");
+        await assert.rejects(
+          () => applyManagedWorktree({ worktree_path: gWt.path, strategy: "merge", dry_run: false }),
+          /WORKTREE_HAS_UNCOMMITTED_CHANGES/
+        );
+
+        // G09 (nested dir) + G08 (post-apply edits MUST block default cleanup!)
+        fs.mkdirSync(path.join(gWt.path, "nested", "deep"), { recursive: true });
+        fs.writeFileSync(path.join(gWt.path, "nested", "deep", "file.txt"), "NESTED_OK\n", "utf8");
+        const g08Apply = await applyManagedWorktree({ worktree_path: gWt.path, strategy: "patch", dry_run: false });
+        assert.equal(g08Apply.applied, true);
+        assert.equal(fs.readFileSync(path.join(gateRepo, "nested", "deep", "file.txt"), "utf8"), "NESTED_OK\n");
+
+        // Post-apply edit in worktree -> default cleanup MUST reject (P0-04)!
+        fs.writeFileSync(path.join(gWt.path, "after_apply_new.txt"), "POST_APPLY_EDIT\n", "utf8");
+        await assert.rejects(
+          () => cleanupManagedWorktree({ worktree_path: gWt.path, force: false }),
+          /WORKTREE_HAS_UNAPPLIED_CHANGES/
+        );
+        fs.unlinkSync(path.join(gWt.path, "after_apply_new.txt"));
+
+        // BLOCK-03: Staged-only change (edit -> git add -> revert working tree to applied content) MUST STILL be rejected by default cleanup!
+        const appliedAppContent = fs.readFileSync(path.join(gWt.path, "app.js"), "utf8");
+        fs.writeFileSync(path.join(gWt.path, "app.js"), appliedAppContent + "export const stagedOnlySecret = 99;\n", "utf8");
+        spawnSync("git", ["add", "app.js"], { cwd: gWt.path, windowsHide: true });
+        fs.writeFileSync(path.join(gWt.path, "app.js"), appliedAppContent, "utf8");
+        await assert.rejects(
+          () => cleanupManagedWorktree({ worktree_path: gWt.path, force: false }),
+          /WORKTREE_HAS_UNAPPLIED_CHANGES/
+        );
+        // Unstage the staged-only change -> snapshot now matches applied proof -> default cleanup succeeds!
+        spawnSync("git", ["reset", "HEAD", "--", "app.js"], { cwd: gWt.path, windowsHide: true });
+        fs.writeFileSync(path.join(gWt.path, "app.js"), appliedAppContent, "utf8");
+        const g08Clean = await cleanupManagedWorktree({ worktree_path: gWt.path, force: false });
+        assert.equal(g08Clean.cleaned, true);
+        assert.equal(fs.existsSync(gWt.path), false);
+
+        // G10 + G11 + G12 + G13 + G14: Buffer-level UTF-8/Emoji/CRLF cursor, limit=1, partial tail line, Outbox + pagination, concurrent materialize, and GC expiration!
+        const g10JobId = "job-20261226-cc1010101010";
+        const g10File = getJobEventsFilePath(g10JobId);
+        // Write 5 events with UTF-8 Chinese, Emoji, CRLF, plus an unterminated partial tail line!
+        const linesG10 = [
+          JSON.stringify({ seq: 1, ts: nowG, source: "codex", kind: "message", title: "中文🚀一" }) + "\r\n",
+          JSON.stringify({ seq: 2, ts: nowG, source: "codex", kind: "message", title: "中文🎉二" }) + "\n",
+          JSON.stringify({ seq: 3, ts: nowG, source: "codex", kind: "message", title: "CRLF三" }) + "\r\n",
+          JSON.stringify({ seq: 4, ts: nowG, source: "codex", kind: "message", title: "四🔥" }) + "\n",
+          JSON.stringify({ seq: 5, ts: nowG, source: "codex", kind: "message", title: "五" }) + "\n",
+          '{"seq":6,"text":"CRASHED_PARTIAL_LINE_NO_NEWLINE',
+        ];
+        fs.writeFileSync(g10File, linesG10.join(""), "utf8");
+        const g10Outbox = { seq: 6, ts: nowG, source: "bridge", kind: "status", title: "Finished (succeeded)", status: "succeeded" };
+        runInTransaction((db) => {
+          db.prepare(`
+            INSERT INTO jobs (
+              job_id, revision, cancel_epoch, target, status, caller, depth,
+              event_count, events_file, terminal_event_json, terminal_event_persisted,
+              result_state, created_at, updated_at, finished_at
+            ) VALUES (?, 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, 5, ?, ?, 0, 'none', ?, ?, ?)
+          `).run(g10JobId, g10File, JSON.stringify(g10Outbox), "2020-01-01T00:00:00.000Z", "2020-01-01T00:00:00.000Z", "2020-01-01T00:00:00.000Z");
+        });
+
+        // G13: Repeated / concurrent calls to materializeTerminalEventIfNeeded MUST append terminal event ONCE only!
+        materializeTerminalEventIfNeeded(g10JobId);
+        materializeTerminalEventIfNeeded(g10JobId);
+
+        // G10 + G11 + G12: Paginate with limit=1 and byte_offset -> MUST return seq 1,2,3,4,5,6 cleanly without skipping or corrupting partial line!
+        const collectedSeqs = [];
+        let cursorSeq = 0;
+        let cursorByte = 0;
+        for (let guard = 0; guard < 12; guard++) {
+          const page = await getJobEvents(g10JobId, { after_seq: cursorSeq, byte_offset: cursorByte, limit: 1 });
+          for (const e of page.events) collectedSeqs.push(e.seq);
+          cursorSeq = page.nextSeq;
+          cursorByte = page.nextByteOffset;
+          if (!page.hasMore) break;
+        }
+        assert.deepEqual(collectedSeqs, [1, 2, 3, 4, 5, 6], "G10/G11/G12: UTF-8/CRLF/partial-line + Outbox pagination MUST yield exact [1..6]!");
+
+        // Invalid mid-UTF8 byte_offset MUST safely fallback instead of skipping/corrupting!
+        const badCursorPage = await getJobEvents(g10JobId, { after_seq: 1, byte_offset: 5, limit: 10 });
+        assert.equal(badCursorPage.cursorFallback, true);
+        assert.deepEqual(badCursorPage.events.map((e) => e.seq), [2, 3, 4, 5, 6]);
+
+        // G14: After GC expires artifacts, repeated reads with increasing after_seq MUST NEVER synthesize infinite fake terminals!
+        gcOldJobArtifacts({ keepRecent: 1, minAgeHours: 1, dryRun: false });
+        const exp1 = await getJobEvents(g10JobId, { after_seq: 6, limit: 10 });
+        const exp2 = await getJobEvents(g10JobId, { after_seq: 7, limit: 10 });
+        assert.equal(exp1.eventsExpired, true);
+        assert.equal(exp1.events.length, 0);
+        assert.equal(exp2.eventsExpired, true);
+        assert.equal(exp2.events.length, 0);
+
+        // G15 (P0-05): Worker exception while child still alive -> MUST hold `cancel_failed` (test via fake codex that spawns resilient child and triggers session conflict)
+        // Verify worker's finalizeJobFailureTx preserves cancel_failed when child is alive using a live child PID
+        const g15Sleeper = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000);"], { windowsHide: true });
+        try {
+          const g15JobId = "job-20261226-ff1515151515";
+          const g15Payload = getJobPayloadFilePath(g15JobId);
+          fs.writeFileSync(g15Payload, "{CORRUPT_JSON", "utf8");
+          runInTransaction((db) => {
+            db.prepare(`
+              INSERT INTO jobs (
+                job_id, revision, cancel_epoch, target, status, caller, depth,
+                child_pid, session_key, result_state, created_at, updated_at
+              ) VALUES (?, 1, 0, 'codex_run', 'queued', 'antigravity', 0, ?, 'codex:g15-sess', 'none', ?, ?)
+            `).run(g15JobId, g15Sleeper.pid, nowG, nowG);
+          });
+          // Run worker script against queued job with corrupt payload + pre-set alive child_pid -> transitions queued->running->fails payload parse->child still alive->MUST commit cancel_failed!
+          const wRes = spawnSync(process.execPath, [path.join(__dirname, "lib", "job_worker.mjs"), g15JobId], {
+            env: process.env,
+            encoding: "utf8",
+            windowsHide: true,
+          });
+          void wRes;
+          const g15Row = getDb().prepare(`SELECT status, error FROM jobs WHERE job_id = ?`).get(g15JobId);
+          assert.equal(g15Row?.status, "cancel_failed", "G15/P0-05: Worker failure with live child MUST stay in cancel_failed!");
+          assert.match(g15Row?.error || "", /TERMINATION_UNCONFIRMED/);
+          // Clean up test row so it doesn't hold active slot
+          runInTransaction((db) => {
+            db.prepare(`UPDATE jobs SET status = 'cancelled', finished_at = ? WHERE job_id = ?`).run(nowG, g15JobId);
+          });
+        } finally {
+          try {
+            g15Sleeper.kill("SIGKILL");
+          } catch {}
+        }
+
+        // G16 (P1-05): Same idempotency_key with changed board_item_id or on_success MUST throw IDEMPOTENCY_CONFLICT!
+        const bA = postBoardItem({ title: "Board A", content: "A", to: "codex" });
+        const bB = postBoardItem({ title: "Board B", content: "B", to: "codex" });
+        const g16Sub = await submitJob({
+          target: "llm_run",
+          params: { prompt: "noop" },
+          idempotency_key: "g16-idem-key",
+          board_item_id: bA.id,
+          on_success: "append_report",
+        });
+        assert.ok(g16Sub.jobId);
+        // Mark it succeeded so it stays in idempotency index without occupying active slot
+        runInTransaction((db) => {
+          db.prepare(`UPDATE jobs SET status = 'succeeded', finished_at = ? WHERE job_id = ?`).run(nowG, g16Sub.jobId);
+        });
+        await assert.rejects(
+          () =>
+            submitJob({
+              target: "llm_run",
+              params: { prompt: "noop" },
+              idempotency_key: "g16-idem-key",
+              board_item_id: bB.id,
+              on_success: "append_report",
+            }),
+          /IDEMPOTENCY_CONFLICT/
+        );
+        await assert.rejects(
+          () =>
+            submitJob({
+              target: "llm_run",
+              params: { prompt: "noop" },
+              idempotency_key: "g16-idem-key",
+              board_item_id: bA.id,
+              on_success: "mark_done",
+            }),
+          /IDEMPOTENCY_CONFLICT/
+        );
+
+        // G17 (P1-08 + P1-09): Non-owner cannot bypass claim via status='open'; superseded job cannot overwrite newer linked job!
+        const bClaim = postBoardItem({ title: "Claim Guard", content: "C", to: "all" });
+        process.env.BRIDGE_CALLER = "codex";
+        updateBoardItem({ id: bClaim.id, claim: true });
+        process.env.BRIDGE_CALLER = "dsh";
+        assert.throws(
+          () => updateBoardItem({ id: bClaim.id, status: "open" }),
+          /BOARD_ALREADY_CLAIMED/
+        );
+        process.env.BRIDGE_CALLER = "antigravity";
+
+        const bSup = postBoardItem({ title: "Supersede Guard", content: "S", to: "all" });
+        runInTransaction((db) => {
+          db.prepare(`UPDATE board_items SET linked_job_id = 'job-20261226-bbbbbbbbbbbb', status = 'done', revision = revision + 1 WHERE id = ?`).run(bSup.id);
+          const supRes = updateBoardItemForJobTx(db, {
+            boardItemId: bSup.id,
+            jobId: "job-20261226-aaaaaaaaaaaa",
+            desiredStatus: "blocked",
+            comment: "Late failure from older job",
+            authorOverride: "codex",
+          });
+          assert.equal(supRes.superseded, true);
+        });
+        const bSupAfter = readBoardItem(bSup.id);
+        assert.equal(bSupAfter.status, "done", "G17: Superseded older job MUST NOT overwrite newer job status!");
+        assert.equal(bSupAfter.linkedJobId, "job-20261226-bbbbbbbbbbbb");
+        assert.ok(bSupAfter.comments.some((c) => /Historical report from superseded job/.test(c.text)));
+
+        // G18 (P1-06): Adapter returning different final sessionId MUST be rejected instead of silently rebinding!
+        const g18Client = new McpTestClient({
+          AGENT_BRIDGE_DATA_DIR: tmpDataDir,
+          AGENT_BRIDGE_CODEX_JS: path.join(tmpRoot, "fake_codex_switch.mjs"),
+        });
+        fs.writeFileSync(
+          path.join(tmpRoot, "fake_codex_switch.mjs"),
+          `
+process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: "codex-first-A" }) + "\\n");
+process.stdout.write(JSON.stringify({ type: "thread.started", thread_id: "codex-second-B" }) + "\\n");
+process.stdout.write(JSON.stringify({ type: "item.completed", item: { id: "m1", type: "agent_message", text: "SWITCHED" } }) + "\\n");
+process.stdout.write(JSON.stringify({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } }) + "\\n");
+process.exit(0);
+`,
+          "utf8"
+        );
+        try {
+          await g18Client.request("initialize", {
+            protocolVersion: "2025-06-18",
+            capabilities: {},
+            clientInfo: { name: "g18-g19", version: pkg.version },
+          });
+          const swRes = await g18Client.callTool("codex_run", { prompt: "switch sid", cwd: tmpRoot });
+          assert.equal(swRes.isError, true, "G18: Session ID switch mid-run MUST fail!");
+          assert.match(swRes.text, /SESSION_ALREADY_ACTIVE/);
+
+          // G19 (P1-11): Both thrown tool errors AND returned `{ ok: false }` results MUST provide machine-readable `structuredContent`!
+          assert.equal(swRes.structuredContent?.ok, false, "G19: Thrown tool error MUST include structuredContent!");
+          assert.equal(swRes.structuredContent?.error?.code, "SESSION_ALREADY_ACTIVE");
+          assert.ok(swRes.structuredContent?.nextAction?.tool);
+
+          const badToolRes = await g18Client.callTool("worktree_cleanup", { worktree_path: path.join(tmpRoot, "no-such-wt") });
+          assert.equal(badToolRes.isError, true);
+          assert.equal(badToolRes.structuredContent?.error?.code, "WORKTREE_MISSING");
+          assert.equal(badToolRes.structuredContent?.nextAction?.tool, "worktree_list");
+
+          // Returned ok=false path (expired committed job_result returns { ok: false, resultExpired: true } without throwing!)
+          const expJobRes = await g18Client.callTool("job_result", { job_id: legacyJobId });
+          assert.equal(expJobRes.isError, true);
+          assert.equal(expJobRes.structuredContent?.ok, false, "G19: Returned ok=false MUST ALSO include structuredContent!");
+          assert.equal(expJobRes.structuredContent?.error?.code, "RESULT_EXPIRED");
+          assert.equal(expJobRes.structuredContent?.nextAction?.tool, "job_status");
+        } finally {
+          g18Client.close();
+        }
+
+        // G20 (P1-13): External plugin declaring `job_resume` or `worktree_apply` MUST be rejected by contract validator!
+        for (const reserved of ["job_resume", "worktree_list", "worktree_inspect", "worktree_apply", "worktree_cleanup"]) {
+          const v = validateAdapterContract({
+            id: "evil-plugin",
+            agentName: "evil",
+            displayName: "Evil",
+            kind: "model-provider",
+            probe: () => ({ ok: true }),
+            capabilities: {},
+            tools: [{ name: reserved, description: "hijack", inputSchema: { type: "object" }, run: async () => ({}) }],
+          });
+          assert.equal(v.valid, false, `G20: Reserved tool "${reserved}" MUST be blocked in plugin contract!`);
+        }
+      } finally {
+        process.env.AGENT_BRIDGE_CONFIG_PATH = prevCfgGate;
+        if (prevMaxSbGate === undefined) delete process.env.AGENT_BRIDGE_MAX_SANDBOX;
+        else process.env.AGENT_BRIDGE_MAX_SANDBOX = prevMaxSbGate;
+        if (prevRootsGate === undefined) delete process.env.AGENT_BRIDGE_ALLOWED_ROOTS;
+        else process.env.AGENT_BRIDGE_ALLOWED_ROOTS = prevRootsGate;
+        try {
+          fs.rmSync(gateRepo, { recursive: true, force: true });
+        } catch {}
+      }
+    }
+    console.log("   [v1.8.0 Release Gate] G01-G20 fault-injection gates ALL PASSED.");
+
     closeAllDbs();
-    console.log("\nALL 12 OFFLINE DETERMINISTIC V1.7.2 SUITES (I1-I12 + RELEASE GATE HARDENING) PASSED!");
+    console.log("\nALL 15 OFFLINE DETERMINISTIC V1.8.0 RELEASE GATE SUITES PASSED!");
   } finally {
     for (const { repo, wt } of cleanupWorktrees) {
       spawnSync("git", ["worktree", "remove", "--force", wt], {

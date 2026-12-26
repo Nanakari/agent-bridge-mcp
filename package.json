@@ -1,6 +1,6 @@
 {
   "name": "agent-bridge-mcp",
-  "version": "1.7.2",
+  "version": "1.8.0",
   "private": true,
   "type": "module",
   "description": "Local-first plugin-based MCP coordination runtime for heterogeneous AI coding agents.",

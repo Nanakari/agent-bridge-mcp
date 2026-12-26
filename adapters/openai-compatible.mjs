@@ -257,10 +257,25 @@ export async function runOpenAiCompatibleLlm(
               totalTokens: Number(data.usage.total_tokens || 0),
             };
           }
-          if (json_mode) {
+          if (finishReason === "length" || finishReason === "content_filter") {
+            errorCode =
+              finishReason === "length" ? "OUTPUT_TRUNCATED" : "CONTENT_FILTERED";
+            errorDetail = `${errorCode}: Provider stopped early with finish_reason="${finishReason}".`;
+          } else if (json_mode) {
             try {
-              structuredOutput = JSON.parse(fullText);
-              ok = true;
+              const parsedObj = JSON.parse(fullText);
+              if (
+                parsedObj === null ||
+                typeof parsedObj !== "object" ||
+                Array.isArray(parsedObj)
+              ) {
+                errorCode = "INVALID_STRUCTURED_OUTPUT";
+                errorDetail =
+                  "INVALID_STRUCTURED_OUTPUT: json_mode requires a JSON object (got primitive, null, or array).";
+              } else {
+                structuredOutput = parsedObj;
+                ok = true;
+              }
             } catch {
               errorCode = "INVALID_STRUCTURED_OUTPUT";
               errorDetail = "INVALID_STRUCTURED_OUTPUT: json_mode requested but model output was not valid JSON.";
@@ -405,6 +420,10 @@ export const openAiCompatibleAdapter = {
             minimum: 1,
             maximum: 150,
             description: "Foreground wait window in seconds before seamlessly promoting to background (Wait-then-Promote).",
+          },
+          request_key: {
+            type: "string",
+            description: "Optional idempotency key to prevent duplicate runs on client retry/disconnect.",
           },
           timeout_sec: {
             type: "integer",

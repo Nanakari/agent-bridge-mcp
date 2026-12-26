@@ -44,10 +44,25 @@ import {
   resumeJobSession,
   getDefaultSyncWaitSec,
 } from "./lib/jobs.mjs";
+import {
+  listManagedWorktrees,
+  inspectManagedWorktree,
+  applyManagedWorktree,
+  cleanupManagedWorktree,
+} from "./lib/worktrees.mjs";
+import { buildStructuredErrorPayload } from "./lib/errors.mjs";
+
+const SERVER_VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(PROJECT_ROOT, "package.json"), "utf8")).version || "1.7.3";
+  } catch {
+    return "1.7.3";
+  }
+})();
 
 const SERVER_INFO = {
   name: "agent-bridge",
-  version: "1.7.2",
+  version: SERVER_VERSION,
 };
 
 const MONITOR_APP_URI = "ui://agent-bridge/monitor.html";
@@ -160,7 +175,7 @@ const CORE_TOOLS = [
   {
     name: "bridge_status",
     description:
-      "Inspect local Agent Bridge v1.6 health: SQLite WAL storage path, config metadata, log mode, caller identity, call-depth & sandbox policy, all registered Adapter probe results, and board/job/worktree summaries.",
+      "Inspect local Agent Bridge v1.8 health: SQLite WAL storage path, config metadata, log mode, caller identity, call-depth & sandbox policy, all registered Adapter probe results, and board/job/worktree summaries.",
     annotations: { readOnlyHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",
@@ -212,6 +227,86 @@ const CORE_TOOLS = [
           enum: AGENT_RECIPIENTS,
           description: "Board recipient when notify_board=true (default: antigravity).",
         },
+        board_item_id: {
+          type: "string",
+          description:
+            "Optional existing Shared Board item ID to link with this job (automatically appends result/error comment on terminal state).",
+        },
+        on_success: {
+          type: "string",
+          enum: ["append_report", "mark_done"],
+          description: "Action on linked `board_item_id` when job succeeds (default: append_report).",
+        },
+        on_failure: {
+          type: "string",
+          enum: ["append_report", "mark_blocked"],
+          description: "Action on linked `board_item_id` when job fails/times out (default: append_report).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "job_resume",
+    description:
+      "Safely resume a timed-out or completed job's session (automatically restoring adapter, session_id, managed worktree isolation, sandbox, model, Git common dir, lineage, and linked Board item). Supports Wait-then-Promote by default or immediate background submission via `async: true`.",
+    inputSchema: {
+      type: "object",
+      required: ["job_id"],
+      properties: {
+        job_id: { type: "string", description: "Source terminal job ID with captured session_id." },
+        prompt: {
+          type: "string",
+          description: "Continuation instruction for the resumed session.",
+        },
+        timeout_sec: {
+          type: "integer",
+          minimum: 5,
+          maximum: 1800,
+          description: "Optional execution timeout override (timed-out jobs auto-escalate budget if omitted).",
+        },
+        wait_sec: {
+          type: "integer",
+          minimum: 1,
+          maximum: 150,
+          description: "Foreground wait window before promoting to background (ignored when async=true).",
+        },
+        async: {
+          type: "boolean",
+          description: "If true, immediately return queued jobId without foreground waiting (default: false).",
+        },
+        request_key: {
+          type: "string",
+          description: "Optional idempotency key to prevent duplicate resumes on retry/disconnect.",
+        },
+        notify_board: {
+          type: "boolean",
+          description: "Post a board summary report upon completion (default: false).",
+        },
+        notify_to: {
+          type: "string",
+          enum: AGENT_RECIPIENTS,
+          description: "Board recipient when notify_board=true (default: antigravity).",
+        },
+        board_item_id: {
+          type: "string",
+          description: "Optional Board item ID to link (defaults to parent job's linked item if any).",
+        },
+        on_success: {
+          type: "string",
+          enum: ["append_report", "mark_done"],
+          description: "Action on linked board item upon success.",
+        },
+        on_failure: {
+          type: "string",
+          enum: ["append_report", "mark_blocked"],
+          description: "Action on linked board item upon failure.",
+        },
+        unlink_board: {
+          type: "boolean",
+          description:
+            "If true, do not inherit the parent job's linked board_item_id (useful if the old board item was archived).",
+        },
       },
       additionalProperties: false,
     },
@@ -244,6 +339,12 @@ const CORE_TOOLS = [
           type: "integer",
           minimum: 0,
           description: "Return only events with seq > after_seq (default: 0).",
+        },
+        byte_offset: {
+          type: "integer",
+          minimum: 0,
+          description:
+            "Optional incremental byte cursor (pass previous `nextByteOffset` to read only newly appended JSONL bytes).",
         },
         limit: {
           type: "integer",
@@ -327,6 +428,88 @@ const CORE_TOOLS = [
           maximum: 100,
           description: "Max items to return (default: 20, max: 100).",
         },
+        detail: {
+          type: "string",
+          enum: ["minimal", "normal", "full"],
+          description:
+            "Response verbosity: 'minimal' returns compact job summaries to save tokens; 'normal' omits bulky progress/meta blobs; 'full' (default) returns complete job views.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "worktree_list",
+    description:
+      "List Bridge-managed Git worktrees with lifecycle status (active, preserved, reviewing, applied, cleanup_required, cleaned), disk presence, and active job occupancy.",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        status: {
+          type: "string",
+          enum: ["active", "preserved", "reviewing", "applied", "cleanup_required", "cleaned"],
+          description: "Optional status filter.",
+        },
+        repo_root: { type: "string", description: "Optional source repository path filter." },
+        limit: { type: "integer", minimum: 1, maximum: 200, description: "Max items (default: 50)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "worktree_inspect",
+    description:
+      "Inspect a Bridge-managed Git worktree for review/delivery: commits since baseCommit, changed files, bounded patch diff, safe previews of untracked new files, and target repository merge/apply conflict preflight.",
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "string", description: "Job ID associated with the worktree." },
+        worktree_path: { type: "string", description: "Absolute managed worktree path." },
+        include_patch: { type: "boolean", description: "Include unified diff patch (default: true)." },
+        include_untracked: { type: "boolean", description: "Include safe previews of untracked new files (default: true)." },
+        max_files: { type: "integer", minimum: 1, maximum: 500, description: "Max files listed (default: 100)." },
+        max_diff_chars: { type: "integer", minimum: 1000, maximum: 120000, description: "Max diff characters (default: 48000)." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "worktree_apply",
+    description:
+      "Preview or apply changes from a Bridge-managed Git worktree back into its source repository. Defaults to `dry_run: true` (preflight conflict check only); pass `dry_run: false` to apply and mark worktree `applied`. Requires clean target repo, no active jobs, and workspace-write policy.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "string", description: "Job ID associated with the worktree." },
+        worktree_path: { type: "string", description: "Absolute managed worktree path." },
+        strategy: {
+          type: "string",
+          enum: ["auto", "merge", "patch"],
+          description: "Apply strategy: 'auto' (merge commits or apply patch + untracked files), 'merge', or 'patch'.",
+        },
+        dry_run: {
+          type: "boolean",
+          description: "If true (default), run conflict preflight and return plan without modifying target repo.",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "worktree_cleanup",
+    description:
+      "Safely remove a Bridge-managed Git worktree and its collab/* branch. Refuses if active jobs occupy it, or if unapplied changes remain (unless status is `applied` or `force: true`).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        job_id: { type: "string", description: "Job ID associated with the worktree." },
+        worktree_path: { type: "string", description: "Absolute managed worktree path." },
+        force: {
+          type: "boolean",
+          description: "Force discard unapplied changes and remove worktree/branch (default: false).",
+        },
       },
       additionalProperties: false,
     },
@@ -392,6 +575,12 @@ const CORE_TOOLS = [
           maximum: 100,
           description: "Max items to return (default: 20, max: 100).",
         },
+        detail: {
+          type: "string",
+          enum: ["minimal", "normal", "full"],
+          description:
+            "Response verbosity: 'minimal' returns compact job summaries to save tokens; 'normal' omits bulky progress/meta blobs; 'full' (default) returns complete job views.",
+        },
       },
       additionalProperties: false,
     },
@@ -437,6 +626,16 @@ const CORE_TOOLS = [
           type: "integer",
           minimum: 1,
           description: "Optional optimistic concurrency check against item.revision.",
+        },
+        claim: {
+          type: "boolean",
+          description:
+            "Atomically claim this board item for the calling agent (sets claimed_by/claimed_at and status='in_progress'; rejects if already claimed by another active agent).",
+        },
+        release_claim: {
+          type: "boolean",
+          description:
+            "Release the active claim on this board item (only allowed by the current claim holder unless paired with status reassignment).",
         },
       },
       additionalProperties: false,
@@ -515,6 +714,7 @@ const UI_TOOLS = [
       properties: {
         job_id: { type: "string", description: "Currently selected job ID." },
         after_seq: { type: "integer", minimum: 0, description: "Incremental event cursor." },
+        byte_offset: { type: "integer", minimum: 0, description: "Incremental JSONL byte cursor." },
         limit: { type: "integer", minimum: 1, maximum: 100, description: "Recent jobs limit." },
         include_result: { type: "boolean", description: "Include paginated result for selected job." },
         result_offset: { type: "integer", minimum: 0, description: "Result pagination offset." },
@@ -569,12 +769,12 @@ function getActiveTool(name) {
 }
 
 const SERVER_INSTRUCTIONS = [
-  `Local Agent Bridge v1.7 (SQLite WAL + plugin Adapter Registry + live event stream + Wait-then-Promote) exposing ${ASYNC_TARGETS.join(", ")}.`,
+  `Local Agent Bridge v1.8 (SQLite WAL + plugin Adapter Registry + Wait-then-Promote + job_resume + Worktree delivery loop + Board linkage) exposing ${ASYNC_TARGETS.join(", ")}.`,
   "Discovery: call `agent_list` or `bridge_status` to inspect installed adapters, capabilities, and health.",
-  "Wait-then-Promote & Live Visibility: all adapter calls run in detached workers and stream live thinking/tool/command events to JSONL. Direct calls wait up to ~110s (configurable via `wait_sec`); if still running, they seamlessly promote to background and return `jobId` without killing the process. Inspect live steps via `job_events(job_id)` or the `Agent Bridge` Monitor side panel (`bridge_monitor`).",
-  "Session Resume: Codex (`codex_run`), DSH (`dsh_run`), Antigravity (`agy_run`), and Claude (`claude_run`) all capture `sessionId` immediately from live stream events—even on timeout—so you can resume work via `session_id` without losing context.",
-  "Safety: all CLI adapters default to `read-only` and disable `danger-full-access`. Self-calls and recursion beyond `AGENT_BRIDGE_MAX_DEPTH` are blocked. For parallel file edits, pass `sandbox='workspace-write'` and `worktree=true`.",
-  "Handoffs: use `board_post` / `board_update` with workspace path, worktree branch/path, changed files, and verification results.",
+  "Wait-then-Promote & Live Visibility: all adapter calls run in detached workers with 15s heartbeats and JSONL event streaming. Direct calls wait up to ~110s (`wait_sec`), support `request_key` idempotency, and seamlessly promote to background returning `jobId` without killing the worker. Use `job_events(job_id, after_seq, byte_offset)` or `bridge_monitor` to inspect progress.",
+  "Autonomous Recovery: call `job_resume(job_id, prompt)` to safely resume timed-out or completed sessions while automatically restoring adapter, managed worktree, sandbox, model, lineage, and linked board items.",
+  "Worktree Delivery Closed-Loop: after delegating parallel edits with `sandbox='workspace-write'` and `worktree=true`, use `worktree_list`, `worktree_inspect` (includes untracked file previews & merge preflight), `worktree_apply(dry_run=true/false)`, and `worktree_cleanup`.",
+  "Board Linkage: pass `board_item_id`, `on_success`, `on_failure` to `job_submit`/`job_resume`, and use `board_update(claim=true)` for atomic multi-agent task claiming.",
 ].join(" ");
 
 function validateArgsAgainstSchema(tool, args) {
@@ -677,6 +877,7 @@ function sendError(id, code, message, data) {
 async function buildMonitorSnapshot({
   job_id,
   after_seq = 0,
+  byte_offset = 0,
   limit = 30,
   include_result = false,
   result_offset = 0,
@@ -710,28 +911,62 @@ async function buildMonitorSnapshot({
   // P2-06: If fallback switched to a different job than requested, NEVER reuse old cursors!
   const switchedJob = Boolean(job_id) && selectedJobId !== job_id;
   const effectiveAfterSeq = switchedJob ? 0 : after_seq;
+  const effectiveByteOffset = switchedJob ? 0 : byte_offset;
   const effectiveResultOffset = switchedJob ? 0 : result_offset;
 
   let events = null;
   let result = null;
   let worktreeDiff = null;
+  const errors = { events: null, result: null, diff: null };
 
   if (selectedJobId) {
     try {
-      events = await getJobEvents(selectedJobId, { after_seq: effectiveAfterSeq, limit: 200 });
-    } catch {}
+      events = await getJobEvents(selectedJobId, {
+        after_seq: effectiveAfterSeq,
+        byte_offset: effectiveByteOffset,
+        limit: 200,
+      });
+    } catch (err) {
+      errors.events = err?.message || String(err);
+    }
     if (include_result) {
       try {
         result = await getJobResult(selectedJobId, {
           offset: effectiveResultOffset,
           limit: result_limit,
         });
-      } catch {}
+      } catch (err) {
+        errors.result = err?.message || String(err);
+      }
     }
     if (include_diff) {
       try {
         worktreeDiff = await getJobWorktreeDiff(selectedJobId);
-      } catch {}
+        // Enrich with untracked previews & mergePreflight from v1.8 inspectManagedWorktree when available
+        if (worktreeDiff?.available && worktreeDiff?.path) {
+          try {
+            const inspected = await inspectManagedWorktree({
+              worktree_path: worktreeDiff.path,
+              include_patch: false,
+              include_untracked: true,
+              max_files: 100,
+            });
+            if (inspected?.ok) {
+              worktreeDiff = {
+                ...worktreeDiff,
+                status: inspected.status,
+                commitCount: inspected.commitCount,
+                commits: inspected.commits,
+                untrackedCount: inspected.untrackedCount,
+                untrackedPreviews: inspected.untrackedPreviews,
+                mergePreflight: inspected.mergePreflight,
+              };
+            }
+          } catch {}
+        }
+      } catch (err) {
+        errors.diff = err?.message || String(err);
+      }
     }
   }
 
@@ -744,6 +979,7 @@ async function buildMonitorSnapshot({
     events,
     result,
     worktreeDiff,
+    errors,
     summary: getJobsSummary(),
   };
 }
@@ -824,6 +1060,13 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
     }
     case "job_submit":
       return await submitJob(args);
+    case "job_resume":
+      return await resumeJobSession(args.job_id, {
+        ...args,
+        async: Boolean(args.async),
+        signal,
+        onProgress,
+      });
     case "job_status":
       return await getJobStatus(args.job_id);
     case "job_events":
@@ -834,6 +1077,14 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
       return await cancelJob(args.job_id);
     case "job_list":
       return { jobs: await listJobs(args) };
+    case "worktree_list":
+      return listManagedWorktrees(args);
+    case "worktree_inspect":
+      return await inspectManagedWorktree(args);
+    case "worktree_apply":
+      return await applyManagedWorktree(args);
+    case "worktree_cleanup":
+      return await cleanupManagedWorktree(args);
     case "bridge_monitor": {
       const snap = await buildMonitorSnapshot({
         job_id: args.job_id,
@@ -1095,13 +1346,38 @@ async function handleRequest(msg) {
             return;
           }
           const isError = data && typeof data === "object" && data.ok === false;
+          let normalizedData = data;
+          let structuredErrPayload = null;
+          if (isError) {
+            const errCode = data.errorCode || (data.resultExpired ? "RESULT_EXPIRED" : null);
+            const errMsg =
+              (typeof data.error === "string" ? data.error : data.error?.message) ||
+              data.stderrTail ||
+              data.reason ||
+              `Tool ${toolName} returned ok=false.`;
+            structuredErrPayload = buildStructuredErrorPayload(
+              {
+                errorCode: errCode,
+                message: errMsg,
+                jobId: data.jobId || null,
+              },
+              { toolName }
+            );
+            if (!data.nextAction && structuredErrPayload.nextAction) {
+              normalizedData = { ...data, nextAction: structuredErrPayload.nextAction };
+            }
+          }
           sendResult(id, {
             content: [
               {
                 type: "text",
-                text: typeof data === "string" ? data : JSON.stringify(data, null, 2),
+                text:
+                  typeof normalizedData === "string"
+                    ? normalizedData
+                    : JSON.stringify(normalizedData, null, 2),
               },
             ],
+            ...(structuredErrPayload ? { structuredContent: structuredErrPayload } : {}),
             ...(isError ? { isError: true } : {}),
           });
         } catch (err) {
@@ -1110,13 +1386,15 @@ async function handleRequest(msg) {
             sendError(id, err.code, err.message);
             return;
           }
+          const structuredErr = buildStructuredErrorPayload(err, { toolName });
           sendResult(id, {
             content: [
               {
                 type: "text",
-                text: `Tool error (${toolName}): ${err?.message || String(err)}`,
+                text: `Tool error (${toolName}): ${structuredErr.error.message}\n${JSON.stringify(structuredErr)}`,
               },
             ],
+            structuredContent: structuredErr,
             isError: true,
           });
         } finally {

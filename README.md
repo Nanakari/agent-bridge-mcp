@@ -1,10 +1,10 @@
-# Agent Bridge MCP（本地优先插件化多智能体协作运行时 v1.7.2）
+# Agent Bridge MCP（本地优先插件化多智能体协作运行时 v1.8.0）
 
 本地零运行时外部依赖 MCP Server（Node.js 24+ ESM + 原生内置 `node:sqlite` WAL），采用**去中心化决策、单机共享事务状态 + 插件化 Adapter 架构 + 统一后台 Worker 执行层 + Antigravity 原生 MCP App 监视面板**，统一协调异构 AI 编程智能体与模型端点。
 
 > **定位说明**：本版本面向**可信本地开发环境**下的多智能体协作（单机 SQLite WAL + 本地 CLI/API 适配）。
 
-## 核心架构（v1.7.2）
+## 核心架构（v1.8.0）
 
 - **统一执行层与 Wait-then-Promote（`lib/jobs.mjs`、`lib/job_worker.mjs`、`server.mjs`）**：
   - 所有 Adapter 调用（无论直接调用 `codex_run`/`dsh_run`/`agy_run`/`claude_run`/`llm_run` 还是显式 `job_submit`）均在独立 detached Worker 中运行，同步与异步统一纳管；
@@ -21,9 +21,13 @@
   - 严格 Schema 校验 `bridge.config.json`，配置文件损坏时自动 Fail-Closed 拒绝执行型工具（保留 `bridge_status` / `doctor` 诊断）；
   - 文件策略与环境变量取最严格交集，客户端配置不会静默放大沙箱权限；
   - 默认 `AGENT_BRIDGE_LOG_MODE=metadata-only` 采用字段白名单，深层递归脱敏在超深时返回 `[REDACTED_MAX_DEPTH]`。
-- **SQLite Schema v6 闭环状态机与 12 条核心不变量（`lib/db.mjs`、`lib/jobs.mjs`、`lib/job_worker.mjs`、`lib/proc.mjs`）**：
+- **v1.8 核心闭环能力（`lib/worktrees.mjs`、`lib/errors.mjs`、`lib/jobs.mjs`、`lib/board.mjs`）**：
+  - **面向 Agent 的自主续聊（`job_resume`）**：一键安全续聊已超时/已完成会话，自动恢复原 Adapter、受管 Worktree、`sandbox`、`model`、`gitCommonDir`、任务谱系（`rootJobId` / `parentJobId` / `attempt`）与关联 Board Item，超时任务自动阶梯升级执行预算；直接调用支持 `request_key` 幂等键防断线重放。
+  - **Worktree 交付闭环（`worktree_list` / `worktree_inspect` / `worktree_apply` / `worktree_cleanup`）**：覆盖受管工作区完整状态机（`active → preserved → reviewing → applied → cleaned`），`inspect` 提供未跟踪新增文件安全预览与冲突预检查，`apply` 默认 `dry_run=true` 预检并要求目标仓库干净与 `workspace-write` 策略，`cleanup` 默认拒绝丢弃未交付变更。
+  - **Shared Board 深度联动与统一错误恢复**：`job_submit` / `job_resume` 可绑定 `board_item_id` 与 `on_success`/`on_failure` 终态联动，`board_update(claim=true)` 支持多 Agent 原子认领任务；所有工具错误统一返回结构化 `{ ok: false, error: { code, message, retryable, retryAfterMs? }, nextAction }`；Worker 每 15s 写入 `last_heartbeat_at` 心跳，`job_events` 支持 `byte_offset` 增量字节游标读取。
+- **SQLite Schema v9 闭环状态机与 12 条核心不变量（`lib/db.mjs`、`lib/jobs.mjs`、`lib/job_worker.mjs`、`lib/proc.mjs`）**：
   - **I1–I7**：终态不回退、终态零 `pending` 通知、`cancel_failed` 持续占配额与幂等索引、单调递增 Fencing `generation`、SHA-256 结果校验、Worktree 正向干净证明；
-  - **I8–I12（v1.7.2 新增）**：终止进程强制实时核验 PID 身份（禁止使用展示缓存）、SQLite 驱动安全 GC（永久保护活动任务并显式标记 `expired`）、Worktree 任务中断后续聊绝不静默回退主仓库、数据库部分唯一索引 `idx_jobs_active_session` 原子防同会话并发冲突、终态提交与 JSONL 最终事件严格一致。
+  - **I8–I12（v1.7.2–v1.7.3 强化）**：终止进程强制实时核验 PID 身份（含历史 `|unknown` 防误判与未确认退出占位）、SQLite 驱动安全 GC、Worktree 超时可恢复保留与隔离续聊保护、数据库部分唯一索引 `idx_jobs_active_session` + 不可逆 `leaseLost` Fencing、以及事务 Outbox 保障的终态事件严格一致。
 
 ## 常用命令
 
@@ -44,7 +48,7 @@ node bin/agent-bridge.mjs adapters verify
 # 安全清理旧终态任务产物（永久跳过活动任务，支持 --dry-run / --keep / --min-age-hours）
 node bin/agent-bridge.mjs gc --dry-run
 
-# 离线确定性测试（12 个测试套件：I1-I12 + Wait-then-Promote + 事件流 + Codex resume + MCP App）
+# 离线确定性测试（15 个测试套件：I1-I12 + v1.7.3 止血门禁 + v1.8 闭环 + G01-G20 故障注入）
 npm test
 
 # 真实三端端到端回归测试（需已登录 Codex / DSH / Antigravity）

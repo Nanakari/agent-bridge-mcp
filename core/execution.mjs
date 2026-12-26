@@ -8,6 +8,7 @@ import {
   getTmpDir,
   getWorktreesDir,
   getLogMode,
+  normalizeWorkspaceKey,
   redactSecrets,
   redactDeep,
   pruneOldLogs,
@@ -47,12 +48,31 @@ export function getMaxInlineChars() {
 export function getCallerInfo() {
   const cfg = loadBridgeConfig();
   const cfgMaxDepth = Number(cfg.policy?.maxDepth);
-  const effectiveMaxDepth =
-    process.env.AGENT_BRIDGE_MAX_DEPTH !== undefined
-      ? DEFAULT_MAX_DEPTH
-      : Number.isInteger(cfgMaxDepth) && cfgMaxDepth >= 1 && cfgMaxDepth <= 5
-        ? cfgMaxDepth
-        : DEFAULT_MAX_DEPTH;
+  const hasFileMaxDepth =
+    Boolean(cfg._meta?.filePolicyPresent) &&
+    Number.isInteger(cfgMaxDepth) &&
+    cfgMaxDepth >= 1 &&
+    cfgMaxDepth <= 5;
+  const hasEnvMaxDepth =
+    process.env.AGENT_BRIDGE_MAX_DEPTH !== undefined &&
+    String(process.env.AGENT_BRIDGE_MAX_DEPTH).trim() !== "";
+  const envMaxDepth = hasEnvMaxDepth
+    ? parsePositiveIntEnv("AGENT_BRIDGE_MAX_DEPTH", DEFAULT_MAX_DEPTH, { min: 1, max: 5 })
+    : null;
+
+  // P0-04: Strict policy intersection — env var can tighten maxDepth, NEVER widen file policy!
+  let effectiveMaxDepth;
+  if (hasFileMaxDepth && envMaxDepth !== null) {
+    effectiveMaxDepth = Math.min(cfgMaxDepth, envMaxDepth);
+  } else if (hasFileMaxDepth) {
+    effectiveMaxDepth = cfgMaxDepth;
+  } else if (envMaxDepth !== null) {
+    effectiveMaxDepth = envMaxDepth;
+  } else {
+    effectiveMaxDepth = Number.isInteger(cfgMaxDepth) && cfgMaxDepth >= 1 && cfgMaxDepth <= 5
+      ? cfgMaxDepth
+      : DEFAULT_MAX_DEPTH;
+  }
 
   const caller = (process.env.BRIDGE_CALLER || "unknown").trim() || "unknown";
   const rawDepth = process.env.AGENT_BRIDGE_CALL_DEPTH;
@@ -134,7 +154,13 @@ export function getSandboxPolicyInfo() {
   const cfgRoots = Array.isArray(cfg.policy?.allowedRoots)
     ? cfg.policy.allowedRoots.map((s) => String(s).trim()).filter(Boolean)
     : [];
-  const allowedRoots = envRoots.length > 0 ? envRoots : cfgRoots;
+  // P0-04: Expose both file and env roots so path enforcement validates strict intersection
+  const allowedRoots =
+    cfgRoots.length > 0 && envRoots.length > 0
+      ? [...new Set([...cfgRoots, ...envRoots])]
+      : envRoots.length > 0
+        ? envRoots
+        : cfgRoots;
 
   return {
     allowDangerous,
@@ -142,6 +168,14 @@ export function getSandboxPolicyInfo() {
     invalidMaxSandboxConfig,
     corruptConfig: false,
     allowedRoots,
+    fileAllowedRoots: cfgRoots,
+    envAllowedRoots: envRoots,
+    allowedRootsPolicyMode:
+      cfgRoots.length > 0 && envRoots.length > 0
+        ? "intersection"
+        : allowedRoots.length > 0
+          ? "restricted"
+          : "unrestricted",
   };
 }
 
@@ -195,22 +229,43 @@ export function enforceSandboxPolicy(requestedSandbox) {
   return requestedSandbox;
 }
 
-export function assertPathWithinAllowedRoots(realTarget, label = "Working directory") {
-  const { allowedRoots } = getSandboxPolicyInfo();
-  if (allowedRoots.length === 0) return;
+export function isPathWithinRoot(realTarget, realRoot) {
   const caseInsensitive = process.platform === "win32";
-  const allowed = allowedRoots.some((root) => {
+  const normRoot = caseInsensitive ? realRoot.toLowerCase() : realRoot;
+  const normTarget = caseInsensitive ? realTarget.toLowerCase() : realTarget;
+  if (normTarget === normRoot) return true;
+  const rel = path.relative(normRoot, normTarget);
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function matchesAnyAllowedRoot(realTarget, roots) {
+  return roots.some((root) => {
     try {
       const resolvedRoot = fs.realpathSync.native(path.resolve(root));
-      const normRoot = caseInsensitive ? resolvedRoot.toLowerCase() : resolvedRoot;
-      const normTarget = caseInsensitive ? realTarget.toLowerCase() : realTarget;
-      return normTarget === normRoot || normTarget.startsWith(normRoot + path.sep);
+      return isPathWithinRoot(realTarget, resolvedRoot);
     } catch {
       return false;
     }
   });
-  if (!allowed) {
+}
+
+export function assertPathWithinAllowedRoots(realTarget, label = "Working directory") {
+  const { fileAllowedRoots = [], envAllowedRoots = [], allowedRoots = [] } = getSandboxPolicyInfo();
+  const fileSet = fileAllowedRoots;
+  const envSet = envAllowedRoots;
+
+  // P0-04: Strict intersection — if BOTH file and env specify allowedRoots,
+  // target MUST satisfy BOTH sets (never allow env to widen file policy)!
+  if (fileSet.length > 0 && !matchesAnyAllowedRoot(realTarget, fileSet)) {
+    throw new Error(`${label} "${realTarget}" is outside policy.allowedRoots (bridge.config.json).`);
+  }
+  if (envSet.length > 0 && !matchesAnyAllowedRoot(realTarget, envSet)) {
     throw new Error(`${label} "${realTarget}" is outside AGENT_BRIDGE_ALLOWED_ROOTS.`);
+  }
+  if (fileSet.length === 0 && envSet.length === 0 && allowedRoots.length > 0) {
+    if (!matchesAnyAllowedRoot(realTarget, allowedRoots)) {
+      throw new Error(`${label} "${realTarget}" is outside AGENT_BRIDGE_ALLOWED_ROOTS.`);
+    }
   }
 }
 
@@ -220,7 +275,39 @@ export function resolveWorkingDir(cwd) {
     throw new Error(`Working directory does not exist: ${raw}`);
   }
   const realTarget = fs.realpathSync.native(raw);
-  assertPathWithinAllowedRoots(realTarget, "Working directory");
+
+  // P0-05: If resuming inside a Bridge-managed worktree, authorize via its registered repo_root
+  // so restricted allowedRoots pointing only to the user's repo do not break worktree resume!
+  let authorizedViaManagedWorktree = false;
+  try {
+    const realWtBase = fs.realpathSync.native(getWorktreesDir());
+    if (isPathWithinRoot(realTarget, realWtBase) && realTarget !== realWtBase) {
+      const db = getDb();
+      const row = db
+        .prepare(`SELECT path, repo_root, status FROM worktrees WHERE status != 'cleaned'`)
+        .all()
+        .find((r) => {
+          try {
+            return isPathWithinRoot(realTarget, fs.realpathSync.native(path.resolve(r.path)));
+          } catch {
+            return false;
+          }
+        });
+      if (row && row.repo_root && fs.existsSync(row.repo_root)) {
+        const realRepoRoot = fs.realpathSync.native(path.resolve(row.repo_root));
+        assertPathWithinAllowedRoots(realRepoRoot, "Managed worktree source repository");
+        authorizedViaManagedWorktree = true;
+      }
+    }
+  } catch (err) {
+    if (/outside (?:AGENT_BRIDGE_ALLOWED_ROOTS|policy\.allowedRoots)/i.test(err?.message || "")) {
+      throw err;
+    }
+  }
+
+  if (!authorizedViaManagedWorktree) {
+    assertPathWithinAllowedRoots(realTarget, "Working directory");
+  }
   return realTarget;
 }
 
@@ -340,6 +427,9 @@ export function runSubprocess({
   signal = null,
   onSpawn = null,
   onStdoutLine = null,
+  killTreeFn = killProcessTreeRaw,
+  isAliveFn = isPidAlive,
+  forceSettleMs = 2000,
 }) {
   let clampedTimeoutMs =
     Math.max(5, Math.min(maxTimeoutSec, Number(timeoutSec) || DEFAULT_SYNC_TIMEOUT_SEC)) *
@@ -352,6 +442,10 @@ export function runSubprocess({
         timedOut: true,
         cancelled: false,
         stdoutOverflow: false,
+        childExitConfirmed: true,
+        terminationStatus: "confirmed",
+        terminationReason: "deadline_before_start",
+        terminationUnconfirmed: false,
         durationMs: 0,
         stdout: "",
         stderrHead: "",
@@ -368,6 +462,10 @@ export function runSubprocess({
         timedOut: false,
         cancelled: true,
         stdoutOverflow: false,
+        childExitConfirmed: true,
+        terminationStatus: "confirmed",
+        terminationReason: "cancelled_before_start",
+        terminationUnconfirmed: false,
         durationMs: 0,
         stdout: "",
         stderrHead: "",
@@ -388,6 +486,10 @@ export function runSubprocess({
     let timedOut = false;
     let cancelled = false;
     let settled = false;
+    let childExited = false;
+    let spawnErrored = false;
+    let terminationReason = null;
+    let terminationUnconfirmed = false;
     let killTimer = null;
 
     const child = spawn(command, args, {
@@ -404,12 +506,23 @@ export function runSubprocess({
       } catch {}
     }
 
-    const finish = (code) => {
+    const finish = (code, { forced = false } = {}) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
       if (signal) signal.removeEventListener("abort", onAbort);
+      try {
+        child.stdout?.removeAllListeners("data");
+        child.stderr?.removeAllListeners("data");
+      } catch {}
+      if (forced) {
+        try {
+          child.stdin?.destroy();
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+        } catch {}
+      }
       if (onStdoutLine) {
         const trailing = stdoutDecoder ? stdoutDecoder.end() : "";
         if (trailing && !droppingOversizedLine) {
@@ -423,11 +536,26 @@ export function runSubprocess({
         lineRemainder = "";
         lineRemainderBytes = 0;
       }
+
+      const pidStillAlive = !childExited && !spawnErrored && Boolean(child.pid) && isAliveFn(child.pid);
+      const exitConfirmed = childExited || spawnErrored || !pidStillAlive;
+      const unconfirmed = Boolean(terminationUnconfirmed || (forced && !exitConfirmed));
+      const termStatus =
+        timedOut || cancelled
+          ? unconfirmed
+            ? "unconfirmed"
+            : "confirmed"
+          : "normal";
+
       resolve({
         exitCode: code ?? -1,
         timedOut,
         cancelled,
         stdoutOverflow: stdoutBuf.overflow || stdoutLineOverflow,
+        childExitConfirmed: !unconfirmed && exitConfirmed,
+        terminationStatus: termStatus,
+        terminationReason,
+        terminationUnconfirmed: unconfirmed,
         durationMs: Date.now() - start,
         stdout: stdoutBuf.toString(),
         stderrHead: stderrHeadBuf.toString(),
@@ -438,14 +566,27 @@ export function runSubprocess({
     const terminate = async (reason) => {
       if (reason === "timeout") timedOut = true;
       if (reason === "cancel") cancelled = true;
-      await killProcessTreeRaw(child.pid);
+      if (!terminationReason) terminationReason = reason;
+      let killed = false;
+      try {
+        killed = Boolean(await killTreeFn(child.pid));
+      } catch {
+        killed = false;
+      }
       if (!settled && !killTimer) {
         killTimer = setTimeout(() => {
+          const stillAlive = !childExited && Boolean(child.pid) && isAliveFn(child.pid);
+          if (!killed || stillAlive) {
+            terminationUnconfirmed = true;
+          }
           stderrTailBuf.push(
-            Buffer.from(`\n[agent-bridge] Forced settlement after ${reason} cleanup.`, "utf8")
+            Buffer.from(
+              `\n[agent-bridge] Forced settlement after ${reason} cleanup (exitConfirmed=${!terminationUnconfirmed}).`,
+              "utf8"
+            )
           );
-          finish(-1);
-        }, 2000);
+          finish(-1, { forced: true });
+        }, Math.max(50, Number(forceSettleMs) || 2000));
       }
     };
 
@@ -505,11 +646,17 @@ export function runSubprocess({
     });
 
     child.on("error", (err) => {
+      spawnErrored = true;
       stderrTailBuf.push(Buffer.from(`\nSpawn error: ${err.message}`, "utf8"));
       finish(-1);
     });
 
+    child.on("exit", () => {
+      childExited = true;
+    });
+
     child.on("close", (code) => {
+      childExited = true;
       finish(code);
     });
 
@@ -649,13 +796,17 @@ export async function createManagedWorktree(repoDir, prefix, { signal = null, jo
 
   const now = new Date().toISOString();
   const { caller } = getCallerInfo();
+  const repoRootKey = normalizeWorkspaceKey(repoRoot);
   try {
     runInTransaction((db) => {
       db.prepare(`
         INSERT OR REPLACE INTO worktrees
-          (path, branch, repo_root, base_commit, owner_job_id, owner_caller, status, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
-      `).run(wtPath, branch, repoRoot, baseCommit, jobId, caller, now, now);
+          (path, branch, repo_root, repo_root_key, base_commit, owner_job_id, owner_caller, status, revision, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, ?)
+      `).run(wtPath, branch, repoRoot, repoRootKey, baseCommit, jobId, caller, now, now);
+      if (jobId) {
+        db.prepare(`UPDATE jobs SET worktree_id = ? WHERE job_id = ?`).run(wtPath, jobId);
+      }
     });
   } catch (dbErr) {
     await safeCleanupEmptyWorktree(wt);
@@ -667,14 +818,17 @@ export async function createManagedWorktree(repoDir, prefix, { signal = null, jo
 
 export function updateWorktreeRecordStatus(wtPath, status) {
   try {
-    runInTransaction((db) => {
-      db.prepare(`UPDATE worktrees SET status = ?, updated_at = ? WHERE path = ?`).run(
-        status,
-        new Date().toISOString(),
-        wtPath
-      );
-    });
-  } catch {}
+    const res = runInTransaction((db) =>
+      db
+        .prepare(
+          `UPDATE worktrees SET status = ?, revision = revision + 1, updated_at = ? WHERE path = ?`
+        )
+        .run(status, new Date().toISOString(), wtPath)
+    );
+    return Number(res?.changes || 0);
+  } catch {
+    return 0;
+  }
 }
 
 export async function safeCleanupEmptyWorktree(
@@ -752,8 +906,41 @@ export async function safeCleanupEmptyWorktree(
   }
 }
 
-export async function finalizeWorktreeAfterRun(createdWorktree, ok) {
+export async function finalizeWorktreeAfterRun(
+  createdWorktree,
+  ok,
+  { preserveIfResumable = false, terminationUnconfirmed = false } = {}
+) {
   if (!createdWorktree) return undefined;
+  if (terminationUnconfirmed) {
+    // P0-01: Never remove a worktree while child process exit is unconfirmed!
+    updateWorktreeRecordStatus(createdWorktree.path, "preserved");
+    return {
+      path: createdWorktree.path,
+      branch: createdWorktree.branch,
+      repoRoot: createdWorktree.repoRoot,
+      baseCommit: createdWorktree.baseCommit,
+      sharedGitCommonDir: true,
+      preserved: true,
+      cleanupRequired: true,
+      cleanupReason: "termination_unconfirmed",
+      ...((await inspectGitSummary(createdWorktree.path)) || {}),
+    };
+  }
+  if (!ok && preserveIfResumable) {
+    // P0-05: Keep isolated worktree intact for resumable timed-out runs even if no files changed yet
+    updateWorktreeRecordStatus(createdWorktree.path, "preserved");
+    return {
+      path: createdWorktree.path,
+      branch: createdWorktree.branch,
+      repoRoot: createdWorktree.repoRoot,
+      baseCommit: createdWorktree.baseCommit,
+      sharedGitCommonDir: true,
+      preserved: true,
+      cleanupReason: "resumable_timeout_preserved",
+      ...((await inspectGitSummary(createdWorktree.path)) || {}),
+    };
+  }
   if (!ok) {
     const cleanup = await safeCleanupEmptyWorktree(createdWorktree);
     return cleanup.cleaned
@@ -785,7 +972,14 @@ export function getWorktreesSummary() {
   try {
     const db = getDb();
     const rows = db.prepare(`SELECT status, COUNT(*) AS cnt FROM worktrees GROUP BY status`).all();
-    const counts = { active: 0, preserved: 0, cleaned: 0, cleanup_required: 0 };
+    const counts = {
+      active: 0,
+      preserved: 0,
+      reviewing: 0,
+      applied: 0,
+      cleaned: 0,
+      cleanup_required: 0,
+    };
     let total = 0;
     for (const r of rows) {
       if (counts[r.status] !== undefined) counts[r.status] = Number(r.cnt);
@@ -1004,6 +1198,13 @@ export async function withCrossProcessSessionLock(
   let leaseLostReason = null;
 
   const assertLeaseCurrent = () => {
+    // P0-03: Once leaseLost has been latched (e.g. renewal error), it is IRREVERSIBLE!
+    // Even if DB row has not expired yet when callback returns normally, MUST reject stale result!
+    if (leaseLost) {
+      throw new Error(
+        `SESSION_LEASE_LOST: ${leaseLostReason || `Session lease "${compositeKey}" (gen=${generation}) was previously lost.`}`
+      );
+    }
     const now = Date.now();
     const row = getDb()
       .prepare(

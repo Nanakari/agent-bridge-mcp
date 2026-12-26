@@ -242,11 +242,15 @@ async function runDshHeadlessImpl(
     try {
       const evt = JSON.parse(line);
       emitAgentEvent(runtimeOpts, "dsh", evt);
-      if (evt.sessionId && !parsed.sessionId) {
-        parsed.sessionId = String(evt.sessionId);
-        try {
-          runtimeOpts.onSessionId?.(parsed.sessionId, { resumable: true, resumeTarget: "dsh_run" });
-        } catch {}
+      if (evt.sessionId) {
+        const cleanSid = String(evt.sessionId).trim();
+        if (cleanSid) {
+          if (!parsed.sessionId) parsed.sessionId = cleanSid;
+          // P1-06: Always route observed sessionId through onSessionId guard!
+          try {
+            runtimeOpts.onSessionId?.(cleanSid, { resumable: true, resumeTarget: "dsh_run" });
+          } catch {}
+        }
       }
       if (evt.type === "error" && evt.message) {
         parsed.errorMessage = String(evt.message).slice(0, 8192);
@@ -258,7 +262,7 @@ async function runDshHeadlessImpl(
         }
       } else if (evt.type === "final") {
         parsed.sawFinal = true;
-        if (evt.sessionId) parsed.sessionId = evt.sessionId;
+        if (evt.sessionId && !parsed.sessionId) parsed.sessionId = String(evt.sessionId).trim();
         if (typeof evt.text === "string") {
           parsed.finalText =
             Buffer.byteLength(evt.text, "utf8") <= MAX_STDOUT_BYTES
@@ -338,7 +342,11 @@ async function runDshHeadlessImpl(
 
     const completedCleanly = parsed.sawFinal && parsed.reason?.kind === "completed";
     const ok = res.exitCode === 0 && !res.timedOut && !res.cancelled && completedCleanly;
-    const worktreeInfo = await finalizeWorktreeAfterRun(createdWorktree, ok);
+    const resumable = Boolean(parsed.sessionId || session_id);
+    const worktreeInfo = await finalizeWorktreeAfterRun(createdWorktree, ok, {
+      preserveIfResumable: Boolean(res.timedOut && resumable),
+      terminationUnconfirmed: Boolean(res.terminationUnconfirmed),
+    });
     const defaults = inspectDshModelDefaults();
     const effectiveModel = model || defaults.model;
     const { caller, depth } = getCallerInfo();
@@ -379,6 +387,9 @@ async function runDshHeadlessImpl(
       timedOut: res.timedOut,
       cancelled: res.cancelled,
       stdoutOverflow: res.stdoutOverflow,
+      childExitConfirmed: res.childExitConfirmed,
+      terminationStatus: res.terminationStatus,
+      ...(res.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
       durationMs: res.durationMs,
       cwd: effectiveCwd,
       sandbox: effectiveSandbox,
@@ -431,7 +442,7 @@ export const dshAdapter = {
     {
       name: "dsh_run",
       description:
-        "Synchronously delegate a short task (<=150s) to local DeepSeek Harness (`dsh --profile headless`), inheriting desktop models & credentials. Defaults to enforced read-only sandbox; supports workspace-write, Bridge-managed Git worktree isolation, streaming JSONL parsing, and SQLite cross-process serialized session_id resume.",
+        "Delegate a task to local DeepSeek Harness (`dsh --profile headless`) inside a detached worker with Wait-then-Promote (auto-promotes to background after `wait_sec`, up to `timeout_sec` 1800s). Defaults to enforced read-only sandbox; supports workspace-write, Bridge-managed Git worktree isolation, live JSONL event streaming, and SQLite-serialized `session_id` resume.",
       supportsAsyncJob: true,
       inputSchema: {
         type: "object",
@@ -479,6 +490,10 @@ export const dshAdapter = {
             minimum: 1,
             maximum: 150,
             description: "Foreground wait window in seconds before seamlessly promoting to background (Wait-then-Promote).",
+          },
+          request_key: {
+            type: "string",
+            description: "Optional idempotency key to prevent duplicate runs on client retry/disconnect.",
           },
           timeout_sec: {
             type: "integer",

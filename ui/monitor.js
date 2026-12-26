@@ -45,11 +45,17 @@ const state = {
   tab: "timeline",
   eventsByJob: new Map(),
   nextSeqByJob: new Map(),
+  byteOffsetByJob: new Map(),
   expandedEvents: new Set(),
   resultByJob: new Map(),
   diffByJob: new Map(),
+  diffDirtyJobs: new Set(),
+  lastStatusByJob: new Map(),
+  snapshotErrorsByJob: new Map(),
+  hasMoreEventsByJob: new Map(),
   showResumeBox: false,
-  resumePrompt: "请接着上次中断的进度继续完成剩余任务。",
+  resumePromptByJob: new Map(),
+  resumeTimeoutByJob: new Map(),
   busyAction: false,
   toast: null,
   toastTimer: null,
@@ -63,7 +69,42 @@ const state = {
   deferredRender: false,
 };
 
-const app = new App({ name: "Agent Bridge Monitor", version: "1.7.2" }, {});
+const DEFAULT_RESUME_PROMPT = "请接着上次中断的进度继续完成剩余任务。";
+
+function jobHasWorktree(job) {
+  return Boolean(
+    job?.hasWorktree ||
+      (job?.meta?.worktree?.path && !job?.meta?.worktree?.cleaned)
+  );
+}
+
+function getResumePromptForJob(jobId) {
+  if (!jobId) return DEFAULT_RESUME_PROMPT;
+  return state.resumePromptByJob.has(jobId)
+    ? state.resumePromptByJob.get(jobId)
+    : DEFAULT_RESUME_PROMPT;
+}
+
+function getResumeTimeoutForJob(job) {
+  if (!job?.jobId) return 600;
+  if (state.resumeTimeoutByJob.has(job.jobId)) {
+    return state.resumeTimeoutByJob.get(job.jobId);
+  }
+  const orig = Number(job.paramsSummary?.timeout_sec || 600);
+  if (job.status === "timed_out") {
+    return Math.min(1800, Math.max(600, orig * 2));
+  }
+  return Math.max(5, Math.min(1800, orig || 600));
+}
+
+function reconcileTabForSelection() {
+  const sel = getSelectedJob();
+  if (state.tab === "diff" && !jobHasWorktree(sel)) {
+    state.tab = "timeline";
+  }
+}
+
+const app = new App({ name: "Agent Bridge Monitor", version: "1.8.0" }, {});
 
 function esc(s) {
   return String(s ?? "")
@@ -170,6 +211,14 @@ function filterJobs(jobs) {
 function applySnapshot(snap) {
   if (!snap || typeof snap !== "object") return;
   if (Array.isArray(snap.jobs)) {
+    for (const j of snap.jobs) {
+      const prevStatus = state.lastStatusByJob.get(j.jobId);
+      // P1-H05: Invalidate cached diff when a job transitions from active -> terminal
+      if (prevStatus && ACTIVE_STATUSES.has(prevStatus) && !ACTIVE_STATUSES.has(j.status)) {
+        state.diffDirtyJobs.add(j.jobId);
+      }
+      lruSet(state.lastStatusByJob, j.jobId, j.status, MAX_CACHED_JOBS * 2);
+    }
     state.jobs = snap.jobs;
     if (!state.selectedJobId || !state.jobs.some((j) => j.jobId === state.selectedJobId)) {
       const preferred =
@@ -185,6 +234,7 @@ function applySnapshot(snap) {
         state.selectedJobId = running.jobId;
       }
     }
+    reconcileTabForSelection();
   }
 
   if (snap.events && snap.events.jobId) {
@@ -193,17 +243,39 @@ function applySnapshot(snap) {
     const seen = new Set(prev.map((e) => e.seq));
     const incoming = Array.isArray(snap.events.events) ? snap.events.events : [];
     const merged = [...prev];
+    let sawFileChange = false;
     for (const ev of incoming) {
       if (!seen.has(ev.seq)) {
         merged.push(ev);
         seen.add(ev.seq);
+        if (ev.kind === "file_change") sawFileChange = true;
         if (ev.kind === "reasoning" || ev.kind === "error" || ev.kind === "file_change") {
           state.expandedEvents.add(`${jid}:${ev.seq}`);
         }
       }
     }
-    lruSet(state.eventsByJob, jid, merged, MAX_CACHED_JOBS, evictExpandedForJob);
+    if (sawFileChange) {
+      state.diffDirtyJobs.add(jid);
+    }
+    lruSet(state.eventsByJob, jid, merged, MAX_CACHED_JOBS, (evictedId) => {
+      evictExpandedForJob(evictedId);
+      state.diffDirtyJobs.delete(evictedId);
+      state.snapshotErrorsByJob.delete(evictedId);
+      state.byteOffsetByJob.delete(evictedId);
+      state.hasMoreEventsByJob.delete(evictedId);
+    });
     lruSet(state.nextSeqByJob, jid, Number(snap.events.nextSeq || 0));
+    if (typeof snap.events.nextByteOffset === "number") {
+      lruSet(state.byteOffsetByJob, jid, snap.events.nextByteOffset);
+    }
+    lruSet(state.hasMoreEventsByJob, jid, Boolean(snap.events.hasMore));
+  }
+  if (snap.errors && typeof snap.errors === "object" && snap.selectedJobId) {
+    lruSet(state.snapshotErrorsByJob, snap.selectedJobId, {
+      events: snap.errors.events || null,
+      result: snap.errors.result || null,
+      diff: snap.errors.diff || null,
+    });
   }
 
   if (snap.result && snap.result.jobId) {
@@ -236,6 +308,9 @@ function applySnapshot(snap) {
 
   if (snap.worktreeDiff && snap.worktreeDiff.jobId) {
     lruSet(state.diffByJob, snap.worktreeDiff.jobId, snap.worktreeDiff);
+    if (snap.worktreeDiff.available) {
+      state.diffDirtyJobs.delete(snap.worktreeDiff.jobId);
+    }
   }
 }
 
@@ -250,9 +325,10 @@ async function callServer(name, args) {
   }
   // P2-05: Always throw on MCP isError:true instead of treating errors as success!
   if (res?.isError) {
+    const structErr = res?.structuredContent?.error;
     const msg =
-      res?.structuredContent?.error ||
-      parsed?.error ||
+      (typeof structErr === "string" ? structErr : structErr?.message) ||
+      (typeof parsed?.error === "string" ? parsed.error : parsed?.error?.message) ||
       txt ||
       `Tool "${name}" returned an error.`;
     throw new Error(String(msg));
@@ -285,6 +361,7 @@ async function pollOnce(opts = {}) {
     const jid = targetJobId;
     const job = jid ? state.jobs.find((j) => j.jobId === jid) || null : null;
     const afterSeq = jid ? state.nextSeqByJob.get(jid) || 0 : 0;
+    const byteOffset = jid ? state.byteOffsetByJob.get(jid) || 0 : 0;
     const cachedResult = jid ? state.resultByJob.get(jid) : null;
     const needResult =
       Boolean(jid) &&
@@ -297,11 +374,16 @@ async function pollOnce(opts = {}) {
               !cachedResult.resultExpired))));
     const needDiff =
       Boolean(jid) &&
-      (forceDiff || (state.tab === "diff" && !state.diffByJob.has(jid)));
+      (forceDiff ||
+        (state.tab === "diff" &&
+          (!state.diffByJob.has(jid) ||
+            state.diffDirtyJobs.has(jid) ||
+            (job && ACTIVE_STATUSES.has(job.status)))));
 
     const snap = await callServer("app_monitor_snapshot", {
       ...(jid ? { job_id: jid } : {}),
       after_seq: afterSeq,
+      ...(byteOffset > 0 ? { byte_offset: byteOffset } : {}),
       limit: 30,
       include_result: needResult,
       result_offset: resultOffset,
@@ -335,8 +417,9 @@ async function pollOnce(opts = {}) {
 
 function schedulePoll() {
   if (state.pollTimer) clearTimeout(state.pollTimer);
+  const selHasMore = state.selectedJobId && state.hasMoreEventsByJob.get(state.selectedJobId);
   const anyActive = state.jobs.some((j) => ACTIVE_STATUSES.has(j.status));
-  const interval = anyActive ? 1200 : 4000;
+  const interval = selHasMore ? 150 : anyActive ? 1200 : 4000;
   state.pollTimer = setTimeout(() => pollOnce(), interval);
 }
 
@@ -364,9 +447,13 @@ async function handleResume(jobId) {
   state.busyAction = true;
   render();
   try {
+    const job = state.jobs.find((j) => j.jobId === jobId) || null;
+    const promptVal = getResumePromptForJob(jobId);
+    const timeoutVal = Math.max(5, Math.min(1800, Math.floor(Number(getResumeTimeoutForJob(job)) || 600)));
     const res = await callServer("app_job_resume", {
       job_id: jobId,
-      prompt: state.resumePrompt || "请接着上次中断的进度继续完成剩余任务。",
+      prompt: promptVal || DEFAULT_RESUME_PROMPT,
+      timeout_sec: timeoutVal,
     });
     state.showResumeBox = false;
     if (res?.jobId) {
@@ -452,16 +539,20 @@ function renderDiffLines(diffText) {
 }
 
 function renderTimeline(job) {
+  const evErr = state.snapshotErrorsByJob.get(job.jobId)?.events;
   const events = state.eventsByJob.get(job.jobId) || [];
+  const errBanner = evErr
+    ? `<div class="error-banner"><strong>读取事件流失败：</strong>\n${esc(evErr)}</div>`
+    : "";
   if (events.length === 0) {
-    return `<div class="empty">${
+    return `${errBanner}<div class="empty">${
       ACTIVE_STATUSES.has(job.status)
         ? "任务正在启动，等待子 CLI 输出实时事件…"
         : "该任务暂无过程事件记录（可在「产出结果」查看最终输出）"
     }</div>`;
   }
 
-  return events
+  return errBanner + events
     .map((ev) => {
       const key = `${job.jobId}:${ev.seq}`;
       const hasDetail = Boolean(ev.text) || (ev.data !== undefined && ev.data !== null);
@@ -489,8 +580,12 @@ function renderTimeline(job) {
 }
 
 function renderOutput(job) {
+  const resErr = state.snapshotErrorsByJob.get(job.jobId)?.result;
   const res = state.resultByJob.get(job.jobId);
   const parts = [];
+  if (resErr) {
+    parts.push(`<div class="error-banner"><strong>读取结果失败：</strong>\n${esc(resErr)}</div>`);
+  }
   if (job.error) {
     parts.push(`<div class="error-banner"><strong>错误信息：</strong>\n${esc(job.error)}</div>`);
   }
@@ -531,8 +626,14 @@ function renderOutput(job) {
 }
 
 function renderDiff(job) {
+  const diffErr = state.snapshotErrorsByJob.get(job.jobId)?.diff;
   const diff = state.diffByJob.get(job.jobId);
-  if (!diff) return `<div class="empty">正在读取 Worktree 改动…</div>`;
+  if (!diff) {
+    if (diffErr) {
+      return `<div class="error-banner"><strong>读取 Worktree Diff 失败：</strong>\n${esc(diffErr)}</div>`;
+    }
+    return `<div class="empty">正在读取 Worktree 改动…</div>`;
+  }
   if (!diff.available) {
     return `<div class="empty">无可用 Worktree 改动（${esc(diff.reason || "未使用 worktree")}）</div>`;
   }
@@ -546,13 +647,55 @@ function renderDiff(job) {
         )
         .join("")}</div>`
     : "";
+  const truncNotice = diff.filesTruncated
+    ? `<div class="brand-sub">文件列表已截断（共 ${Number(diff.totalFileCount || 0)} 个文件，仅展示前 ${(diff.files || []).length} 项）</div>`
+    : "";
+  const preflightChip = diff.mergePreflight?.checked
+    ? `<span class="chip">${
+        diff.mergePreflight.canApplyCleanly === true
+          ? "✓ 可无冲突应用"
+          : diff.mergePreflight.canApplyCleanly === false
+            ? "⚠ 存在冲突或目标脏区"
+            : "待校验应用"
+      }</span>`
+    : "";
+  const untrackedHtml =
+    Array.isArray(diff.untrackedPreviews) && diff.untrackedPreviews.length > 0
+      ? diff.untrackedPreviews
+          .map(
+            (u) => `
+              <div class="event-card kind-file_change">
+                <div class="event-head">
+                  <div class="event-head-left">
+                    <span class="event-kind">新增文件</span>
+                    <span class="event-title">${esc(u.relPath)}</span>
+                  </div>
+                  <span class="event-time">${Number(u.sizeBytes || 0)} B${u.binary ? " · 二进制" : u.truncated ? " · 已截断" : ""}</span>
+                </div>
+                ${u.preview ? `<div class="event-body">${esc(u.preview)}</div>` : ""}
+              </div>`
+          )
+          .join("")
+      : "";
+  const diffBody =
+    diff.diff && diff.diff.trim()
+      ? renderDiffLines(diff.diff)
+      : untrackedHtml
+        ? ""
+        : renderDiffLines(diff.diff);
   return `
+    ${diffErr ? `<div class="error-banner"><strong>刷新 Diff 警告：</strong>\n${esc(diffErr)}</div>` : ""}
     <div class="meta-chips">
       <span class="chip">分支: ${esc(diff.branch || "-")}</span>
+      ${diff.status ? `<span class="chip">状态: ${esc(diff.status)}</span>` : ""}
+      ${Number(diff.commitCount || 0) > 0 ? `<span class="chip">新提交: ${Number(diff.commitCount)}</span>` : ""}
+      ${preflightChip}
       <span class="chip">路径: ${esc(diff.path || "-")}</span>
     </div>
+    ${truncNotice}
     ${filesHtml}
-    ${renderDiffLines(diff.diff)}
+    ${untrackedHtml}
+    ${diffBody}
   `;
 }
 
@@ -568,9 +711,11 @@ function render() {
     ? prevContentEl.scrollHeight - prevContentEl.scrollTop - prevContentEl.clientHeight < 32
     : false;
   const activeEl = document.activeElement;
-  const resumeWasFocused = activeEl && activeEl.id === "resume-input";
-  const resumeSelStart = resumeWasFocused ? activeEl.selectionStart : null;
-  const resumeSelEnd = resumeWasFocused ? activeEl.selectionEnd : null;
+  const focusedId = activeEl && (activeEl.id === "resume-input" || activeEl.id === "resume-timeout")
+    ? activeEl.id
+    : null;
+  const resumeSelStart = focusedId === "resume-input" ? activeEl.selectionStart : null;
+  const resumeSelEnd = focusedId === "resume-input" ? activeEl.selectionEnd : null;
 
   const visibleJobs = filterJobs(state.jobs);
   const selected = getSelectedJob();
@@ -579,10 +724,10 @@ function render() {
     selected?.resumable !== false &&
     Boolean(selected?.sessionId) &&
     !ACTIVE_STATUSES.has(selected?.status);
-  const hasWorktree = Boolean(
-    selected?.hasWorktree ||
-      (selected?.meta?.worktree?.path && !selected?.meta?.worktree?.cleaned)
-  );
+  const hasWorktree = jobHasWorktree(selected);
+  if (state.tab === "diff" && !hasWorktree) {
+    state.tab = "timeline";
+  }
 
   const sidebarHtml = `
     <aside class="sidebar">
@@ -668,7 +813,9 @@ function render() {
           </div>
           <div class="meta-chips">
             <span class="chip" title="Job ID">${esc(selected.jobId)}</span>
+            ${Number(selected.attempt || 1) > 1 ? `<span class="chip" title="续聊/重试谱系">第 ${Number(selected.attempt)} 次尝试</span>` : ""}
             <span class="chip">耗时 ${esc(fmtDuration(selected.elapsedMs))}</span>
+            ${selected.heartbeatAgeMs !== undefined && selected.heartbeatAgeMs !== null ? `<span class="chip" title="Worker 心跳">心跳 ${Math.floor(selected.heartbeatAgeMs / 1000)}s 前</span>` : ""}
             ${selected.meta?.model || selected.paramsSummary?.model ? `<span class="chip">${esc(selected.meta?.model || selected.paramsSummary?.model)}</span>` : ""}
             ${tokens ? `<span class="chip">${esc(tokens)}</span>` : ""}
             ${selected.sessionId ? `<span class="chip" title="点击复制 Session ID" data-copy-sid="${esc(selected.sessionId)}" style="cursor:pointer;">sid: ${esc(selected.sessionId)}</span>` : ""}
@@ -677,7 +824,12 @@ function render() {
         ${
           state.showResumeBox && canResume
             ? `<div class="resume-bar">
-                <input id="resume-input" class="resume-input" value="${esc(state.resumePrompt)}" placeholder="输入续聊指令..." />
+                <input id="resume-input" class="resume-input" value="${esc(getResumePromptForJob(selected.jobId))}" placeholder="输入续聊指令..." />
+                <label class="resume-timeout-label" title="本次续聊执行超时预算（5~1800 秒）">
+                  <span>超时</span>
+                  <input id="resume-timeout" class="resume-timeout-input" type="number" min="5" max="1800" step="1" value="${esc(getResumeTimeoutForJob(selected))}" />
+                  <span>秒</span>
+                </label>
                 <button class="btn btn-primary" data-submit-resume="${esc(selected.jobId)}" ${state.busyAction ? "disabled" : ""}>继续执行</button>
               </div>`
             : ""
@@ -704,7 +856,7 @@ function render() {
     <header class="topbar">
       <div class="brand">
         <span>Agent Bridge 监视器</span>
-        <span class="brand-sub">v1.7 · ${runningCount > 0 ? `${runningCount} 个任务运行中` : "空闲"}${state.lastError ? ` · 错误: ${esc(state.lastError)}` : ""}</span>
+        <span class="brand-sub">v1.8 · ${runningCount > 0 ? `${runningCount} 个任务运行中` : "空闲"}${state.lastError ? ` · 错误: ${esc(state.lastError)}` : ""}</span>
       </div>
       <div class="topbar-actions">
         <button class="btn" data-refresh="1">刷新</button>
@@ -730,11 +882,11 @@ function render() {
       nextContentEl.scrollTop = prevContentScroll;
     }
   }
-  if (resumeWasFocused) {
-    const nextInput = document.getElementById("resume-input");
+  if (focusedId) {
+    const nextInput = document.getElementById(focusedId);
     if (nextInput) {
       nextInput.focus();
-      if (resumeSelStart !== null && resumeSelEnd !== null) {
+      if (focusedId === "resume-input" && resumeSelStart !== null && resumeSelEnd !== null) {
         try {
           nextInput.setSelectionRange(resumeSelStart, resumeSelEnd);
         } catch {}
@@ -756,6 +908,7 @@ function bindEvents() {
       state.selectedJobId = el.dataset.selectJob;
       state.manualSelection = true;
       state.showResumeBox = false;
+      reconcileTabForSelection();
       render();
       pollOnce({ forceResult: state.tab === "output", forceDiff: state.tab === "diff" });
     });
@@ -805,14 +958,30 @@ function bindEvents() {
     });
     resumeInput.addEventListener("compositionend", (e) => {
       state.isComposing = false;
-      state.resumePrompt = e.target.value;
+      if (state.selectedJobId) {
+        lruSet(state.resumePromptByJob, state.selectedJobId, e.target.value);
+      }
       if (state.deferredRender) {
         state.deferredRender = false;
         render();
       }
     });
     resumeInput.addEventListener("input", (e) => {
-      state.resumePrompt = e.target.value;
+      if (state.selectedJobId) {
+        lruSet(state.resumePromptByJob, state.selectedJobId, e.target.value);
+      }
+    });
+  }
+
+  const resumeTimeoutInput = document.getElementById("resume-timeout");
+  if (resumeTimeoutInput) {
+    resumeTimeoutInput.addEventListener("input", (e) => {
+      if (state.selectedJobId) {
+        const parsed = Number(e.target.value);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          lruSet(state.resumeTimeoutByJob, state.selectedJobId, parsed);
+        }
+      }
     });
   }
 

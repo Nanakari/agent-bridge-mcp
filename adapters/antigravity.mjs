@@ -154,7 +154,7 @@ export async function runAgyHeadless(params, runtimeOpts = {}) {
   if (cleanSid) sanitizedParams.session_id = cleanSid;
   else delete sanitizedParams.session_id;
   return await withCrossProcessSessionLock(
-    "agy",
+    "antigravity",
     cleanSid,
     runtimeOpts.signal || null,
     ({ signal }) =>
@@ -254,11 +254,17 @@ async function runAgyHeadlessImpl(
         evt.init?.conversation_id ||
         evt.step_update?.conversation_id ||
         evt.result?.conversation_id;
-      if (discoveredCid && !parsed.sessionId) {
-        parsed.sessionId = String(discoveredCid);
-        try {
-          runtimeOpts.onSessionId?.(parsed.sessionId, { resumable: true, resumeTarget: "agy_run" });
-        } catch {}
+      if (discoveredCid) {
+        const cleanDiscovered = String(discoveredCid).trim();
+        if (cleanDiscovered) {
+          if (!parsed.sessionId) {
+            parsed.sessionId = cleanDiscovered;
+          }
+          // P1-06: Route EVERY observed sessionId (including late/changed IDs) through onSessionId guard!
+          try {
+            runtimeOpts.onSessionId?.(cleanDiscovered, { resumable: true, resumeTarget: "agy_run" });
+          } catch {}
+        }
       }
       if (evt.event === "init" && evt.init) {
         if (evt.init.model) parsed.model = String(evt.init.model);
@@ -280,7 +286,15 @@ async function runAgyHeadlessImpl(
       } else if (evt.event === "result" && evt.result) {
         const r = evt.result;
         parsed.sawResult = true;
-        if (r.conversation_id) parsed.sessionId = String(r.conversation_id);
+        if (r.conversation_id) {
+          const cleanR = String(r.conversation_id).trim();
+          if (cleanR) {
+            if (!parsed.sessionId) parsed.sessionId = cleanR;
+            try {
+              runtimeOpts.onSessionId?.(cleanR, { resumable: true, resumeTarget: "agy_run" });
+            } catch {}
+          }
+        }
         if (r.status) parsed.status = String(r.status);
         if (typeof r.response === "string") {
           parsed.responseText =
@@ -420,7 +434,11 @@ async function runAgyHeadlessImpl(
     const verificationStatus =
       parsed.deniedActions.length > 0 ? "soft_denied_actions_present" : "unverified";
 
-    const worktreeInfo = await finalizeWorktreeAfterRun(createdWorktree, ok);
+    const resumable = Boolean(parsed.sessionId || session_id);
+    const worktreeInfo = await finalizeWorktreeAfterRun(createdWorktree, ok, {
+      preserveIfResumable: Boolean(res.timedOut && resumable),
+      terminationUnconfirmed: Boolean(res.terminationUnconfirmed),
+    });
     const { caller, depth } = getCallerInfo();
 
     const logFile = writeCallLog({
@@ -466,6 +484,9 @@ async function runAgyHeadlessImpl(
       timedOut: res.timedOut,
       cancelled: res.cancelled,
       stdoutOverflow: res.stdoutOverflow,
+      childExitConfirmed: res.childExitConfirmed,
+      terminationStatus: res.terminationStatus,
+      ...(res.terminationUnconfirmed ? { terminationUnconfirmed: true } : {}),
       durationMs: res.durationMs,
       cwd: effectiveCwd,
       sandbox: effectiveSandbox,
@@ -523,7 +544,7 @@ export const antigravityAdapter = {
     {
       name: "agy_run",
       description:
-        "Synchronously delegate a short task (<=150s) to local Antigravity CLI (`agy` stream-json headless mode). For heavy/high-reasoning tasks (>2 min), ALWAYS use `job_submit(target='agy_run', ...)` to avoid client MCP timeouts. Defaults to CLI-rule read-only enforcement; supports workspace-write, policy-managed command `capabilities`, Bridge-managed Git worktree isolation, conversation `session_id` resume, and optional model/effort overrides.",
+        "Delegate a task to local Antigravity CLI (`agy` stream-json headless mode) inside a detached worker with Wait-then-Promote (auto-promotes to background after `wait_sec`, up to `timeout_sec` 1800s). Defaults to CLI-rule read-only enforcement; supports workspace-write, policy-managed command `capabilities`, Bridge-managed Git worktree isolation, live event streaming, conversation `session_id` resume, and model/effort overrides.",
       supportsAsyncJob: true,
       inputSchema: {
         type: "object",
@@ -591,6 +612,10 @@ export const antigravityAdapter = {
             minimum: 1,
             maximum: 150,
             description: "Foreground wait window in seconds before seamlessly promoting to background (Wait-then-Promote).",
+          },
+          request_key: {
+            type: "string",
+            description: "Optional idempotency key to prevent duplicate runs on client retry/disconnect.",
           },
           timeout_sec: {
             type: "integer",

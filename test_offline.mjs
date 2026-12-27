@@ -10367,7 +10367,7 @@ async function testV115Step3CliWatchAndWebSidecar(tmpRoot) {
     };
     const runtime = { ...submitted, observedModel: "model-b", modelSource: "observed_runtime" };
     const paramsSummary = { cwd: projA, model: "model-a", modelIdentity: submitted };
-    const meta = { model: "model-b", modelIdentity: runtime };
+    const meta = { model: "model-a", modelIdentity: runtime };
     db.prepare("UPDATE jobs SET target='dsh_run', status='succeeded', finished_at=?, params_summary_json=?, meta_json=? WHERE job_id=?")
       .run(nowIso, JSON.stringify(paramsSummary), JSON.stringify(meta), jobA);
     const overview = buildOverviewSnapshot({ project_key: keyA }, { registry: reg });
@@ -10382,6 +10382,13 @@ async function testV115Step3CliWatchAndWebSidecar(tmpRoot) {
     const frame = formatJobsWatchFrame(captureJobsWatchSnapshot({ project: projA, registry: reg }));
     assert.match(frame, /model-b.*model-b/);
     assert.doesNotMatch(frame, /model-a/);
+    assert.match(detail.job.displayTitle, /model-b/);
+    assert.equal(overview.jobs[0].displayTitle, detail.job.displayTitle);
+    db.prepare("UPDATE jobs SET params_summary_json=? WHERE job_id=?")
+      .run(JSON.stringify({ ...paramsSummary, title: "Custom title" }), jobA);
+    const titled = await getMonitorJobDetail({ job_id: jobA, part: "summary" }, { registry: reg, observeOnly: true });
+    assert.equal(titled.job.displayTitle, "Custom title");
+    assert.equal(buildOverviewSnapshot({ project_key: keyA }, { registry: reg }).jobs[0].displayTitle, "Custom title");
     const noRequest = deriveExecutionProfile({
       target: "dsh_run", paramsSummary: { modelIdentity: { ...submitted, requestedModel: null } }, meta,
     });

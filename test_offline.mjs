@@ -11786,6 +11786,20 @@ async function testV115Round2AstraBehaviorGates(tmpRoot) {
           .run(JSON.stringify({ sessionId: "fixture", resumable: true }), activeId);
         try {
           await rejectBeforeCancel({}, "GROUP_JOB_LIMIT_EXCEEDED");
+          // Simulate a final worker update that invalidates the session during cancellation.
+          delete process.env.AGENT_BRIDGE_MAX_GROUP_JOBS;
+          routeDb.exec(`CREATE TRIGGER lose_resume_on_cancel AFTER UPDATE OF status ON jobs
+            WHEN NEW.job_id = '${activeId}' AND NEW.status = 'cancelling'
+            BEGIN UPDATE jobs SET meta_json = '{"sessionId":"fixture","resumable":false}'
+              WHERE job_id = NEW.job_id; END`);
+          try {
+            await assert.rejects(() => executeJobIntervention({ ...redirect, fallback_relaunch: false }, opts),
+              (err) => err.errorCode === "FALLBACK_RELAUNCH_REQUIRED" && err.details?.cancelled === true);
+            assert.equal(routeDb.prepare("SELECT status FROM jobs WHERE job_id = ?").get(activeId).status, "cancelled");
+            assert.equal(countJobs(), initialCount);
+          } finally {
+            routeDb.exec("DROP TRIGGER lose_resume_on_cancel");
+          }
         } finally {
           if (previousScript === undefined) delete process.env.AGENT_BRIDGE_CODEX_JS;
           else process.env.AGENT_BRIDGE_CODEX_JS = previousScript;

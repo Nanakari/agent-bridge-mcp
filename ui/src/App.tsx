@@ -411,7 +411,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
             : `已停止原任务并纠偏续聊：${res.jobId}`
         );
       } else if (res.action === "retry") {
-        showToast(`已换模型重试：${res.jobId} (${res.target || ""})`);
+        showToast(`${res.deduplicated ? "已复用原任务" : "已换模型重试"}：${res.jobId} (${res.target || ""})`);
       } else {
         showToast(`操作完成：${res.jobId || res.sourceJobId}`);
       }

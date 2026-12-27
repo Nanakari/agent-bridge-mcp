@@ -11794,6 +11794,19 @@ async function testV115Round2AstraBehaviorGates(tmpRoot) {
         assert.deepEqual(jobView.paramsSummary.modelIdentity.resolvedRoute,
           { target: "llm_run", provider: "mock", model: "mock-model" });
         assert.equal((await dispatch(request)).jobId, result.jobId);
+        if (action === "quick" || action === "retry") {
+          process.env.AGENT_BRIDGE_LLM_PROVIDER = "ollama";
+          try {
+            const replay = await dispatch({ ...request, expected_plan_digest: old.planDigest });
+            assert.equal(replay.jobId, result.jobId);
+            assert.equal(replay.deduplicated, true);
+            assert.equal(replay.preview.provider, "mock");
+            assert.equal(replay.preview.model, "mock-model");
+            if (action === "quick") assert.equal(replay.planDigest, preview.planDigest);
+          } finally {
+            process.env.AGENT_BRIDGE_LLM_PROVIDER = "mock";
+          }
+        }
       }
       assert.deepEqual(received, Array(4).fill(["/mock/chat/completions", "mock-model"]));
       const mockCli = path.join(r2Dir, "identity-codex.mjs");

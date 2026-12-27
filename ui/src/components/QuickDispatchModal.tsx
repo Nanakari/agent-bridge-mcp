@@ -278,7 +278,7 @@ export function QuickDispatchModal({
         ...(preview.planDigest ? { expected_plan_digest: preview.planDigest } : {}),
         request_key: requestKeyRef.current,
       });
-      onShowToast(`已派发任务 ${res.jobId} (${res.target})`);
+      onShowToast(`${res.deduplicated ? "已复用原任务" : "已派发任务"} ${res.jobId} (${res.target})`);
       onDispatched(res.jobId, submitEpoch);
       // R2-P1-11: Only reset form / close modal if user is STILL in the exact same modal session!
       if (modalSessionRef.current === submitSession) {

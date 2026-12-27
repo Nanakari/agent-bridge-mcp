@@ -462,6 +462,7 @@ export interface PresetManageResult {
 
 export interface JobInterveneResult {
   ok: boolean;
+  deduplicated?: boolean;
   action: "resume" | "redirect" | "retry" | "handoff";
   mode: string;
   sourceJobId: string;

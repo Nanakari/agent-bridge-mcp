@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import type {
   DispatchPreviewResult,
   ModelCatalogEntry,
@@ -84,7 +84,22 @@ export function QuickDispatchModal({
   const [prompt, setPrompt] = useState("");
   const [preview, setPreview] = useState<DispatchPreviewResult | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
-  const [previewStale, setPreviewStale] = useState(true);
+  const [previewRevision, setPreviewRevision] = useState(0);
+  const [previewedDraft, setPreviewedDraft] = useState<object | null>(null);
+  const draft = useMemo(() => ({
+    ...(spec.trim() ? { spec: spec.trim() } : {}),
+    ...(explicitTarget.trim() ? { target: explicitTarget.trim() } : {}),
+    ...(explicitModel.trim() ? { model: explicitModel.trim() } : {}),
+    ...(explicitProvider.trim() ? { provider: explicitProvider.trim() } : {}),
+    ...(intensity ? { intensity } : {}),
+    write: writeMode,
+    ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
+    ...(groupId.trim() ? { group_id: groupId.trim() } : {}),
+    ...(jobTitle.trim() ? { job_title: jobTitle.trim() } : {}),
+    allow_default_intensity: allowDefaultFallback,
+  }), [spec, explicitTarget, explicitModel, explicitProvider, intensity, writeMode, cwd,
+    groupId, jobTitle, allowDefaultFallback, scopeEpoch, previewRevision]);
+  const previewStale = previewedDraft !== draft;
   const [submitting, setSubmitting] = useState(false);
 
   const requestKeyRef = useRef<string>(makeRequestKey("dispatch"));
@@ -130,7 +145,7 @@ export function QuickDispatchModal({
     setAllowDefaultFallback(false);
     setIntensity("");
     setPreview(null);
-    setPreviewStale(true);
+    setPreviewedDraft(null);
     setSubmitting(false);
     requestKeyRef.current = makeRequestKey("dispatch");
     void loadCatalog(false);
@@ -170,7 +185,7 @@ export function QuickDispatchModal({
   // P1-12: Sequence-guarded + AbortController-backed preview; invalidates stale preview IMMEDIATELY on input change!
   useEffect(() => {
     if (!open || observeOnly || tab !== "dispatch") return;
-    setPreviewStale(true);
+    setPreviewedDraft(null);
     previewAbortRef.current?.abort();
     const seq = ++previewSeqRef.current;
 
@@ -181,25 +196,13 @@ export function QuickDispatchModal({
       void transport
         .request(
           "dispatchPreview",
-          {
-            mode: "dispatch_preview",
-            ...(spec.trim() ? { spec: spec.trim() } : {}),
-            ...(explicitTarget.trim() ? { target: explicitTarget.trim() } : {}),
-            ...(explicitModel.trim() ? { model: explicitModel.trim() } : {}),
-            ...(explicitProvider.trim() ? { provider: explicitProvider.trim() } : {}),
-            ...(intensity ? { intensity } : {}),
-            write: writeMode,
-            ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
-            ...(jobTitle.trim() ? { job_title: jobTitle.trim() } : {}),
-            allow_default_intensity: allowDefaultFallback,
-            prompt: prompt.trim(),
-          },
+          { mode: "dispatch_preview", ...draft, prompt: prompt.trim() },
           { signal: ctrl.signal }
         )
         .then((res) => {
           if (previewSeqRef.current !== seq) return;
           setPreview(res);
-          setPreviewStale(false);
+          setPreviewedDraft(draft);
         })
         .catch((err) => {
           if (previewSeqRef.current !== seq) return;
@@ -209,7 +212,7 @@ export function QuickDispatchModal({
             errorCode: err instanceof TransportError ? err.code : "PREVIEW_ERROR",
             reason: err instanceof Error ? err.message : String(err),
           });
-          setPreviewStale(false);
+          setPreviewedDraft(draft);
         })
         .finally(() => {
           if (previewSeqRef.current === seq) {
@@ -226,16 +229,7 @@ export function QuickDispatchModal({
     open,
     observeOnly,
     tab,
-    spec,
-    explicitTarget,
-    explicitModel,
-    explicitProvider,
-    intensity,
-    allowDefaultFallback,
-    writeMode,
-    cwd,
-    jobTitle,
-    scopeEpoch,
+    draft,
   ]);
 
   if (!open) return null;
@@ -278,17 +272,8 @@ export function QuickDispatchModal({
     setSubmitting(true);
     try {
       const res = await transport.request("quickDispatch", {
-        ...(spec.trim() ? { spec: spec.trim() } : {}),
-        ...(explicitTarget.trim() ? { target: explicitTarget.trim() } : {}),
-        ...(explicitModel.trim() ? { model: explicitModel.trim() } : {}),
-        ...(explicitProvider.trim() ? { provider: explicitProvider.trim() } : {}),
+        ...draft,
         prompt: prompt.trim(),
-        ...(intensity ? { intensity } : {}),
-        write: writeMode,
-        ...(cwd.trim() ? { cwd: cwd.trim() } : {}),
-        ...(groupId.trim() ? { group_id: groupId.trim() } : {}),
-        ...(jobTitle.trim() ? { job_title: jobTitle.trim() } : {}),
-        allow_default_intensity: allowDefaultFallback,
         ...(preview.configRawHash ? { expected_raw_hash: preview.configRawHash } : {}),
         ...(preview.planDigest ? { expected_plan_digest: preview.planDigest } : {}),
         request_key: requestKeyRef.current,
@@ -306,7 +291,7 @@ export function QuickDispatchModal({
       const msg = err instanceof TransportError ? err.message : String(err);
       if (modalSessionRef.current === submitSession) {
         if (err instanceof TransportError && (err.code === "CONFIG_CONFLICT" || err.code === "DISPATCH_PLAN_CHANGED")) {
-          setPreviewStale(true);
+          setPreviewRevision((revision) => revision + 1);
           void loadCatalog(false);
         }
       }

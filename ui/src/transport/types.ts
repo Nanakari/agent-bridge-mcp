@@ -62,6 +62,7 @@ export interface ModelsRequest {
 
 export interface DispatchPreviewRequest {
   mode: "dispatch_preview";
+  group_id?: string;
   spec?: string;
   prompt?: string;
   target?: string;

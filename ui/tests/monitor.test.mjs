@@ -2039,6 +2039,11 @@ test("v1.15 Round 2 Behavior Gates (R2-G25..R2-G28): modal session isolation, ob
   const modalSrc = fs.readFileSync(path.join(uiDir, "src", "components", "QuickDispatchModal.tsx"), "utf8");
   assert.ok(modalSrc.includes("modalSessionRef"), "R2-G25: QuickDispatchModal MUST track modalSessionRef across open/scope transitions");
   assert.ok(modalSrc.includes("catalogSeqRef"), "R2-G26: loadCatalog MUST use sequence guard against out-of-order responses");
+  assert.match(modalSrc, /group_id: groupId\.trim\(\)/);
+  assert.match(modalSrc, /groupId, jobTitle, allowDefaultFallback, scopeEpoch, previewRevision/);
+  assert.match(modalSrc, /mode: "dispatch_preview", \.\.\.draft/);
+  assert.match(modalSrc, /request\("quickDispatch", \{\s+\.\.\.draft/);
+  assert.match(modalSrc, /setPreviewRevision\(\(revision\) => revision \+ 1\)/);
   assert.ok(modalSrc.includes("modalSessionRef.current === submitSession"), "R2-G25: Late submit response MUST NOT clear/close a newer modal session");
   assert.ok(modalSrc.includes("clear_inherited_presets"), "R2-P2-04: Unstarring inherited favorite MUST pass clear_inherited_presets");
 

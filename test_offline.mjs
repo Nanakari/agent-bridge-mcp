@@ -11724,6 +11724,11 @@ async function testV115Round2AstraBehaviorGates(tmpRoot) {
       assert.equal(preview.preview.provider, "mock");
       assert.equal(preview.preview.model, "mock-model");
       const confirmed = { ...args, expected_raw_hash: preview.configRawHash, expected_plan_digest: preview.planDigest };
+      const ungroupedPreview = await previewQuickDispatch({ ...args, group_id: undefined }, opts);
+      assert.notEqual(ungroupedPreview.planDigest, preview.planDigest);
+      await assert.rejects(() => executeQuickDispatch({
+        ...confirmed, expected_plan_digest: ungroupedPreview.planDigest,
+      }, opts), (err) => err.errorCode === "DISPATCH_PLAN_CHANGED");
       const source = { job_id: jobA2Retry };
       const activeId = "job-20261227-b20000000099";
       const started = new Date().toISOString();

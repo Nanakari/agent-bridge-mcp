@@ -11734,6 +11734,47 @@ async function testV115Round2AstraBehaviorGates(tmpRoot) {
         ...confirmed, action: "redirect", job_id: activeId, fallback_relaunch: true, expected_plan_digest: old.planDigest,
       }, opts), (err) => err.errorCode === "DISPATCH_PLAN_CHANGED");
       assert.equal(routeDb.prepare("SELECT status FROM jobs WHERE job_id = ?").get(activeId).status, "running");
+      const redirect = { action: "redirect", job_id: activeId, prompt: "steer" };
+      const countJobs = () => routeDb.prepare("SELECT count(*) AS n FROM jobs").get().n;
+      const initialCount = countJobs();
+      const rejectBeforeCancel = async (overrides, code) => {
+        await assert.rejects(() => executeJobIntervention({ ...redirect, ...overrides }, opts),
+          (err) => err.errorCode === code);
+        const row = routeDb.prepare("SELECT status, cancel_epoch FROM jobs WHERE job_id = ?").get(activeId);
+        assert.equal(row.status, "running", code);
+        assert.equal(row.cancel_epoch, 0, code);
+        assert.equal(countJobs(), initialCount, code);
+      };
+      await rejectBeforeCancel({}, "FALLBACK_RELAUNCH_REQUIRED");
+      const fallback = { spec: "llm", fallback_relaunch: true };
+      await rejectBeforeCancel({ ...fallback, write: true }, "UNSUPPORTED_WRITE_TARGET");
+      await rejectBeforeCancel({ ...fallback, request_key: "a".repeat(129) }, "INVALID_ARGUMENTS");
+      const previousLimit = process.env.AGENT_BRIDGE_MAX_GROUP_JOBS;
+      const previousEnvModel = process.env.AGENT_BRIDGE_LLM_MODEL;
+      try {
+        delete process.env.AGENT_BRIDGE_LLM_MODEL;
+        await rejectBeforeCancel({ ...fallback, provider: "envOnly" }, "INVALID_ARGUMENTS");
+        process.env.AGENT_BRIDGE_MAX_GROUP_JOBS = "1";
+        await rejectBeforeCancel({ ...confirmed, fallback_relaunch: true }, "GROUP_JOB_LIMIT_EXCEEDED");
+        const previousScript = process.env.AGENT_BRIDGE_CODEX_JS;
+        const mockScript = path.join(r2Dir, "redirect-codex.mjs");
+        fs.writeFileSync(mockScript, "throw new Error('preflight must not start a worker');");
+        process.env.AGENT_BRIDGE_CODEX_JS = mockScript;
+        routeDb.prepare("UPDATE jobs SET meta_json = ? WHERE job_id = ?")
+          .run(JSON.stringify({ sessionId: "fixture", resumable: true }), activeId);
+        try {
+          await rejectBeforeCancel({}, "GROUP_JOB_LIMIT_EXCEEDED");
+        } finally {
+          if (previousScript === undefined) delete process.env.AGENT_BRIDGE_CODEX_JS;
+          else process.env.AGENT_BRIDGE_CODEX_JS = previousScript;
+        }
+        routeDb.prepare("UPDATE jobs SET meta_json = '{}' WHERE job_id = ?").run(activeId);
+      } finally {
+        if (previousLimit === undefined) delete process.env.AGENT_BRIDGE_MAX_GROUP_JOBS;
+        else process.env.AGENT_BRIDGE_MAX_GROUP_JOBS = previousLimit;
+        process.env.AGENT_BRIDGE_LLM_MODEL = previousEnvModel;
+      }
+      assert.equal(received.length, 0);
       for (const action of ["quick", "retry", "redirect", "handoff"]) {
         const request = { ...confirmed, request_key: "route-" + action };
         const dispatch = (input) => action === "quick"

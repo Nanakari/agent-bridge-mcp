@@ -23,7 +23,7 @@ function parseOriginSafe(urlStr) {
   }
 }
 
-function resolveProviderConfig(providerName, baseUrlOverride) {
+export function resolveProviderConfig(providerName, baseUrlOverride) {
   const cfg = loadBridgeConfig();
   const providers = cfg.providers || {};
   const chosenName = providerName || process.env.AGENT_BRIDGE_LLM_PROVIDER || "ollama";

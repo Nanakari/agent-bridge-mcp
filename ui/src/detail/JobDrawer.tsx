@@ -13,22 +13,31 @@ import {
 } from "../contracts/monitor.ts";
 import type { MonitorState } from "../state/store.ts";
 import { PixelBadge } from "../visual/PixelBadge.tsx";
+import { buildJobQuoteText, resumeDraftSignature, type QuoteMode } from "./quote.ts";
 
 export interface JobDrawerProps {
   state: MonitorState;
   effectiveTheme: "light" | "dark";
-  canSendToChat: boolean;
+  canAttachContext: boolean;
+  canSendMessage: boolean;
   onClose: () => void;
   onSelectTab: (tab: DetailTab) => void;
-  onRefreshPart: (jobId: string, part: DetailTab, force?: boolean) => void;
+  onRefreshPart: (jobId: string, part: DetailTab, force?: boolean) => Promise<void> | void;
   onLoadMoreOutput: (jobId: string, nextOffset: number) => void;
   onCancelJob: (jobId: string) => void;
-  onResumeJob: (jobId: string, prompt: string, timeoutSec: number) => Promise<void>;
+  onResumeJob: (jobId: string, prompt: string, timeoutSec: number, requestKey: string) => Promise<boolean>;
   onOpenFile: (absPath: string) => void;
-  onSendToChat: (text: string, job: MonitorJob) => Promise<void>;
+  onAttachToChat: (text: string, job: MonitorJob) => Promise<boolean>;
+  onSendToChat: (text: string, job: MonitorJob) => Promise<boolean>;
   onReplayJob: (jobId: string) => void;
   onJumpBoardItem: (itemId: string) => void;
   onShowToast: (msg: string) => void;
+}
+
+function makeResumeRequestKey(jobId: string): string {
+  const shortJob = String(jobId || "job").replace(/[^A-Za-z0-9_-]/g, "").slice(-16);
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `ui-resume-${shortJob}-${Date.now().toString(36)}-${rand}`.slice(0, 120);
 }
 
 const DEFAULT_RESUME_PROMPT = "请接着上次中断的进度继续完成剩余任务。";
@@ -42,7 +51,8 @@ function defaultTimeoutFor(job: MonitorJob): number {
 export function JobDrawer({
   state,
   effectiveTheme,
-  canSendToChat,
+  canAttachContext,
+  canSendMessage,
   onClose,
   onSelectTab,
   onRefreshPart,
@@ -50,6 +60,7 @@ export function JobDrawer({
   onCancelJob,
   onResumeJob,
   onOpenFile,
+  onAttachToChat,
   onSendToChat,
   onReplayJob,
   onJumpBoardItem,
@@ -62,14 +73,37 @@ export function JobDrawer({
   const [expandedEvents, setExpandedEvents] = useState<Set<string>>(() => new Set());
   const [showResume, setShowResume] = useState(false);
   const [showChatPreview, setShowChatPreview] = useState(false);
-  const [resumeDrafts, setResumeDrafts] = useState<Record<string, { prompt: string; timeoutSec: number }>>({});
+  const [quoteMode, setQuoteMode] = useState<QuoteMode>("excerpt");
+  const [includeMetaIds, setIncludeMetaIds] = useState(false);
+  const [customQuoteText, setCustomQuoteText] = useState("");
+  const [quoteLoading, setQuoteLoading] = useState(false);
+  const [quoteSubmitting, setQuoteSubmitting] = useState(false);
+  const [resumeDrafts, setResumeDrafts] = useState<
+    Record<string, { prompt: string; timeoutSec: number; requestKey: string; submittedSig: string | null }>
+  >({});
   const isComposingRef = useRef(false);
+  const quoteComposingRef = useRef(false);
   const resumeTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const quoteTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const activeJobIdRef = useRef<string | null>(jobId);
+  const quoteFetchGenRef = useRef(0);
+  activeJobIdRef.current = jobId;
 
   useEffect(() => {
+    quoteFetchGenRef.current += 1;
     setShowResume(false);
     setShowChatPreview(false);
+    setQuoteMode("excerpt");
+    setIncludeMetaIds(false);
+    setCustomQuoteText("");
+    setQuoteLoading(false);
+    setQuoteSubmitting(false);
   }, [jobId]);
+
+  const evState = jobId ? state.eventsByJob.get(jobId) : undefined;
+  const resState = jobId ? state.resultsByJob.get(jobId) : undefined;
+  const diffState = jobId ? state.diffsByJob.get(jobId) : undefined;
+  const summaryDetail = jobId ? state.summaryDetailByJob.get(jobId) : undefined;
 
   if (!state.navigation.drawerOpen || !jobId || !job) return null;
 
@@ -77,18 +111,28 @@ export function JobDrawer({
   const effectiveTab: DetailTab = activeTab === "diff" && !hasWt ? "summary" : activeTab;
   const isActive = ACTIVE_STATUSES.has(job.status);
 
-  const draft = resumeDrafts[jobId] || { prompt: DEFAULT_RESUME_PROMPT, timeoutSec: defaultTimeoutFor(job) };
-  const updateDraft = (patch: Partial<{ prompt: string; timeoutSec: number }>) => {
+  const draft = resumeDrafts[jobId] || {
+    prompt: DEFAULT_RESUME_PROMPT,
+    timeoutSec: defaultTimeoutFor(job),
+    requestKey: makeResumeRequestKey(jobId),
+    submittedSig: null,
+  };
+  const updateDraft = (
+    patch: Partial<{ prompt: string; timeoutSec: number; requestKey: string; submittedSig: string | null }>
+  ) => {
     setResumeDrafts((prev) => ({
       ...prev,
-      [jobId]: { ...(prev[jobId] || { prompt: DEFAULT_RESUME_PROMPT, timeoutSec: defaultTimeoutFor(job) }), ...patch },
+      [jobId]: {
+        ...(prev[jobId] || {
+          prompt: DEFAULT_RESUME_PROMPT,
+          timeoutSec: defaultTimeoutFor(job),
+          requestKey: makeResumeRequestKey(jobId),
+          submittedSig: null,
+        }),
+        ...patch,
+      },
     }));
   };
-
-  const evState = state.eventsByJob.get(jobId);
-  const resState = state.resultsByJob.get(jobId);
-  const diffState = state.diffsByJob.get(jobId);
-  const summaryDetail = state.summaryDetailByJob.get(jobId);
 
   const toggleEv = (key: string) => {
     setExpandedEvents((prev) => {
@@ -99,17 +143,48 @@ export function JobDrawer({
     });
   };
 
-  const buildChatSummaryText = (): string => {
-    const preview = (resState?.payload?.content || "").slice(0, 1200);
-    return [
-      `[Agent Bridge 任务汇报] ${job.displayTitle || job.target} (${job.jobId}) -> ${job.status}`,
-      job.groupId ? `Group ID: ${job.groupId}` : "Group: 未分组",
-      job.sessionId ? `Session ID: ${job.sessionId}` : "",
-      job.meta?.worktree?.branch ? `Worktree: ${job.meta.worktree.branch} (${job.meta.worktree.path})` : "",
-      preview ? `\n产出预览：\n${preview}` : "",
-    ]
-      .filter(Boolean)
-      .join("\n");
+  const buildChatQuoteText = (mode: QuoteMode = quoteMode): string =>
+    buildJobQuoteText({
+      job,
+      mode,
+      includeMetaIds,
+      resultContent: resState?.payload?.content,
+      resultPayload: resState?.payload || null,
+      resultError: resState?.error || null,
+      isLoading: quoteLoading,
+      isActive,
+    });
+
+  const activeQuoteText = quoteMode === "custom" ? customQuoteText : buildChatQuoteText(quoteMode);
+
+  const needsOutputFetch = (): boolean => {
+    if (job.resultState === "expired" || job.resultState === "expiring") return false;
+    if (isActive && job.totalChars <= 0 && job.resultState !== "committed") return false;
+    if (!resState) return true;
+    if (resState.error || resState.payload?.ok === false || resState.payload?.digestMismatch || resState.payload?.resultMissing) {
+      return true;
+    }
+    if (!resState.payload?.content && (job.totalChars > 0 || job.resultState === "committed")) return true;
+    return false;
+  };
+
+  const startQuoteOutputFetch = (targetJobId: string, force: boolean) => {
+    // P2-R03: Track fetch completion by generation + Promise finality (never unlock early on stale resState!)
+    const gen = ++quoteFetchGenRef.current;
+    setQuoteLoading(true);
+    void Promise.resolve(onRefreshPart(targetJobId, "output", force)).finally(() => {
+      if (quoteFetchGenRef.current === gen && activeJobIdRef.current === targetJobId) {
+        setQuoteLoading(false);
+      }
+    });
+  };
+
+  const handleToggleChatPreview = () => {
+    const nextOpen = !showChatPreview;
+    setShowChatPreview(nextOpen);
+    if (nextOpen && needsOutputFetch()) {
+      startQuoteOutputFetch(job.jobId, Boolean(resState?.error));
+    }
   };
 
   const copyText = async (val: string, label: string) => {
@@ -168,11 +243,9 @@ export function JobDrawer({
               续聊会话
             </button>
           ) : null}
-          {canSendToChat ? (
-            <button type="button" class="btn sm" onClick={() => setShowChatPreview((v) => !v)}>
-              引用到对话
-            </button>
-          ) : null}
+          <button type="button" class="btn sm" onClick={handleToggleChatPreview}>
+            引用到对话
+          </button>
           {job.sessionId ? (
             <button type="button" class="btn sm" onClick={() => void copyText(job.sessionId!, "Session ID")}>
               复制会话
@@ -238,9 +311,35 @@ export function JobDrawer({
                   class="btn sm btn-primary"
                   disabled={state.busyAction}
                   onClick={() => {
+                    const submittedJobId = job.jobId;
                     const livePrompt = resumeTextareaRef.current?.value ?? draft.prompt;
-                    updateDraft({ prompt: livePrompt });
-                    void onResumeJob(job.jobId, livePrompt, draft.timeoutSec).then(() => setShowResume(false));
+                    const sig = resumeDraftSignature(livePrompt, draft.timeoutSec);
+                    // P2-05: Reuse requestKey on verbatim retry; mint a fresh key when user edits prompt/timeout!
+                    const reqKey =
+                      draft.submittedSig && draft.submittedSig !== sig
+                        ? makeResumeRequestKey(submittedJobId)
+                        : draft.requestKey || makeResumeRequestKey(submittedJobId);
+                    updateDraft({ prompt: livePrompt, requestKey: reqKey, submittedSig: sig });
+                    void onResumeJob(submittedJobId, livePrompt, draft.timeoutSec, reqKey).then((ok) => {
+                      if (!ok) return;
+                      // P2-R04: ALWAYS reset the submitted job's requestKey on success even if UI already switched to the child job!
+                      setResumeDrafts((prev) => ({
+                        ...prev,
+                        [submittedJobId]: {
+                          ...(prev[submittedJobId] || {
+                            prompt: livePrompt,
+                            timeoutSec: draft.timeoutSec,
+                            requestKey: makeResumeRequestKey(submittedJobId),
+                            submittedSig: null,
+                          }),
+                          requestKey: makeResumeRequestKey(submittedJobId),
+                          submittedSig: null,
+                        },
+                      }));
+                      if (activeJobIdRef.current === submittedJobId) {
+                        setShowResume(false);
+                      }
+                    });
                   }}
                 >
                   确认续聊
@@ -253,23 +352,151 @@ export function JobDrawer({
         {/* Safe preview before sending untrusted job output to chat */}
         {showChatPreview ? (
           <div class="inline-form">
-            <label class="form-label">发送到对话预览（请确认不含敏感或注入文本）</label>
-            <pre class="preview-pre">{buildChatSummaryText()}</pre>
+            <label class="form-label">引用内容预览（请确认不含敏感信息或提示词注入文本）</label>
             <div class="inline-form-foot">
-              <span class="muted">将附加为受控上下文</span>
+              <div class="inline-form-btns">
+                <button
+                  type="button"
+                  class={`btn sm ${quoteMode === "excerpt" ? "btn-primary" : ""}`}
+                  onClick={() => setQuoteMode("excerpt")}
+                >
+                  结论节选
+                </button>
+                <button
+                  type="button"
+                  class={`btn sm ${quoteMode === "summary" ? "btn-primary" : ""}`}
+                  onClick={() => setQuoteMode("summary")}
+                >
+                  仅状态摘要
+                </button>
+                <button
+                  type="button"
+                  class={`btn sm ${quoteMode === "custom" ? "btn-primary" : ""}`}
+                  disabled={quoteLoading}
+                  title={quoteLoading ? "等待产出正文加载完成后再进入手动编辑" : "自由编辑将要引用的内容"}
+                  onClick={() => {
+                    if (quoteMode !== "custom") {
+                      setCustomQuoteText(buildChatQuoteText(quoteMode));
+                    }
+                    setQuoteMode("custom");
+                  }}
+                >
+                  手动编辑
+                </button>
+                {resState?.error ? (
+                  <button
+                    type="button"
+                    class="btn sm"
+                    disabled={quoteLoading}
+                    onClick={() => startQuoteOutputFetch(job.jobId, true)}
+                  >
+                    重试加载正文
+                  </button>
+                ) : null}
+              </div>
+              <label
+                class="timeout-input"
+                title={quoteMode === "custom" ? "手动编辑模式以文本框实际内容为准" : "控制是否附带 Job/Session ID 与 Worktree 路径"}
+              >
+                <input
+                  type="checkbox"
+                  checked={includeMetaIds}
+                  disabled={quoteMode === "custom"}
+                  onChange={(e) => setIncludeMetaIds((e.currentTarget as HTMLInputElement).checked)}
+                />
+                <span>{quoteMode === "custom" ? "以文本框内容为准" : "附带路径与会话 ID"}</span>
+              </label>
+            </div>
+            {quoteMode === "custom" ? (
+              <textarea
+                key={`quote-edit-${job.jobId}`}
+                ref={quoteTextareaRef}
+                class="form-textarea"
+                rows={5}
+                defaultValue={customQuoteText}
+                onCompositionStart={() => {
+                  quoteComposingRef.current = true;
+                }}
+                onCompositionEnd={(e) => {
+                  quoteComposingRef.current = false;
+                  setCustomQuoteText((e.currentTarget as HTMLTextAreaElement).value);
+                }}
+                onInput={(e) => {
+                  if (!quoteComposingRef.current) {
+                    setCustomQuoteText((e.currentTarget as HTMLTextAreaElement).value);
+                  }
+                }}
+              />
+            ) : (
+              <pre class="preview-pre">{activeQuoteText}</pre>
+            )}
+            <div class="inline-form-foot">
+              <span class="muted">
+                {quoteLoading
+                  ? "正在加载任务产出正文…"
+                  : canAttachContext
+                    ? "可作为受控上下文附加，或显式作为用户消息发送"
+                    : canSendMessage
+                      ? "当前宿主不支持受控上下文附加，仅支持发送用户消息或复制"
+                      : "当前宿主不支持直接回传，可复制到剪贴板"}
+              </span>
               <div class="inline-form-btns">
                 <button type="button" class="btn sm" onClick={() => setShowChatPreview(false)}>
                   关闭
                 </button>
                 <button
                   type="button"
-                  class="btn sm btn-primary"
+                  class="btn sm"
                   onClick={() => {
-                    void onSendToChat(buildChatSummaryText(), job).then(() => setShowChatPreview(false));
+                    const txt = quoteMode === "custom" ? quoteTextareaRef.current?.value ?? customQuoteText : activeQuoteText;
+                    void copyText(txt, "引用内容");
                   }}
                 >
-                  确认发送
+                  复制
                 </button>
+                {canAttachContext ? (
+                  <button
+                    type="button"
+                    class="btn sm btn-primary"
+                    disabled={quoteLoading || quoteSubmitting}
+                    onClick={() => {
+                      const targetJobId = job.jobId;
+                      const txt = quoteMode === "custom" ? quoteTextareaRef.current?.value ?? customQuoteText : activeQuoteText;
+                      setQuoteSubmitting(true);
+                      void onAttachToChat(txt, job)
+                        .then((ok) => {
+                          if (ok && activeJobIdRef.current === targetJobId) setShowChatPreview(false);
+                        })
+                        .finally(() => {
+                          if (activeJobIdRef.current === targetJobId) setQuoteSubmitting(false);
+                        });
+                    }}
+                  >
+                    附加到上下文
+                  </button>
+                ) : null}
+                {canSendMessage ? (
+                  <button
+                    type="button"
+                    class="btn sm"
+                    disabled={quoteLoading || quoteSubmitting}
+                    title="将作为一条用户消息发送到当前对话"
+                    onClick={() => {
+                      const targetJobId = job.jobId;
+                      const txt = quoteMode === "custom" ? quoteTextareaRef.current?.value ?? customQuoteText : activeQuoteText;
+                      setQuoteSubmitting(true);
+                      void onSendToChat(txt, job)
+                        .then((ok) => {
+                          if (ok && activeJobIdRef.current === targetJobId) setShowChatPreview(false);
+                        })
+                        .finally(() => {
+                          if (activeJobIdRef.current === targetJobId) setQuoteSubmitting(false);
+                        });
+                    }}
+                  >
+                    作为消息发送
+                  </button>
+                ) : null}
               </div>
             </div>
           </div>
@@ -473,9 +700,95 @@ export function JobDrawer({
           </div>
         ) : null}
 
-        {/* Summary: 4 independent dimensions */}
+        {/* Summary: 4 independent dimensions + P0-14 Structured Diagnostics */}
         {effectiveTab === "summary" ? (
           <div class="drawer-section">
+            {job.diagnostic ? (
+              <div class="diagnostic-card">
+                <div class="diagnostic-head">
+                  <strong>⚠ {job.diagnostic.headline}</strong>
+                  <span class="mini-tag mono">{job.diagnostic.category}</span>
+                </div>
+                <p class="diagnostic-summary">{job.diagnostic.summary}</p>
+                <div class="diagnostic-facts">
+                  <span>
+                    本地 CLI：
+                    <strong>
+                      {job.diagnostic.facts.cliStatus === "started"
+                        ? "已启动"
+                        : job.diagnostic.facts.cliStatus === "not_started"
+                          ? "未启动"
+                          : job.diagnostic.facts.cliStatus === "interrupted"
+                            ? "意外中断"
+                            : "未知"}
+                    </strong>
+                  </span>
+                  <span>
+                    模型服务：
+                    <strong>
+                      {job.diagnostic.facts.serviceStatus === "connection_failed"
+                        ? "连接失败"
+                        : job.diagnostic.facts.serviceStatus === "auth_failed"
+                          ? "鉴权失败"
+                          : job.diagnostic.facts.serviceStatus === "rate_limited"
+                            ? "限流/配额不足"
+                            : job.diagnostic.facts.serviceStatus === "timed_out"
+                              ? "响应超时"
+                              : job.diagnostic.facts.serviceStatus === "ok"
+                                ? "正常"
+                                : "未知"}
+                    </strong>
+                  </span>
+                  <span>
+                    任务成果：<strong>{job.diagnostic.facts.outputProduced ? "已有输出" : "未生成"}</strong>
+                  </span>
+                  <span>
+                    会话状态：<strong>{job.diagnostic.facts.sessionPreserved ? "已保留（可续聊）" : "不可续聊"}</strong>
+                  </span>
+                  <span>
+                    代码变更：
+                    <strong>
+                      {job.diagnostic.facts.codeChanges === "detected"
+                        ? `检测到 ${job.diagnostic.facts.changedFileCount ?? ""} 个文件改动`
+                        : job.diagnostic.facts.codeChanges === "none"
+                          ? "未检测到改动"
+                          : job.diagnostic.facts.codeChanges === "worktree_present"
+                            ? "存在隔离 Worktree"
+                            : "无托管 Worktree"}
+                    </strong>
+                  </span>
+                </div>
+                <div class="diagnostic-actions">
+                  {job.diagnostic.actions.map((act) => (
+                    <button
+                      key={act.id}
+                      type="button"
+                      class={`btn sm ${act.danger ? "btn-danger" : act.primary ? "btn-primary" : ""}`}
+                      title={act.hint || act.label}
+                      disabled={state.busyAction && (act.id === "retry_cancel" || act.id === "cancel")}
+                      onClick={() => {
+                        if (act.id === "retry_cancel" || act.id === "cancel") onCancelJob(job.jobId);
+                        else if (act.id === "resume") setShowResume(true);
+                        else if (act.id === "open_diff") onSelectTab("diff");
+                        else if (act.id === "open_output") onSelectTab("output");
+                        else if (act.id === "view_timeline") onSelectTab("timeline");
+                        else if (act.id === "refresh_status") void onRefreshPart(job.jobId, "summary", true);
+                        else if (act.hint) onShowToast(act.hint);
+                      }}
+                    >
+                      {act.label}
+                    </button>
+                  ))}
+                </div>
+                {job.diagnostic.rawError ? (
+                  <details class="diagnostic-raw">
+                    <summary>查看详细错误信息</summary>
+                    <pre class="output-pre">{job.diagnostic.rawError}</pre>
+                  </details>
+                ) : null}
+              </div>
+            ) : null}
+
             <div class="four-dim-grid">
               <div class="dim-card">
                 <span class="dim-label">执行 Execution</span>
@@ -483,7 +796,11 @@ export function JobDrawer({
               </div>
               <div class="dim-card">
                 <span class="dim-label">验证 Verification</span>
-                <strong>{job.summary?.verification?.status === "unknown" ? "未知（未提供可信验证）" : job.summary?.verification?.status || "未知"}</strong>
+                <strong>
+                  {job.summary?.verification?.status === "unknown"
+                    ? "尚未经 Bridge 自动验证"
+                    : job.summary?.verification?.status || "尚未经 Bridge 自动验证"}
+                </strong>
               </div>
               <div class="dim-card">
                 <span class="dim-label">交付 Delivery</span>
@@ -506,6 +823,26 @@ export function JobDrawer({
               <dd class="mono">{job.jobId}</dd>
               <dt>任务组</dt>
               <dd class="mono">{job.groupId || "未分组"}</dd>
+              {job.activity ? (
+                <>
+                  <dt>当前业务状态</dt>
+                  <dd>
+                    {job.activity.label}
+                    {job.activity.recentAction ? `（最近：${job.activity.recentAction}）` : ""}
+                  </dd>
+                </>
+              ) : null}
+              {job.lastHeartbeatAt ? (
+                <>
+                  <dt>心跳 / 业务事件</dt>
+                  <dd class="mono">
+                    心跳 {fmtClock(job.lastHeartbeatAt)}
+                    {job.activity?.lastBusinessEventAt
+                      ? ` · 业务事件 ${fmtClock(job.activity.lastBusinessEventAt)}`
+                      : " · 尚无业务事件"}
+                  </dd>
+                </>
+              ) : null}
               <dt>续聊谱系</dt>
               <dd class="mono">
                 root: {job.rootJobId}

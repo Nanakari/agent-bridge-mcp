@@ -14,7 +14,14 @@ import {
 } from "./lib/paths.mjs";
 import { closeAllDbs } from "./lib/db.mjs";
 import { GROUP_PATTERN } from "./lib/job_budget.mjs";
-import { BUDGET_FIELDS, loadBridgeConfig, getAdapterConfig } from "./core/config.mjs";
+import {
+  BUDGET_FIELDS,
+  loadBridgeConfig,
+  getAdapterConfig,
+  isAdapterEnabledInConfig,
+} from "./core/config.mjs";
+import { discoverModelsCatalog } from "./core/models.mjs";
+import { validateArgsAgainstSchema as validateSchemaShared } from "./core/schema.mjs";
 import {
   getCallerInfo,
   getSandboxPolicyInfo,
@@ -27,6 +34,9 @@ import {
   listMonitorGroups,
   getMonitorJobDetail,
 } from "./lib/monitor/queries.mjs";
+import { buildProjectRecoverySnapshot } from "./lib/monitor/recovery.mjs";
+import { validateRecoveryArgs } from "./lib/monitor/contracts.mjs";
+import { buildDetailedResourceSnapshot } from "./lib/monitor/resources.mjs";
 import { listMonitorBoardItems, readMonitorBoardItem } from "./lib/monitor/board_queries.mjs";
 import { appBoardPost, appBoardUpdate } from "./lib/monitor/commands.mjs";
 import { buildGraphTimeline } from "./lib/monitor/replay.mjs";
@@ -71,7 +81,7 @@ import {
   applyManagedWorktree,
   cleanupManagedWorktree,
 } from "./lib/worktrees.mjs";
-import { buildStructuredErrorPayload } from "./lib/errors.mjs";
+import { BridgeError, buildStructuredErrorPayload } from "./lib/errors.mjs";
 
 const SERVER_VERSION = (() => {
   try {
@@ -161,7 +171,7 @@ const MAX_STDIN_LINE_BYTES = 4 * 1024 * 1024;
 const MAX_CONCURRENT_SYNC_CALLS = 16;
 const CONTROL_RESERVE = 4;
 const CONTROL_TOOLS = new Set([
-  "job_cancel", "app_job_cancel", "job_status", "bridge_status", "job_list",
+  "job_cancel", "app_job_cancel", "job_status", "bridge_status", "agent_list", "model_list", "job_list",
   "job_events", "job_result", "app_monitor_snapshot", "app_group_list", "bridge_monitor",
 ]);
 
@@ -204,6 +214,12 @@ const GROUP_ID = {
 };
 const JOB_OPTIONS = {
   group_id: GROUP_ID,
+  job_title: {
+    type: "string",
+    maxLength: 120,
+    description:
+      "Recommended short human-readable Bridge display title shown in Monitor and job summaries (sanitized; does not collide with adapter params like codex_review.title). Reuse the same job_title and group_id on idempotent retries.",
+  },
   budget: {
     type: "object", additionalProperties: false,
     description: "Tighten execution limits. Accepted limits persist for the group or resume lineage.",
@@ -215,11 +231,20 @@ const CORE_TOOLS = [
   {
     name: "bridge_status",
     description:
-      "Inspect local Agent Bridge health: SQLite WAL storage path, config metadata, log mode, caller identity, call-depth & sandbox policy, all registered Adapter probe results, and board/job/worktree summaries.",
+      "Inspect local Agent Bridge health: SQLite WAL storage path, config metadata, log mode, caller identity, call-depth & sandbox policy, all registered Adapter probe results, board/job/worktree summaries, and optional project cross-session recovery snapshot.",
     annotations: { readOnlyHint: true, openWorldHint: false },
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: {
+        workspace: {
+          type: "string",
+          description: "Optional project/workspace path to include cross-session recovery context (active jobs, resumable failures, pending deliveries, blocked board items).",
+        },
+        include_recovery: {
+          type: "boolean",
+          description: "Set true to include cross-session recovery snapshot even without specifying workspace.",
+        },
+      },
       additionalProperties: false,
     },
   },
@@ -235,9 +260,43 @@ const CORE_TOOLS = [
     },
   },
   {
+    name: "model_list",
+    description:
+      "Discover available collaboration models across DSH (including imported third-party subscriptions with provider mapping), Codex, Antigravity, Claude Code, and OpenAI-compatible providers, together with configured static `@preset` aliases, favorites, recent successful models, capabilities, and caller-aware availability. Uses local config/cache by default (`refresh=false`); set `refresh=true` to explicitly probe configured HTTP/CLI endpoints.",
+    annotations: { readOnlyHint: true, openWorldHint: true },
+    inputSchema: {
+      type: "object",
+      properties: {
+        adapter: {
+          type: "string",
+          description: "Optional adapter filter (e.g. dsh, codex, antigravity, claude-code, openai-compatible).",
+        },
+        capability: {
+          type: "string",
+          enum: ["review", "edit", "worktree", "resume", "streaming", "vision", "reasoning"],
+          description: "Optional capability filter.",
+        },
+        refresh: {
+          type: "boolean",
+          description: "Explicitly refresh HTTP /models and CLI model catalogs (default: false; uses local config + cache).",
+        },
+        include_unavailable: {
+          type: "boolean",
+          description: "Include disabled, self-call blocked, or unreachable entries with explanation (default: false).",
+        },
+        detail: {
+          type: "string",
+          enum: ["compact", "full"],
+          description: "Output density (default: compact).",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "job_submit",
     description:
-      "Submit a persistent SQLite-backed asynchronous background job for any registered adapter tool running up to 1800s in a detached worker. Enforces target tool schema validation, scoped atomic idempotency_key + parameter fingerprint checking, concurrency cap, and one-time payload deletion.",
+      "Submit a persistent SQLite-backed asynchronous background job for any registered adapter tool running up to 1800s in a detached worker. Always pass a concise `job_title`; when dispatching 2+ related tasks in parallel, assign one shared semantic `group_id` (e.g. grp-<topic>-<ts>), use `worktree: true` for parallel writes, wait via `job_wait(group_id=...)`, and reuse the same `group_id`/`job_title` on idempotent retries.",
     inputSchema: {
       type: "object",
       required: ["target", "params"],
@@ -605,7 +664,7 @@ const CORE_TOOLS = [
         content: {
           type: "string",
           description:
-            "Markdown content including workspace path, branch/worktree, key changes, and verification commands.",
+            "Markdown content including workspace path, branch/worktree, key changes, and verification commands. For structured handoffs, include an optional `<!-- agent-bridge:handoff:v1 -->` fenced JSON block with goal, completed, changed_files, verification, remaining, and suggested_next_agent.",
         },
         to: {
           type: "string",
@@ -791,9 +850,12 @@ const UI_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        mode: { type: "string", enum: ["legacy", "overview"], description: "Snapshot projection mode (default: legacy)." },
+        mode: { type: "string", enum: ["legacy", "overview", "resources", "recovery"], description: "Snapshot projection mode (default: legacy)." },
         group_id: { type: "string", pattern: GROUP_PATTERN, description: "Filter by exact case-sensitive group_id (overview mode)." },
         ungrouped: { type: "boolean", description: "Show only jobs without a group_id (mutually exclusive with group_id)." },
+        project_key: { type: "string", description: "Optional canonical project/repo key filter (overview/recovery mode)." },
+        workspace: { type: "string", description: "Optional workspace path filter (overview/recovery mode)." },
+        force_disk_refresh: { type: "boolean", description: "Force fresh disk scan when mode='resources'." },
         cursor: { type: "string", description: "Keyset pagination cursor returned by previous overview snapshot." },
         job_id: { type: "string", description: "Currently selected job ID." },
         after_seq: { type: "integer", minimum: 0, description: "Incremental event cursor (legacy mode)." },
@@ -854,6 +916,8 @@ const UI_TOOLS = [
       type: "object",
       properties: {
         group_id: { type: "string", pattern: GROUP_PATTERN },
+        ungrouped: { type: "boolean" },
+        project_key: { type: "string" },
         from: { type: "string" },
         to: { type: "string" },
         status: { type: "string", enum: ["open", "in_progress", "blocked", "done"] },
@@ -863,6 +927,7 @@ const UI_TOOLS = [
         include_archived: { type: "boolean" },
         after_seq: { type: "integer", minimum: 0 },
         through_seq: { type: "integer", minimum: 0 },
+        scope_signature: { type: "string" },
         cursor: { type: "string" },
         limit: { type: "integer", minimum: 1, maximum: 100 },
       },
@@ -931,9 +996,15 @@ const UI_TOOLS = [
       type: "object",
       properties: {
         group_id: { type: "string", pattern: GROUP_PATTERN },
+        ungrouped: { type: "boolean" },
+        project_key: { type: "string" },
         root_job_id: { type: "string" },
         job_id: { type: "string" },
         until: { type: "string" },
+        window: { type: "string", enum: ["oldest", "latest"] },
+        after_event_id: { type: "string" },
+        window_fingerprint: { type: "string" },
+        known_total: { type: "integer", minimum: 0 },
         offset: { type: "integer", minimum: 0 },
         limit: { type: "integer", minimum: 1, maximum: 500 },
       },
@@ -950,6 +1021,7 @@ const UI_TOOLS = [
       properties: {
         group_id: { type: "string", pattern: GROUP_PATTERN },
         ungrouped: { type: "boolean" },
+        project_key: { type: "string" },
         status: { type: "string", enum: ["review_pending", "active", "preserved", "reviewing", "applied", "cleanup_required", "cleaned"] },
         cursor: { type: "string" },
         limit: { type: "integer", minimum: 1, maximum: 100 },
@@ -1092,7 +1164,7 @@ function getActiveTool(name) {
 
 const SERVER_INSTRUCTIONS = [
   `Local Agent Bridge v${SERVER_VERSION} (SQLite WAL + plugin Adapter Registry + Wait-then-Promote + job_resume + Worktree delivery loop + Board linkage) exposing ${ASYNC_TARGETS.join(", ")}.`,
-  "Discovery: call `agent_list` or `bridge_status` to inspect installed adapters, capabilities, and health.",
+  "Discovery: call `model_list` (unified model catalog, DSH third-party subscriptions, `@preset` aliases & caller-aware availability) or `agent_list` / `bridge_status` to inspect adapters and health.",
   "Wait-then-Promote & Live Visibility: all adapter calls run in detached workers with 15s heartbeats and JSONL event streaming. Direct calls wait up to ~110s (`wait_sec`), support `request_key` idempotency, and seamlessly promote to background returning `jobId` without killing the worker. Use `job_events(job_id, after_seq, byte_offset)` or `bridge_monitor` to inspect progress.",
   "Autonomous Recovery: call `job_resume(job_id, prompt)` to safely resume timed-out or completed sessions while automatically restoring adapter, managed worktree, sandbox, model, lineage, and linked board items.",
   "Worktree Delivery Closed-Loop: after delegating parallel edits with `sandbox='workspace-write'` and `worktree=true`, use `worktree_list`, `worktree_inspect` and `worktree_apply(dry_run=true/false)` for sequential commits. For parallel patches use `worktree_integrate`, verify the combined worktree, then apply it before `worktree_cleanup`.",
@@ -1100,82 +1172,7 @@ const SERVER_INSTRUCTIONS = [
 ].join(" ");
 
 function validateArgsAgainstSchema(tool, args) {
-  if (args === null || typeof args !== "object" || Array.isArray(args)) {
-    throw new ProtocolError(-32602, `Invalid arguments for ${tool.name}: expected JSON object.`);
-  }
-  const schema = tool.inputSchema || {};
-  const props = schema.properties || {};
-  const required = schema.required || [];
-
-  for (const req of required) {
-    if (args[req] === undefined || args[req] === null) {
-      throw new ProtocolError(-32602, `Missing required argument "${req}" for ${tool.name}.`);
-    }
-  }
-  if (schema.additionalProperties === false) {
-    for (const key of Object.keys(args)) {
-      if (!Object.prototype.hasOwnProperty.call(props, key)) {
-        throw new ProtocolError(-32602, `Unknown argument "${key}" for ${tool.name}.`);
-      }
-    }
-  }
-  for (const [key, val] of Object.entries(args)) {
-    if (val === undefined) continue;
-    const def = props[key];
-    if (!def) continue;
-    if (def.type === "string" && typeof val !== "string") {
-      throw new ProtocolError(-32602, `Argument "${key}" must be a string.`);
-    }
-    if (def.type === "integer") {
-      if (typeof val !== "number" || !Number.isFinite(val) || !Number.isInteger(val)) {
-        throw new ProtocolError(-32602, `Argument "${key}" must be an integer.`);
-      }
-      if (def.minimum !== undefined && val < def.minimum) {
-        throw new ProtocolError(-32602, `Argument "${key}" must be >= ${def.minimum}.`);
-      }
-      if (def.maximum !== undefined && val > def.maximum) {
-        throw new ProtocolError(-32602, `Argument "${key}" must be <= ${def.maximum}.`);
-      }
-    }
-    if (def.type === "number") {
-      if (typeof val !== "number" || !Number.isFinite(val)) {
-        throw new ProtocolError(-32602, `Argument "${key}" must be a finite number.`);
-      }
-      if (def.minimum !== undefined && val < def.minimum) {
-        throw new ProtocolError(-32602, `Argument "${key}" must be >= ${def.minimum}.`);
-      }
-      if (def.maximum !== undefined && val > def.maximum) {
-        throw new ProtocolError(-32602, `Argument "${key}" must be <= ${def.maximum}.`);
-      }
-    }
-    if (def.type === "boolean" && typeof val !== "boolean") {
-      throw new ProtocolError(-32602, `Argument "${key}" must be a boolean.`);
-    }
-    if (def.type === "array") {
-      if (!Array.isArray(val)) {
-        throw new ProtocolError(-32602, `Argument "${key}" must be an array.`);
-      }
-      if (def.items?.type === "string") {
-        for (const el of val) {
-          if (typeof el !== "string") {
-            throw new ProtocolError(-32602, `All items in "${key}" must be strings.`);
-          }
-          if (def.items.enum && !def.items.enum.includes(el)) {
-            throw new ProtocolError(
-              -32602,
-              `Invalid item "${el}" in "${key}". Expected one of: ${def.items.enum.join(", ")}.`
-            );
-          }
-        }
-      }
-    }
-    if (def.type === "object" && (val === null || typeof val !== "object" || Array.isArray(val))) {
-      throw new ProtocolError(-32602, `Argument "${key}" must be an object.`);
-    }
-    if (def.enum && !def.enum.includes(val)) {
-      throw new ProtocolError(-32602, `Argument "${key}" must be one of: ${def.enum.join(", ")}.`);
-    }
-  }
+  return validateSchemaShared(tool, args, (msg) => new ProtocolError(-32602, msg));
 }
 
 function sendMessage(msg) {
@@ -1323,10 +1320,26 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
   }
 
   // Unified Wait-then-Promote execution for async-capable adapter tools;
-  // P1-NEW-03 + P2-09: Sync-only external plugins (supportsAsyncJob === false) MUST still
-  // pass unified config-health, recursion-depth, and self-call guards before executing!
+  // P1-NEW-03 + P2-09 + P1-01: Sync-only external plugins (supportsAsyncJob === false) MUST still
+  // pass unified config-health, LIVE adapter/manifest enabled check, recursion-depth, and self-call guards!
   const adapterEntry = registry.getToolEntry(name);
   if (adapterEntry) {
+    const liveCfg = loadBridgeConfig();
+    const adapterRec = registry.getAdapterRecord(adapterEntry.adapter.id);
+    if (
+      !adapterRec?.enabled ||
+      liveCfg._meta?.corruptConfig ||
+      !isAdapterEnabledInConfig(adapterEntry.adapter.id, liveCfg, {
+        pluginEntry: adapterRec?.pluginEntry || null,
+      })
+    ) {
+      throw new BridgeError(
+        liveCfg._meta?.corruptConfig ? "CONFIG_CORRUPT" : "ADAPTER_DISABLED",
+        liveCfg._meta?.corruptConfig
+          ? `Refusing execution while bridge config "${liveCfg._meta.configPath}" is invalid (${liveCfg._meta.loadError}).`
+          : `Adapter "${adapterEntry.adapter.id}" is disabled in bridge.config.json.`
+      );
+    }
     if (adapterEntry.tool.supportsAsyncJob === false) {
       assertCallGuard(adapterEntry.adapter.agentName);
       return await registry.dispatchTool(name, args, { signal });
@@ -1337,7 +1350,11 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
   switch (name) {
     case "bridge_status": {
       const cfg = loadBridgeConfig();
-      const probed = registry.probeAll((id) => getAdapterConfig(id));
+      const corruptConfig = Boolean(cfg._meta?.corruptConfig);
+      const probed = registry.probeAll((id) => getAdapterConfig(id), {
+        corruptConfig,
+        isEnabled: (id, meta) => isAdapterEnabledInConfig(id, cfg, meta),
+      });
       const byId = new Map(probed.map((a) => [a.id, a.probe]));
       return {
         server: SERVER_INFO,
@@ -1374,12 +1391,36 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
         board: getBoardSummary(),
         jobs: getJobsSummary(),
         worktrees: getWorktreesSummary(),
+        ...(args?.workspace || args?.include_recovery
+          ? {
+              recovery: buildProjectRecoverySnapshot(
+                { workspace: args.workspace || null },
+                { registry }
+              ),
+            }
+          : {}),
       };
     }
     case "agent_list": {
+      const cfg = loadBridgeConfig();
+      const corruptConfig = Boolean(cfg._meta?.corruptConfig);
       return {
-        adapters: registry.probeAll((id) => getAdapterConfig(id)),
+        adapters: registry.probeAll((id) => getAdapterConfig(id), {
+          corruptConfig,
+          isEnabled: (id, meta) => isAdapterEnabledInConfig(id, cfg, meta),
+        }),
       };
+    }
+    case "model_list": {
+      return await discoverModelsCatalog({
+        registry,
+        adapter: args.adapter || null,
+        capability: args.capability || null,
+        refresh: Boolean(args.refresh),
+        include_unavailable: Boolean(args.include_unavailable),
+        detail: args.detail === "full" ? "full" : "compact",
+        signal,
+      });
     }
     case "job_submit":
       return await submitJob(args);
@@ -1433,6 +1474,45 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
       };
     }
     case "app_monitor_snapshot": {
+      if (args.mode === "resources") {
+        const out = await buildDetailedResourceSnapshot({
+          forceDiskRefresh: Boolean(args.force_disk_refresh),
+          globalSummary: getJobsSummary(),
+        });
+        return {
+          _mcpStructured: {
+            text: JSON.stringify({
+              serverRssMB: out.serverRssMB,
+              workerTotalRssMB: out.workers.totalRssMB,
+              childTotalRssMB: out.children.totalRssMB,
+              diskTotalMB: out.disk.totalMB,
+            }),
+            structuredContent: out,
+          },
+        };
+      }
+      if (args.mode === "recovery") {
+        const clean = validateRecoveryArgs(args);
+        const out = buildProjectRecoverySnapshot(
+          {
+            workspace: clean.workspace,
+            project_key: clean.projectKey,
+            group_id: clean.groupId,
+            ungrouped: clean.ungrouped,
+            limit: clean.limit,
+          },
+          { registry }
+        );
+        return {
+          _mcpStructured: {
+            text: JSON.stringify({
+              projectLabel: out.projectLabel,
+              counts: out.counts,
+            }),
+            structuredContent: out,
+          },
+        };
+      }
       if (args.mode === "overview") {
         const snap = buildOverviewSnapshot(args, { serverInfo: SERVER_INFO, registry });
         return {
@@ -1770,8 +1850,12 @@ async function handleRequest(msg) {
         }
         // Reserve at admission, before dispatch, including Wait-then-Promote
         // and any blocking plugin. Control calls may use all 16 slots.
+        // P1-12: `model_list` with `refresh=true` performs external HTTP/CLI probing -> route to general pool,
+        // never consume the 4 reserved control slots!
         const generalLimit = MAX_CONCURRENT_SYNC_CALLS - CONTROL_RESERVE;
-        const general = !CONTROL_TOOLS.has(toolName);
+        const isControlCall =
+          CONTROL_TOOLS.has(toolName) && !(toolName === "model_list" && Boolean(toolArgs?.refresh));
+        const general = !isControlCall;
         if (general && activeGeneralSyncCount >= generalLimit) {
           sendError(id, -32000, `${toolName} overloaded: general sync capacity (${generalLimit}) reached. ${CONTROL_RESERVE} slots reserved for control requests. Retry later.`);
           return;

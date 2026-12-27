@@ -184,7 +184,11 @@ export function GraphView({
   if (cov.historicalBoardPartial) covNotes.push("含 v13 前历史协同板基线快照");
   if (cov.eventsExpiredJobIds.length > 0) covNotes.push(`${cov.eventsExpiredJobIds.length} 项过程事件已过期`);
   if (cov.overflowedJobIds.length > 0) covNotes.push(`${cov.overflowedJobIds.length} 项事件流存在溢出`);
-  if (cov.truncated) covNotes.push("事件已分页截断");
+  if (payload.page?.hasEarlier) {
+    covNotes.push(`当前窗口显示最新 ${payload.events.length}/${payload.page.totalEvents} 条事件`);
+  } else if (cov.truncated) {
+    covNotes.push("事件已分页截断");
+  }
 
   const startPauseToggle = () => {
     if (graph.replayMode === "playing") {
@@ -195,6 +199,7 @@ export function GraphView({
         replayMode: "playing",
         position: Math.min(totalEvents, Math.max(0, nextPos)),
         frozenTotal: graph.frozenTotal ?? totalEvents,
+        frozenTotalEvents: graph.frozenTotalEvents ?? payload.page?.totalEvents ?? totalEvents,
       });
     }
   };
@@ -205,6 +210,7 @@ export function GraphView({
       replayMode: "paused",
       position: clamped,
       frozenTotal: graph.frozenTotal ?? totalEvents,
+      frozenTotalEvents: graph.frozenTotalEvents ?? payload.page?.totalEvents ?? totalEvents,
     });
   };
 

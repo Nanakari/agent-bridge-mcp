@@ -82,6 +82,209 @@ export interface JobResultSummary {
   nextAction: string;
 }
 
+export interface JobActivityView {
+  phase: string;
+  label: string;
+  detail?: string | null;
+  recentAction?: string | null;
+  heartbeatState: "healthy" | "stale" | "starting" | "unknown" | "done";
+  heartbeatAgeMs: number | null;
+  lastBusinessEventAt: string | null;
+  businessEventAgeMs: number | null;
+  stale: boolean;
+  tone: "active" | "success" | "info" | "warn" | "danger" | "muted";
+}
+
+export interface JobDiagnosticAction {
+  id: string;
+  label: string;
+  primary?: boolean;
+  danger?: boolean;
+  hint?: string;
+}
+
+export interface JobDiagnostic {
+  category: string;
+  headline: string;
+  summary: string;
+  facts: {
+    cliStatus: string;
+    serviceStatus: string;
+    outputProduced: boolean;
+    outputAvailable?: boolean;
+    resultCommitted?: boolean;
+    sessionPreserved: boolean;
+    codeChanges: string;
+    changedFileCount?: number;
+  };
+  actions: JobDiagnosticAction[];
+  rawError: string | null;
+}
+
+export interface StructuredHandoffPayload {
+  schemaVersion: number;
+  goal: string;
+  completed: string[];
+  changed_files: string[];
+  verification: {
+    status: "unknown" | "passed" | "failed";
+    commands?: string[];
+    note?: string;
+  };
+  remaining: string[];
+  suggested_next_agent: string;
+  worktree_path?: string | null;
+  source_job_ids?: string[];
+}
+
+export interface LightweightResourceSummary {
+  serverPid: number;
+  serverRssMB: number;
+  concurrency: { active: number; max: number };
+  workers: {
+    activeCount: number;
+    reportedCount: number;
+    totalRssMB: number;
+    totalCpuTimeMs: number;
+  };
+  disk: { totalMB: number; sampledAt: string; cached: boolean } | null;
+  sampledAt: string;
+}
+
+export interface DetailedResourceSnapshot extends LightweightResourceSummary {
+  children: { sampledCount: number; totalRssMB: number };
+  activeProcesses: Array<{
+    jobId: string;
+    target: string;
+    title: string;
+    status: string;
+    workerPid: number | null;
+    workerRssMB: number | null;
+    workerCpuTimeMs: number | null;
+    childPid: number | null;
+    childRssMB: number | null;
+  }>;
+  disk: {
+    dataDir: string;
+    sqliteMB: number;
+    jobsMB: number;
+    logsMB: number;
+    worktreesMB: number;
+    totalMB: number;
+    truncated: boolean;
+    sampledAt: string;
+    cached: boolean;
+  };
+}
+
+export interface ProjectSummaryItem {
+  key: string;
+  kind: "repo" | "workspace";
+  path: string;
+  label: string;
+  activeJobs: number;
+  totalJobs: number;
+  pendingDeliveries: number;
+  blockedItems: number;
+  latestAt: string;
+}
+
+export interface RecoveryActionItem {
+  priority: "urgent" | "high" | "medium";
+  kind: string;
+  title: string;
+  detail: string;
+  action: string;
+  jobId?: string;
+  worktreePath?: string;
+  boardItemId?: string;
+}
+
+export interface ProjectRecoverySnapshot {
+  workspace: string | null;
+  projectKey: string | null;
+  projectLabel: string;
+  matchedBy: string;
+  generatedAt: string;
+  counts: {
+    completedJobs: number;
+    activeJobs: number;
+    resumableJobs: number;
+    pendingDeliveries: number;
+    blockedItems: number;
+    pendingReviews: number;
+    recentHandoffs: number;
+  };
+  activeJobs: Array<{
+    jobId: string;
+    groupId: string | null;
+    target: string;
+    agentDisplayName: string;
+    title: string;
+    status: string;
+    elapsedMs: number;
+    resumable: boolean;
+    hasWorktree: boolean;
+    activity?: JobActivityView;
+    diagnostic?: { category: string; headline: string };
+  }>;
+  resumableJobs: Array<{
+    jobId: string;
+    groupId: string | null;
+    target: string;
+    agentDisplayName: string;
+    title: string;
+    status: string;
+    elapsedMs: number;
+    resumable: boolean;
+    hasWorktree: boolean;
+    diagnostic?: { category: string; headline: string };
+  }>;
+  pendingDeliveries: Array<{
+    path: string;
+    branch: string;
+    repoRoot: string;
+    status: string;
+    kind: string;
+    jobId: string | null;
+    updatedAt: string;
+  }>;
+  blockedItems: Array<{
+    id: string;
+    title: string;
+    kind: string;
+    status: string;
+    from: string;
+    to: string;
+  }>;
+  pendingReviews: Array<{
+    id: string;
+    title: string;
+    kind: string;
+    status: string;
+    from: string;
+    to: string;
+  }>;
+  recentHandoffs: Array<{
+    id: string;
+    title: string;
+    kind: string;
+    status: string;
+    from: string;
+    to: string;
+    structuredHandoff?: StructuredHandoffPayload;
+  }>;
+  truncated?: {
+    activeJobs: boolean;
+    resumableJobs: boolean;
+    pendingDeliveries: boolean;
+    blockedItems: boolean;
+    pendingReviews: boolean;
+    recentHandoffs: boolean;
+  };
+  recommendedActions: RecoveryActionItem[];
+}
+
 export interface MonitorJob {
   jobId: string;
   groupId: string | null;
@@ -132,11 +335,21 @@ export interface MonitorJob {
     lastEventTitle?: string | null;
     lastEventStatus?: string | null;
     lastEventAt?: string | null;
+    lastBusinessEventAt?: string | null;
+    activityPhase?: string | null;
+    activityLabel?: string | null;
+    activitySource?: string | null;
+    workerRssMB?: number | null;
+    workerCpuTimeMs?: number | null;
     stepCount?: number;
     droppedEventCount?: number;
     overflowed?: boolean;
     truncated?: boolean;
   };
+  activity?: JobActivityView;
+  diagnostic?: JobDiagnostic | null;
+  workspaceKey?: string;
+  repoRootKey?: string;
   paramsSummary?: {
     model?: string | null;
     sandbox?: string | null;
@@ -179,6 +392,8 @@ export interface MemberInstance {
   elapsedMs: number;
   resumable: boolean;
   hasWorktree: boolean;
+  activity?: JobActivityView | null;
+  diagnostic?: { category: string; headline: string } | null;
 }
 
 export interface MemberSummary {
@@ -224,7 +439,32 @@ export interface MonitorPolicy {
 export interface MonitorScope {
   kind: "recent" | "group" | "ungrouped";
   groupId: string | null;
+  projectKey?: string | null;
   scopeConflict?: boolean;
+}
+
+export interface JobsStatusCounts {
+  queued?: number;
+  running?: number;
+  cancelling?: number;
+  cancel_failed?: number;
+  succeeded?: number;
+  failed?: number;
+  timed_out?: number;
+  cancelled?: number;
+  interrupted?: number;
+  [status: string]: number | undefined;
+}
+
+export interface ScopeJobsSummary {
+  total: number;
+  activeCount: number;
+  counts: JobsStatusCounts;
+}
+
+export interface GlobalJobsSummary extends ScopeJobsSummary {
+  storage?: string;
+  maxConcurrent?: number;
 }
 
 export interface OverviewSnapshot {
@@ -233,6 +473,7 @@ export interface OverviewSnapshot {
   generatedAt: string;
   scope: MonitorScope;
   selectedJobId: string | null;
+  activeJobs?: MonitorJob[];
   jobs: MonitorJob[];
   groups: GroupStats[];
   chains: ChainStats[];
@@ -240,7 +481,12 @@ export interface OverviewSnapshot {
   members: MemberSummary[];
   attention: AttentionItem[];
   deliverySummary: DeliverySummary;
-  summary: Record<string, number>;
+  globalSummary?: GlobalJobsSummary;
+  scopeSummary?: ScopeJobsSummary;
+  summary?: GlobalJobsSummary | Record<string, unknown>;
+  resources?: LightweightResourceSummary;
+  projects?: ProjectSummaryItem[];
+  recovery?: ProjectRecoverySnapshot;
   policy: MonitorPolicy;
   capabilities: {
     board: boolean;

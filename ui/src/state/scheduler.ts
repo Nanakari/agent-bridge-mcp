@@ -1,4 +1,4 @@
-import { ACTIVE_STATUSES, type DetailTab } from "../contracts/monitor.ts";
+import { ACTIVE_STATUSES, type DetailTab, type MainTab } from "../contracts/monitor.ts";
 import type { BoardListItem, BoardListResult } from "../contracts/board.ts";
 import { TransportError, type Transport } from "../transport/types.ts";
 import type { MonitorStore } from "./store.ts";
@@ -8,6 +8,7 @@ export interface SchedulerOptions {
   idleOverviewMs?: number;
   activeTimelineMs?: number;
   catchupTimelineMs?: number;
+  activeGraphMs?: number;
   maxBackoffMs?: number;
   maxParallelReads?: number;
 }
@@ -26,14 +27,19 @@ export class QueryScheduler {
   private gitWaiters: Array<{ grant: () => void; abort: (err: Error) => void }> = [];
   private timelineErrors = 0;
   private boardErrors = 0;
+  private graphErrors = 0;
   private deliveryErrors = 0;
   private overviewTimer: ReturnType<typeof setTimeout> | null = null;
   private timelineTimer: ReturnType<typeof setTimeout> | null = null;
   private boardTimer: ReturnType<typeof setTimeout> | null = null;
+  private graphTimer: ReturnType<typeof setTimeout> | null = null;
   private deliveryTimer: ReturnType<typeof setTimeout> | null = null;
   private running = false;
   private hidden = false;
   private lastGroupDirFetch = 0;
+  private graphRequestSeq = 0;
+  private graphInFlightSeq = new Map<string, number>();
+  private graphPinnedTarget: { scopeEpoch: number; rootJobId?: string; jobId?: string } | null = null;
 
   constructor(transport: Transport, store: MonitorStore, opts: SchedulerOptions = {}) {
     this.transport = transport;
@@ -43,6 +49,7 @@ export class QueryScheduler {
       idleOverviewMs: opts.idleOverviewMs ?? 6000,
       activeTimelineMs: opts.activeTimelineMs ?? 1200,
       catchupTimelineMs: opts.catchupTimelineMs ?? 250,
+      activeGraphMs: opts.activeGraphMs ?? 2500,
       maxBackoffMs: opts.maxBackoffMs ?? 30_000,
       maxParallelReads: opts.maxParallelReads ?? 2,
     };
@@ -59,10 +66,12 @@ export class QueryScheduler {
     if (this.overviewTimer) clearTimeout(this.overviewTimer);
     if (this.timelineTimer) clearTimeout(this.timelineTimer);
     if (this.boardTimer) clearTimeout(this.boardTimer);
+    if (this.graphTimer) clearTimeout(this.graphTimer);
     if (this.deliveryTimer) clearTimeout(this.deliveryTimer);
     this.overviewTimer = null;
     this.timelineTimer = null;
     this.boardTimer = null;
+    this.graphTimer = null;
     this.deliveryTimer = null;
     // P2-N07: Reject and drain queued waiters when scheduler stops so stale queued reads never run post-stop!
     const stopErr = new TransportError("ABORTED", "调度器已停止");
@@ -74,6 +83,21 @@ export class QueryScheduler {
     }
   }
 
+  onTabChanged(tab: MainTab): void {
+    if (tab !== "board" && this.boardTimer) {
+      clearTimeout(this.boardTimer);
+      this.boardTimer = null;
+    }
+    if (tab !== "graph" && this.graphTimer) {
+      clearTimeout(this.graphTimer);
+      this.graphTimer = null;
+    }
+    if (tab !== "delivery" && this.deliveryTimer) {
+      clearTimeout(this.deliveryTimer);
+      this.deliveryTimer = null;
+    }
+  }
+
   setHidden(hidden: boolean): void {
     if (this.hidden === hidden) return;
     this.hidden = hidden;
@@ -81,16 +105,19 @@ export class QueryScheduler {
       if (this.overviewTimer) clearTimeout(this.overviewTimer);
       if (this.timelineTimer) clearTimeout(this.timelineTimer);
       if (this.boardTimer) clearTimeout(this.boardTimer);
+      if (this.graphTimer) clearTimeout(this.graphTimer);
       if (this.deliveryTimer) clearTimeout(this.deliveryTimer);
       this.overviewTimer = null;
       this.timelineTimer = null;
       this.boardTimer = null;
+      this.graphTimer = null;
       this.deliveryTimer = null;
       this.store.dispatch({ type: "SET_CONNECTION", patch: { syncStatus: "paused" } });
     } else if (this.running) {
       void this.pollOverview();
       this.scheduleTimeline(0);
       if (this.store.getState().navigation.tab === "board") this.scheduleBoard(0);
+      if (this.store.getState().navigation.tab === "graph") this.scheduleGraph(0);
       if (this.store.getState().navigation.tab === "delivery") this.scheduleDelivery(0);
     }
   }
@@ -161,6 +188,9 @@ export class QueryScheduler {
 
   private hasActiveJobs(): boolean {
     const st = this.store.getState();
+    if ((st.scopeSummary?.activeCount || 0) > 0) return true;
+    if ((st.globalSummary?.activeCount || 0) > 0) return true;
+    if (st.activeJobIds.length > 0) return true;
     for (const id of st.jobOrder) {
       const j = st.jobsById.get(id);
       if (j && ACTIVE_STATUSES.has(j.status)) return true;
@@ -198,6 +228,7 @@ export class QueryScheduler {
             mode: "overview",
             ...(scope.kind === "group" && scope.groupId ? { group_id: scope.groupId } : {}),
             ...(scope.kind === "ungrouped" ? { ungrouped: true } : {}),
+            ...(scope.projectKey ? { project_key: scope.projectKey } : {}),
             ...(cursor ? { cursor } : {}),
             limit: headLimit,
           }),
@@ -360,7 +391,17 @@ export class QueryScheduler {
 
     if (part === "output") {
       const existing = st.resultsByJob.get(jobId);
-      if (!extra.force && !extra.appendOutput && existing?.payload?.resultCommitted) {
+      const currentJob = st.jobsById.get(jobId) || null;
+      const existingValid =
+        Boolean(existing?.payload?.resultCommitted) &&
+        existing?.payload?.ok !== false &&
+        !existing?.payload?.digestMismatch &&
+        !existing?.payload?.resultMissing &&
+        !existing?.payload?.resultExpired &&
+        currentJob?.resultState !== "expired" &&
+        currentJob?.resultState !== "expiring";
+      // P2-06: Only reuse cached result when verified-ok and not expired by GC!
+      if (!extra.force && !extra.appendOutput && existingValid) {
         return;
       }
       const offset = extra.offset ?? 0;
@@ -451,6 +492,8 @@ export class QueryScheduler {
     const f = st.board.filters;
     const baseReq = {
       ...(scope.kind === "group" && scope.groupId ? { group_id: scope.groupId } : {}),
+      ...(scope.kind === "ungrouped" ? { ungrouped: true } : {}),
+      ...(scope.projectKey ? { project_key: scope.projectKey } : {}),
       ...(f.from ? { from: f.from } : {}),
       ...(f.to ? { to: f.to } : {}),
       ...(f.status ? { status: f.status } : {}),
@@ -463,6 +506,7 @@ export class QueryScheduler {
     try {
       if (mode === "delta" && st.board.watermark > 0) {
         const afterSeq = st.board.watermark;
+        const clientScopeSig = st.board.scopeSignature;
         const deltaResult = await this.runDedup(
           key,
           async () => {
@@ -470,19 +514,32 @@ export class QueryScheduler {
             const removedSet = new Set<string>();
             let curCursor: string | undefined = undefined;
             let frozenWatermark = afterSeq;
+            let latestScopeSig: string | null = clientScopeSig;
             let pages = 0;
-            let overflowed = false;
 
             while (pages < MAX_DELTA_DRAIN_PAGES) {
               const res: BoardListResult = await this.transport.request("boardList", {
                 ...baseReq,
                 after_seq: afterSeq,
                 ...(pages > 0 && frozenWatermark > afterSeq ? { through_seq: frozenWatermark } : {}),
+                ...(clientScopeSig !== null ? { scope_signature: clientScopeSig } : {}),
                 ...(curCursor ? { cursor: curCursor } : {}),
                 limit: 30,
               });
+              if (res.scopeChanged) {
+                // P1-5-01: Project attribution set changed (e.g. a nested repo was newly discovered);
+                // cleanly refresh via scoped replace instead of guessing removals from event timestamps!
+                return {
+                  overflowed: true,
+                  items: [],
+                  removedIds: [],
+                  watermark: afterSeq,
+                  scopeSignature: res.scopeSignature ?? null,
+                };
+              }
               if (pages === 0) {
                 frozenWatermark = res.watermark;
+                if (res.scopeSignature !== undefined) latestScopeSig = res.scopeSignature;
               }
               for (const item of res.items || []) itemsById.set(item.id, item);
               for (const rid of res.removedIds || []) removedSet.add(rid);
@@ -493,17 +550,18 @@ export class QueryScheduler {
                   items: [...itemsById.values()],
                   removedIds: [...removedSet],
                   watermark: frozenWatermark,
+                  scopeSignature: latestScopeSig,
                 };
               }
               curCursor = res.nextCursor;
             }
-            overflowed = true;
-            return { overflowed, items: [], removedIds: [], watermark: afterSeq };
+            return { overflowed: true, items: [], removedIds: [], watermark: afterSeq, scopeSignature: latestScopeSig };
           },
           { interactive }
         );
 
         if (deltaResult) {
+          if (this.store.getState().scopeEpoch !== scopeEpoch) return;
           this.boardErrors = 0;
           if (deltaResult.overflowed) {
             await this.pollBoard({ mode: "replace", interactive });
@@ -524,6 +582,7 @@ export class QueryScheduler {
             items: deltaResult.items,
             removedIds: deltaResult.removedIds,
             watermark: deltaResult.watermark,
+            scopeSignature: deltaResult.scopeSignature,
             nextCursor: null,
             hasMore: false,
             totalMatched: deltaResult.items.length,
@@ -549,6 +608,7 @@ export class QueryScheduler {
           { interactive: interactive || mode === "append" }
         );
         if (res) {
+          if (this.store.getState().scopeEpoch !== scopeEpoch) return;
           this.boardErrors = 0;
           const prevExpanded = this.store.getState().board.expandedIds;
           const prevDetails = this.store.getState().board.detailsById;
@@ -565,6 +625,7 @@ export class QueryScheduler {
             items: res.items,
             removedIds: res.removedIds,
             watermark: res.watermark,
+            scopeSignature: res.scopeSignature ?? null,
             nextCursor: res.nextCursor,
             hasMore: res.hasMore,
             totalMatched: res.totalMatched,
@@ -580,9 +641,11 @@ export class QueryScheduler {
         }
       }
     } catch (err) {
+      if (this.store.getState().scopeEpoch !== scopeEpoch) return;
       this.boardErrors++;
       this.store.dispatch({
         type: "SET_BOARD_ERROR",
+        scopeEpoch,
         error: err instanceof Error ? err.message : String(err),
       });
     } finally {
@@ -614,44 +677,144 @@ export class QueryScheduler {
         });
       }
     } catch (err) {
+      if (this.store.getState().scopeEpoch !== scopeEpoch) return;
       this.store.dispatch({
         type: "SET_BOARD_ERROR",
+        scopeEpoch,
         error: err instanceof Error ? err.message : String(err),
       });
     }
   }
 
-  async fetchGraphTimeline(extra: { rootJobId?: string; jobId?: string; forceLive?: boolean } = {}): Promise<void> {
+  scheduleGraph(delayMs = this.opts.activeGraphMs): void {
+    if (!this.running || this.hidden) return;
+    if (this.graphTimer) clearTimeout(this.graphTimer);
+    if (this.store.getState().navigation.tab !== "graph") return;
+    const wait = this.backoffDelay(delayMs, this.graphErrors);
+    this.graphTimer = setTimeout(() => {
+      void this.fetchGraphTimeline({ interactive: false });
+    }, wait);
+  }
+
+  async fetchGraphTimeline(
+    extra: {
+      rootJobId?: string;
+      jobId?: string;
+      forceLive?: boolean;
+      window?: "oldest" | "latest";
+      offset?: number;
+      interactive?: boolean;
+    } = {}
+  ): Promise<void> {
     const st = this.store.getState();
     const scopeEpoch = st.scopeEpoch;
     const scope = st.navigation.scope;
-    const key = `graph:${scopeEpoch}:${extra.rootJobId || ""}:${extra.jobId || ""}`;
+    const interactive = extra.interactive !== false;
+    if (extra.forceLive) {
+      this.graphPinnedTarget = null;
+    } else if (extra.jobId || extra.rootJobId) {
+      this.graphPinnedTarget = { scopeEpoch, rootJobId: extra.rootJobId, jobId: extra.jobId };
+    } else if (this.graphPinnedTarget && this.graphPinnedTarget.scopeEpoch !== scopeEpoch) {
+      this.graphPinnedTarget = null;
+    }
+    const pinned = this.graphPinnedTarget && this.graphPinnedTarget.scopeEpoch === scopeEpoch ? this.graphPinnedTarget : null;
+    const effRootJobId = extra.rootJobId ?? pinned?.rootJobId;
+    const effJobId = extra.jobId ?? pinned?.jobId;
+    const effectiveWindow = extra.window ?? (effJobId || effRootJobId ? "oldest" : "latest");
+    const existingPayload = st.graph.payload;
+    const canIncremental =
+      effectiveWindow === "latest" &&
+      !extra.forceLive &&
+      !effJobId &&
+      !effRootJobId &&
+      extra.offset === undefined &&
+      Boolean(existingPayload);
+    const tailEventId = canIncremental
+      ? existingPayload?.page?.latestEventId ||
+        (existingPayload && existingPayload.events.length > 0
+          ? existingPayload.events[existingPayload.events.length - 1].id
+          : undefined)
+      : undefined;
+    const windowFingerprint = canIncremental ? existingPayload?.page?.windowFingerprint || undefined : undefined;
+    const knownTotal = canIncremental
+      ? existingPayload?.page?.totalEvents ?? existingPayload?.events.length
+      : undefined;
+    const expectedBaseFp = canIncremental ? (windowFingerprint ?? null) : null;
+
+    const key = `graph:${scopeEpoch}:${effectiveWindow}:${effRootJobId || ""}:${effJobId || ""}:${windowFingerprint || tailEventId || "full"}`;
+    // P1-R01: Bind requestSeq to dedup Promise creation so any caller reusing an in-flight Promise
+    // inherits the ORIGINAL request's seq and can NEVER outrank a newer forceLive request!
+    const isReusingInFlight = this.inFlight.has(key) && this.graphInFlightSeq.has(key);
+    const reqSeq = isReusingInFlight ? this.graphInFlightSeq.get(key)! : ++this.graphRequestSeq;
+    if (!isReusingInFlight) {
+      this.graphInFlightSeq.set(key, reqSeq);
+    }
     try {
       const res = await this.runDedup(
         key,
         () =>
           this.transport.request("graphTimeline", {
             ...(scope.kind === "group" && scope.groupId ? { group_id: scope.groupId } : {}),
-            ...(extra.rootJobId ? { root_job_id: extra.rootJobId } : {}),
-            ...(extra.jobId ? { job_id: extra.jobId } : {}),
+            ...(scope.kind === "ungrouped" ? { ungrouped: true } : {}),
+            ...(scope.projectKey ? { project_key: scope.projectKey } : {}),
+            ...(effRootJobId ? { root_job_id: effRootJobId } : {}),
+            ...(effJobId ? { job_id: effJobId } : {}),
+            window: effectiveWindow,
+            ...(tailEventId ? { after_event_id: tailEventId } : {}),
+            ...(windowFingerprint ? { window_fingerprint: windowFingerprint } : {}),
+            ...(knownTotal !== undefined ? { known_total: knownTotal } : {}),
+            ...(extra.offset !== undefined ? { offset: extra.offset } : {}),
             limit: 400,
           }),
-        { interactive: true }
+        { interactive }
       );
       if (res) {
+        const latestState = this.store.getState();
+        if (latestState.scopeEpoch !== scopeEpoch) return;
+        // P1-N02 / P1-R01 / P1-4-02: Drop out-of-order older responses AND duplicate deliveries of the exact
+        // same deduped requestSeq (so a second caller reusing an already-applied incremental Promise never fires a spurious forceLive)!
+        if (reqSeq <= latestState.graph.lastAppliedRequestSeq) return;
+        // P1-N02: If an incremental response arrives after the local baseline fingerprint shifted,
+        // discard the mismatched delta and trigger a fresh full-window fetch!
+        if (res.page?.incremental && latestState.graph.payload) {
+          const curFp = latestState.graph.payload.page?.windowFingerprint ?? null;
+          if (expectedBaseFp !== curFp) {
+            void this.fetchGraphTimeline({ forceLive: true });
+            return;
+          }
+        }
+        this.graphErrors = 0;
         if (extra.forceLive) {
           this.store.dispatch({
             type: "SET_REPLAY_STATE",
-            patch: { replayMode: "live", frozenTotal: null, pendingNewCount: 0 },
+            scopeEpoch,
+            patch: { replayMode: "live", frozenTotal: null, frozenTotalEvents: null, pendingNewCount: 0 },
           });
         }
-        this.store.dispatch({ type: "APPLY_GRAPH_TIMELINE", payload: res, scopeEpoch });
+        this.store.dispatch({
+          type: "APPLY_GRAPH_TIMELINE",
+          payload: res,
+          scopeEpoch,
+          requestSeq: reqSeq,
+          expectedBaseFingerprint: res.page?.incremental ? expectedBaseFp : undefined,
+        });
       }
     } catch (err) {
+      const latestState = this.store.getState();
+      if (latestState.scopeEpoch !== scopeEpoch || reqSeq < latestState.graph.lastAppliedRequestSeq) return;
+      this.graphErrors++;
       this.store.dispatch({
         type: "SET_GRAPH_ERROR",
+        scopeEpoch,
         error: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      if (!isReusingInFlight && this.graphInFlightSeq.get(key) === reqSeq) {
+        this.graphInFlightSeq.delete(key);
+      }
+      if (this.store.getState().navigation.tab === "graph") {
+        this.scheduleGraph();
+      }
     }
   }
 
@@ -683,6 +846,7 @@ export class QueryScheduler {
           this.transport.request("worktreeList", {
             ...(scope.kind === "group" && scope.groupId ? { group_id: scope.groupId } : {}),
             ...(scope.kind === "ungrouped" ? { ungrouped: true } : {}),
+            ...(scope.projectKey ? { project_key: scope.projectKey } : {}),
             ...(sf ? { status: sf } : {}),
             ...(append && cursor ? { cursor } : {}),
             limit: 50,
@@ -713,6 +877,36 @@ export class QueryScheduler {
       if (!append && this.store.getState().navigation.tab === "delivery") {
         this.scheduleDelivery(5000);
       }
+    }
+  }
+
+  /**
+   * On-demand detailed resource snapshot (v1.14 P0-11).
+   * NEVER polled on a timer — only invoked when user explicitly opens/refreshes Resource Details!
+   */
+  async fetchDetailedResources(forceDiskRefresh = false): Promise<void> {
+    this.store.dispatch({ type: "SET_RESOURCES_LOADING", loading: true });
+    try {
+      const res = await this.runDedup(
+        `resources:${forceDiskRefresh ? "force" : "cached"}`,
+        () =>
+          this.transport.request("resources", {
+            mode: "resources",
+            ...(forceDiskRefresh ? { force_disk_refresh: true } : {}),
+          }),
+        { interactive: true }
+      );
+      if (res) {
+        this.store.dispatch({ type: "APPLY_DETAILED_RESOURCES", payload: res });
+      } else {
+        this.store.dispatch({ type: "SET_RESOURCES_LOADING", loading: false });
+      }
+    } catch (err) {
+      this.store.dispatch({ type: "SET_RESOURCES_LOADING", loading: false });
+      this.store.dispatch({
+        type: "SET_CONNECTION",
+        patch: { lastError: err instanceof Error ? err.message : String(err) },
+      });
     }
   }
 }

@@ -529,12 +529,16 @@ export function runSubprocess({
     let deferredClose = null;
     let killTimer = null;
 
+    const isPosix = process.platform !== "win32";
     const child = spawn(command, args, {
       cwd,
       env,
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      // P1-05: On POSIX, place spawned CLI adapters in their own process group so `-pid` kills
+      // the entire descendant tree cleanly without harming the worker process.
+      ...(isPosix ? { detached: true } : {}),
     });
 
     if (onSpawn && child.pid) {
@@ -959,6 +963,31 @@ export async function safeCleanupEmptyWorktree(
 ) {
   if (!wt) return { cleaned: false, reason: "no_worktree" };
   try {
+    // P1-08: Never auto-clean a worktree if a delivery operation or ANOTHER active job is using it!
+    try {
+      const db = getDb();
+      const wtRow = db
+        .prepare(`SELECT path, operation, operation_started_at, owner_job_id FROM worktrees WHERE path = ?`)
+        .get(wt.path);
+      if (wtRow?.operation) {
+        const startedMs = wtRow.operation_started_at ? Date.parse(wtRow.operation_started_at) : 0;
+        if (!startedMs || Date.now() - startedMs < 15 * 60 * 1000) {
+          return { cleaned: false, preserved: true, reason: "operation_busy" };
+        }
+      }
+      const otherActive = db
+        .prepare(
+          `SELECT job_id FROM jobs
+           WHERE status IN ('queued', 'running', 'cancelling', 'cancel_failed')
+             AND worktree_id = ?
+             AND job_id != ?`
+        )
+        .all(wt.path, wt.ownerJobId || "");
+      if (otherActive.length > 0) {
+        return { cleaned: false, preserved: true, reason: "active_jobs_present" };
+      }
+    } catch {}
+
     const summary = await inspectGitSummaryFn(wt.path);
     // Strict positive proof (FIX-06 / I7): HEAD AND branch MUST BOTH be resolved and verified!
     if (!summary || !wt.baseCommit || !summary.headCommit || !summary.branch) {
@@ -990,6 +1019,26 @@ export async function safeCleanupEmptyWorktree(
         cleanupRequired: true,
         summary,
         reason: "branch_mismatch",
+      };
+    }
+
+    // P0-01: Verify no untracked ignored files exist right before auto-removing a failed empty worktree!
+    const ignoredRes = await runGitFn(
+      ["--no-optional-locks", "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+      wt.path
+    );
+    if (
+      ignoredRes.exitCode !== 0 ||
+      ignoredRes.stdoutOverflow ||
+      String(ignoredRes.stdout || "").replace(/\0/g, "").trim().length > 0
+    ) {
+      updateWorktreeRecordStatus(wt.path, "cleanup_required");
+      return {
+        cleaned: false,
+        preserved: true,
+        cleanupRequired: true,
+        summary,
+        reason: "ignored_files_preserved",
       };
     }
 
@@ -1138,6 +1187,7 @@ const SAFE_METADATA_LOG_KEYS = [
   "isolation",
   "provider",
   "model",
+  "modelIdentity",
   "effort",
   "mode",
   "sessionId",

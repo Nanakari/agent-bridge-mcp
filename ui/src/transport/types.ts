@@ -23,6 +23,7 @@ import type {
 } from "../contracts/delivery.ts";
 import type {
   CancelResult,
+  DetailedResourceSnapshot,
   DetailTab,
   GroupListResult,
   JobDetailResult,
@@ -35,9 +36,15 @@ export interface OverviewRequest {
   mode: "overview";
   group_id?: string;
   ungrouped?: boolean;
+  project_key?: string;
   cursor?: string;
   job_id?: string;
   limit?: number;
+}
+
+export interface ResourcesRequest {
+  mode: "resources";
+  force_disk_refresh?: boolean;
 }
 
 export interface GroupListRequest {
@@ -68,6 +75,7 @@ export interface ResumeRequest {
 
 export interface MonitorOperations {
   overview: { input: OverviewRequest; output: OverviewSnapshot };
+  resources: { input: ResourcesRequest; output: DetailedResourceSnapshot };
   groups: { input: GroupListRequest; output: GroupListResult };
   jobDetail: { input: JobDetailRequest; output: JobDetailResult };
   cancelJob: { input: CancelRequest; output: CancelResult };
@@ -107,8 +115,17 @@ export class TransportError extends Error {
   }
 }
 
+export type OpenFileSupport = "unknown" | "supported" | "unsupported";
+
+export interface OpenFileResult {
+  ok: boolean;
+  unsupported?: boolean;
+  reason?: string;
+}
+
 export interface TransportCapabilities {
   canOpenFile: boolean;
+  openFileSupport?: OpenFileSupport;
   canAttachContext: boolean;
   canSendMessage: boolean;
 }
@@ -138,7 +155,7 @@ export interface HostTheme {
 export interface HostBridge {
   getTheme(): HostTheme;
   onThemeChanged(listener: (theme: HostTheme) => void): () => void;
-  openFile?(absPath: string): Promise<boolean>;
+  openFile?(absPath: string): Promise<boolean | OpenFileResult>;
   attachContext?(text: string, label: string, description: string): Promise<boolean>;
   sendMessage?(text: string): Promise<boolean>;
 }

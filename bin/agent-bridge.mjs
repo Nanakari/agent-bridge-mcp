@@ -16,7 +16,12 @@ import { inspectDbReadOnly, closeAllDbs } from "../lib/db.mjs";
 import { getBoardSummary } from "../lib/board.mjs";
 import { getJobsSummary, gcOldJobArtifacts } from "../lib/jobs.mjs";
 import { getSandboxPolicyInfo, getWorktreesSummary } from "../core/execution.mjs";
-import { loadBridgeConfig, getAdapterConfig, saveBridgeConfig } from "../core/config.mjs";
+import {
+  loadBridgeConfig,
+  getAdapterConfig,
+  isAdapterEnabledInConfig,
+  saveBridgeConfig,
+} from "../core/config.mjs";
 import { validateAdapterContract } from "../core/registry.mjs";
 import { createDefaultRegistry } from "../adapters/index.mjs";
 
@@ -266,7 +271,7 @@ export function patchCodexToml(
       const envHeaderIdx = lines.findIndex((l) =>
         /^\s*\[mcp_servers\.(?:"agent-bridge"|'agent-bridge'|agent-bridge)\.env\]\s*(?:#.*)?$/.test(l)
       );
-      let updated;
+      let updated = null;
       if (envHeaderIdx >= 0) {
         let sectionEnd = lines.length;
         for (let i = envHeaderIdx + 1; i < lines.length; i++) {
@@ -290,17 +295,81 @@ export function patchCodexToml(
         }
         updated = nextLines.join(eol);
       } else {
-        // Existing [mcp_servers.agent-bridge] without `.env` table -> append dedicated `.env` section!
-        updated =
-          raw.trimEnd() +
-          eol +
-          eol +
-          "[mcp_servers.agent-bridge.env]" +
-          eol +
-          cfgLine +
-          eol;
+        // P1-10: Inspect `[mcp_servers.agent-bridge]` section BEFORE appending `[mcp_servers.agent-bridge.env]`!
+        // If `env = { ... }` (TOML inline table) or dotted `env.* = ...` already exists, appending a separate
+        // `.env` table header would create a duplicate-declaration syntax error!
+        const mainHeaderIdx = lines.findIndex((l) =>
+          /^\s*\[mcp_servers\.(?:"agent-bridge"|'agent-bridge'|agent-bridge)\]\s*(?:#.*)?$/.test(l)
+        );
+        let mainEnd = lines.length;
+        if (mainHeaderIdx >= 0) {
+          for (let i = mainHeaderIdx + 1; i < lines.length; i++) {
+            if (/^\s*\[/.test(lines[i])) {
+              mainEnd = i;
+              break;
+            }
+          }
+        }
+        let inlineEnvIdx = -1;
+        let dottedEnvIdx = -1;
+        let dottedCfgIdx = -1;
+        if (mainHeaderIdx >= 0) {
+          for (let i = mainHeaderIdx + 1; i < mainEnd; i++) {
+            if (/^\s*env\s*=/.test(lines[i])) {
+              inlineEnvIdx = i;
+            } else if (/^\s*env\.AGENT_BRIDGE_CONFIG_PATH\s*=/.test(lines[i])) {
+              dottedCfgIdx = i;
+            } else if (/^\s*env\.[A-Za-z0-9_"-]+\s*=/.test(lines[i])) {
+              dottedEnvIdx = i;
+            }
+          }
+        }
+
+        if (inlineEnvIdx >= 0) {
+          const line = lines[inlineEnvIdx];
+          const m = line.match(/^(\s*env\s*=\s*\{)([^}\r\n]*)(\}\s*(?:#.*)?)$/);
+          if (!m) {
+            return {
+              path: filePath,
+              action: "skipped_complex_toml",
+              reason: "Existing multi-line or complex `env = {...}` inline table; update AGENT_BRIDGE_CONFIG_PATH manually to preserve valid TOML.",
+            };
+          }
+          const inner = m[2];
+          let nextInner;
+          if (/\bAGENT_BRIDGE_CONFIG_PATH\s*=/.test(inner)) {
+            nextInner = inner.replace(
+              /\bAGENT_BRIDGE_CONFIG_PATH\s*=\s*(?:"(?:[^"\\]|\\.)*"|'[^']*')/,
+              cfgLine
+            );
+          } else {
+            const trimmedInner = inner.trim();
+            nextInner = trimmedInner ? ` ${trimmedInner.replace(/,\s*$/, "")}, ${cfgLine} ` : ` ${cfgLine} `;
+          }
+          const nextLines = [...lines];
+          nextLines[inlineEnvIdx] = `${m[1]}${nextInner}${m[3]}`;
+          updated = nextLines.join(eol);
+        } else if (dottedCfgIdx >= 0) {
+          const nextLines = [...lines];
+          nextLines[dottedCfgIdx] = `env.${cfgLine}`;
+          updated = nextLines.join(eol);
+        } else if (dottedEnvIdx >= 0) {
+          const nextLines = [...lines];
+          nextLines.splice(dottedEnvIdx + 1, 0, `env.${cfgLine}`);
+          updated = nextLines.join(eol);
+        } else {
+          // Safe to append dedicated `[mcp_servers.agent-bridge.env]` table
+          updated =
+            raw.trimEnd() +
+            eol +
+            eol +
+            "[mcp_servers.agent-bridge.env]" +
+            eol +
+            cfgLine +
+            eol;
+        }
       }
-      if (updated !== raw) {
+      if (updated !== null && updated !== raw) {
         if (dryRun) return { path: filePath, action: "would_update_config_env" };
         const backupPath = writeAtomicWithBackup(filePath, updated);
         return { path: filePath, action: "updated_config_env", backupPath };
@@ -356,7 +425,15 @@ async function cmdInit(flags) {
     loadExternalPlugins: false,
     configPath: targetConfigPath,
   });
-  const probed = registry.probeAll((id) => getAdapterConfig(id, targetConfigPath));
+  const probed = registry.probeAll(
+    (id) => ({ ...getAdapterConfig(id, targetConfigPath), _configPath: targetConfigPath }),
+    {
+      corruptConfig: Boolean(existing._meta?.corruptConfig),
+      isEnabled: (id, meta) => isAdapterEnabledInConfig(id, existing, meta),
+      // P2-02: Allow `init --reprobe` to re-discover previously disabled built-in CLI adapters!
+      forceProbe: Boolean(flags.reprobe),
+    }
+  );
   const ollama = flags.noNetwork
     ? { reachable: false, models: [], skipped: true }
     : await checkOllamaReachable(existing.providers?.ollama?.baseUrl);
@@ -404,7 +481,7 @@ async function cmdInit(flags) {
   const rawOllama = existing._rawFileConfig?.providers?.ollama || {};
   const prevOllama = existing.providers?.ollama || {};
   const nextConfig = {
-    schemaVersion: "1.7",
+    schemaVersion: "1.13",
     policy: existing.policy,
     adapters: adaptersSection,
     providers: {
@@ -417,6 +494,12 @@ async function cmdInit(flags) {
           rawOllama.defaultModel || ollama.models[0] || prevOllama.defaultModel || "qwen3:8b",
       },
     },
+    presets: existing._rawFileConfig?.presets || existing.presets || {},
+    favorites: Array.isArray(existing._rawFileConfig?.favorites)
+      ? existing._rawFileConfig.favorites
+      : Array.isArray(existing.favorites)
+        ? existing.favorites
+        : [],
     // Only persist file-declared pluginAdapters, never env-injected AGENT_BRIDGE_EXTRA_ADAPTERS (AB16-014)
     pluginAdapters: existing._filePluginAdapters || [],
   };
@@ -533,11 +616,14 @@ async function cmdDoctor(flags) {
       });
     } else {
       const walOk = dbInfo.journalMode === "wal";
-      const schemaOk = dbInfo.schemaVersion >= dbInfo.expectedSchemaVersion;
+      const schemaTooNew = dbInfo.schemaVersion > dbInfo.expectedSchemaVersion;
+      const schemaExact = dbInfo.schemaVersion === dbInfo.expectedSchemaVersion;
       checks.push({
         name: "sqlite_wal",
-        status: walOk && schemaOk ? "ok" : "warn",
-        detail: `${dbInfo.dbPath} (journal_mode=${dbInfo.journalMode}, schema_version=${dbInfo.schemaVersion}/${dbInfo.expectedSchemaVersion})`,
+        status: schemaTooNew ? "fail" : walOk && schemaExact ? "ok" : "warn",
+        detail: schemaTooNew
+          ? `${dbInfo.dbPath} (schema_version=${dbInfo.schemaVersion} > supported ${dbInfo.expectedSchemaVersion}; runtime will refuse to open)`
+          : `${dbInfo.dbPath} (journal_mode=${dbInfo.journalMode}, schema_version=${dbInfo.schemaVersion}/${dbInfo.expectedSchemaVersion})`,
       });
     }
   } catch (err) {
@@ -584,7 +670,11 @@ async function cmdDoctor(flags) {
     });
   }
 
-  const probed = registry.probeAll((id) => getAdapterConfig(id, flags.config || null));
+  const doctorCfg = loadBridgeConfig(flags.config || null);
+  const probed = registry.probeAll((id) => getAdapterConfig(id, flags.config || null), {
+    corruptConfig: Boolean(doctorCfg._meta?.corruptConfig),
+    isEnabled: (id, meta) => isAdapterEnabledInConfig(id, doctorCfg, meta),
+  });
   let readyCount = 0;
   for (const item of probed) {
     const contract = validateAdapterContract(registry.getAdapter(item.id));
@@ -654,8 +744,12 @@ async function cmdDoctor(flags) {
 }
 
 async function cmdAdapters(subcmd, flags) {
+  const cfg = loadBridgeConfig(flags.config || null);
   const registry = await createDefaultRegistry({ configPath: flags.config || null });
-  const probed = registry.probeAll((id) => getAdapterConfig(id, flags.config || null));
+  const probed = registry.probeAll((id) => getAdapterConfig(id, flags.config || null), {
+    corruptConfig: Boolean(cfg._meta?.corruptConfig),
+    isEnabled: (id, meta) => isAdapterEnabledInConfig(id, cfg, meta),
+  });
   const loadErrors = registry.getLoadErrors();
 
   if (subcmd === "verify") {
@@ -706,6 +800,7 @@ async function cmdAdapters(subcmd, flags) {
 }
 
 async function cmdStatus(flags) {
+  const cfg = loadBridgeConfig(flags.config || null);
   const registry = await createDefaultRegistry({ configPath: flags.config || null });
   const summary = {
     version: PKG_VERSION,
@@ -716,7 +811,12 @@ async function cmdStatus(flags) {
     jobs: getJobsSummary(),
     worktrees: getWorktreesSummary(),
     pluginLoadErrors: registry.getLoadErrors(),
-    adapters: registry.probeAll((id) => getAdapterConfig(id, flags.config || null)).map((a) => ({
+    adapters: registry
+      .probeAll((id) => getAdapterConfig(id, flags.config || null), {
+        corruptConfig: Boolean(cfg._meta?.corruptConfig),
+        isEnabled: (id, meta) => isAdapterEnabledInConfig(id, cfg, meta),
+      })
+      .map((a) => ({
       id: a.id,
       enabled: a.enabled,
       ok: Boolean(a.probe?.ok),
@@ -783,6 +883,12 @@ async function main() {
   if (flags.help || !cmd) {
     printHelp();
     return;
+  }
+
+  // P2-03: Bind explicit `--config` uniformly BEFORE dispatching any subcommand
+  // so every adapter probe (including `probeOpenAiCompatible`) reads the same config source!
+  if (flags.config) {
+    process.env.AGENT_BRIDGE_CONFIG_PATH = path.resolve(flags.config);
   }
 
   switch (cmd) {

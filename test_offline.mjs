@@ -39,7 +39,9 @@ const STRIPPED_BRIDGE_ENV_KEYS = [
   "AGENT_BRIDGE_CODEX_JS",
   "AGENT_BRIDGE_CODEX_EXE",
   "AGENT_BRIDGE_DSH_EXE",
+  "AGENT_BRIDGE_DSH_CLI",
   "AGENT_BRIDGE_DSH_HOME",
+  "DSH_HOME",
   "AGENT_BRIDGE_AGY_EXE",
   "AGENT_BRIDGE_CLAUDE_EXE",
   "AGENT_BRIDGE_MONITOR_HTML",
@@ -398,7 +400,7 @@ async function testJobGroups(tmpRoot) {
     closeAllDbs();
     db = getDb();
     const row = (id) => db.prepare("SELECT * FROM jobs WHERE job_id = ?").get(id);
-    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 14);
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 15);
     assert.equal(row(legacy).group_id, null);
     assert.equal(row(legacy).request_fingerprint, "legacy-fp");
     assert.equal(row(legacy).session_key, "codex:legacy-sid");
@@ -941,7 +943,7 @@ async function testWorktreeDelivery(tmpRoot) {
     const oldJob = legacyJob(), oldWt = row("legacy");
     closeAllDbs();
     db = getDb();
-    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 14);
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 15);
     db.exec("ALTER TABLE repo_delivery_locks DROP COLUMN owner_identity");
     closeAllDbs();
     db = getDb();
@@ -1492,7 +1494,7 @@ async function testV19P1ObservationApprovalBoard(tmpRoot) {
     `);
     closeAllDbs();
     db = getDb();
-    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 14, "Schema MUST migrate v11 -> v14!");
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 15, "Schema MUST migrate v11 -> v15!");
     const approvalTbl = db
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='worktree_approvals'")
       .get();
@@ -1915,12 +1917,12 @@ async function testMonitorV2Phase1(tmpRoot) {
     // 19.1 Tool visibility isolation: non-UI client MUST stay at 26 tools; UI client exposes 32 tools including new app_* tools
     const noUiClient = await openClient({ withUi: false });
     const noUiTools = await noUiClient.request("tools/list", {});
-    assert.equal(noUiTools.tools.length, 26, "Non-UI client MUST NOT see app_* tools");
+    assert.equal(noUiTools.tools.length, 27, "Non-UI client MUST NOT see app_* tools");
     assert.equal(noUiTools.tools.some((t) => t.name === "app_group_list" || t.name === "app_job_detail"), false);
 
     const uiClient = await openClient({ withUi: true });
     const uiTools = await uiClient.request("tools/list", {});
-    assert.equal(uiTools.tools.length, 43, "UI client MUST expose 43 tools in Phase 3");
+    assert.equal(uiTools.tools.length, 44, "UI client MUST expose 44 tools in v1.13");
     for (const name of ["app_monitor_snapshot", "app_group_list", "app_job_detail"]) {
       const def = uiTools.tools.find((t) => t.name === name);
       assert.ok(def, `Missing UI tool ${name}`);
@@ -2235,7 +2237,7 @@ async function testMonitorV2Phase2(tmpRoot) {
     closeAllDbs();
 
     db = getDb();
-    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 14, "v12 MUST migrate cleanly to v14");
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 15, "v12 MUST migrate cleanly to v15");
     const backfilled = db.prepare("SELECT * FROM board_events WHERE item_id = ?").all(legacyId);
     assert.equal(backfilled.length, 1);
     assert.equal(backfilled[0].event_kind, "snapshot");
@@ -2244,11 +2246,11 @@ async function testMonitorV2Phase2(tmpRoot) {
 
     // 20.2 Visibility & reserved names
     const noUi = await openClient({ withUi: false });
-    assert.equal((await noUi.request("tools/list", {})).tools.length, 26);
+    assert.equal((await noUi.request("tools/list", {})).tools.length, 27);
 
     const uiClient = await openClient({ withUi: true, caller: "antigravity" });
     const uiTools = await uiClient.request("tools/list", {});
-    assert.equal(uiTools.tools.length, 43);
+    assert.equal(uiTools.tools.length, 44);
     for (const name of ["app_board_list", "app_board_read", "app_board_post", "app_board_update", "app_graph_timeline"]) {
       const def = uiTools.tools.find((t) => t.name === name);
       assert.ok(def, `Missing Phase 2 tool ${name}`);
@@ -2505,11 +2507,11 @@ async function testMonitorV2Phase3(tmpRoot) {
 
     // 21.1 Tool visibility, NO app_worktree_approve, NO force on app_worktree_cleanup, reserved names
     const noUi = await openClient({ withUi: false });
-    assert.equal((await noUi.request("tools/list", {})).tools.length, 26);
+    assert.equal((await noUi.request("tools/list", {})).tools.length, 27);
 
     const uiClient = await openClient({ withUi: true });
     const uiTools = await uiClient.request("tools/list", {});
-    assert.equal(uiTools.tools.length, 43);
+    assert.equal(uiTools.tools.length, 44);
     assert.equal(uiTools.tools.some((t) => t.name === "app_worktree_approve"), false, "MUST NEVER expose app_worktree_approve");
     const cleanupDef = uiTools.tools.find((t) => t.name === "app_worktree_cleanup");
     assert.ok(cleanupDef);
@@ -2912,8 +2914,8 @@ async function testV1121HardeningGates(tmpRoot) {
 
     let db = getDb();
     const ver = db.prepare("PRAGMA user_version").get();
-    assert.equal(Number(ver.user_version), 14, "Schema version MUST be 14");
-    assert.equal(CURRENT_SCHEMA_VERSION, 14);
+    assert.equal(Number(ver.user_version), 15, "Schema version MUST be 15");
+    assert.equal(CURRENT_SCHEMA_VERSION, 15);
 
     // P2-N01: Normalized plugin tool name checks & immutable reserved set views
     for (const badName of ["APP_WORKTREE_APPROVE", " app_worktree_approve ", "APP_JOB_CANCEL", "UpperCaseTool"]) {
@@ -2986,7 +2988,7 @@ async function testV1121HardeningGates(tmpRoot) {
     `).run(v13Fp, JSON.stringify({ ok: true, deduplicated: false, item: v13Item }), new Date().toISOString());
     closeAllDbs();
     const dbV14 = getDb();
-    assert.equal(Number(dbV14.prepare("PRAGMA user_version").get().user_version), 14);
+    assert.equal(Number(dbV14.prepare("PRAGMA user_version").get().user_version), 15);
     process.env.BRIDGE_CALLER = "codex";
     const replayV13 = appBoardPost({ title: "V13 Post", content: "v13 body", request_key: "v13-key-codex" });
     assert.equal(replayV13.deduplicated, true, "P1-R07: Migrated v13 app_idempotency MUST deduplicate original caller `codex`!");
@@ -3342,7 +3344,7 @@ async function main() {
   try {
     console.log("1. [AB-015 / v1.8.0] Testing Node engine, MCP connection state machine, tools, agent_list & protocol error codes...");
     const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
-    assert.equal(pkg.version, "1.12.1");
+    assert.equal(pkg.version, "1.14.0");
     assert.equal(pkg.engines.node, ">=24.0.0");
 
     const client = new McpTestClient({
@@ -3368,7 +3370,7 @@ async function main() {
 
       // P1-08: Without `io.modelcontextprotocol/ui` extension, even BRIDGE_CALLER=antigravity (CLI) gets 26 tools (no UI/app-only tools!)
       const listRes = await client.request("tools/list", {});
-      assert.equal(listRes.tools.length, 26);
+      assert.equal(listRes.tools.length, 27);
       assert.equal(listRes.tools.some((t) => t.name === "app_monitor_snapshot"), false);
       assert.equal(listRes.tools.some((t) => t.name === "bridge_monitor"), false);
       for (const expectedTool of ["agent_list", "job_events", "codex_run", "codex_review", "dsh_run", "agy_run", "claude_run", "llm_run"]) {
@@ -4132,8 +4134,9 @@ export default {
         clientInfo: { name: "plugin-test", version: "1.6.0" },
       });
       const toolsWithPlugin = await pluginClient.request("tools/list", {});
-      assert.equal(toolsWithPlugin.tools.length, 27);
+      assert.equal(toolsWithPlugin.tools.length, 28);
       assert.ok(toolsWithPlugin.tools.some((t) => t.name === "echo_run"));
+      assert.ok(toolsWithPlugin.tools.some((t) => t.name === "model_list"));
 
       const syncEcho = await pluginClient.callTool("echo_run", { prompt: "HELLO_PLUGIN" });
       assert.equal(syncEcho.json.ok, true);
@@ -4161,7 +4164,7 @@ export default {
     } finally {
       pluginClient.close();
     }
-    console.log("   [v1.6] External plugin adapter (27 tools + detached async job + board handoff) OK.");
+    console.log("   [v1.6] External plugin adapter (28 tools + detached async job + board handoff) OK.");
 
     console.log("10. [v1.6.3] Testing CLI hardening, PluginManifest, corrupt config Fail-Closed & Invariants I1-I7...");
     const cliPath = path.join(__dirname, "bin", "agent-bridge.mjs");
@@ -4475,7 +4478,7 @@ if (outFile) fs.writeFileSync(outFile, finalMsg, "utf8");
       assert.ok(uiInit.capabilities?.resources, "Server MUST advertise resources capability when client supports UI");
 
       const uiTools = await agyUiClient.request("tools/list", {});
-      assert.equal(uiTools.tools.length, 43);
+      assert.equal(uiTools.tools.length, 44);
       const monTool = uiTools.tools.find((t) => t.name === "bridge_monitor");
       assert.equal(monTool?._meta?.ui?.resourceUri, "ui://agent-bridge/monitor.html");
       assert.ok(monTool?._meta?.["com.google.antigravity/ui"]?.entrypoints?.some((e) => e.type === "aux_pane"));
@@ -4884,7 +4887,7 @@ export default {
           clientInfo: { name: "bad-mime-test", version: "1.7.2" },
         });
         const bmTools = await badMimeClient.request("tools/list", {});
-        assert.equal(bmTools.tools.length, 26, `UI should NOT enable for ${JSON.stringify(badMimeExt)}`);
+        assert.equal(bmTools.tools.length, 27, `UI should NOT enable for ${JSON.stringify(badMimeExt)}`);
       } finally {
         badMimeClient.close();
       }
@@ -6062,7 +6065,19 @@ process.exit(0);
     await testMonitorV2Phase3(tmpRoot);
     console.log("22. Testing v1.12.1 hardening gates (Schema v14, G21-G25, G31-G34, P1-N01..N13 & P2 fixes)...");
     await testV1121HardeningGates(tmpRoot);
-    console.log("\nALL 22 OFFLINE DETERMINISTIC SUITES PASSED!");
+    console.log("23. Testing v1.13 DSH model parsing, frozen model identity, model_list, static presets & init preservation...");
+    await testV113ModelDiscoveryAndPresets(tmpRoot);
+    console.log("24. Testing Full-Project Audit hardening gates (P0-01..03, P1-01..10, P2-01..07 & Doctor consistency)...");
+    await testFullProjectAuditHardening(tmpRoot);
+    console.log("25. Testing v1.14 Phase 1 performance & Monitor correctness gates (P0-01..P0-07)...");
+    await testV114Phase1PerfAndMonitorCorrectness(tmpRoot);
+    console.log("26. Testing v1.14 Phase 2 workbench, activity, Schema v15 project keys, recovery & diagnostics (P0-08..P0-15)...");
+    await testV114Phase2WorkbenchRecoveryAndDiagnostics(tmpRoot);
+    console.log("27. Testing v1.14 Phase 3 structured handoffs, bridge_status recovery E2E & skill suite (P0-16..P0-21)...");
+    await testV114Phase3CollabSkillsAndHandoff(tmpRoot);
+    console.log("28. Testing v1.14 Astra Audit Hardening Gates (P0-A01..A04, P1-A01..A14, P2-A01..A07)...");
+    await testV114AuditHardeningGates(tmpRoot);
+    console.log("\nALL 28 OFFLINE DETERMINISTIC SUITES PASSED!");
   } finally {
     for (const { repo, wt } of cleanupWorktrees) {
       spawnSync("git", ["worktree", "remove", "--force", wt], {
@@ -6078,6 +6093,3495 @@ process.exit(0);
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     } catch {}
   }
+}
+
+async function testV113ModelDiscoveryAndPresets(tmpRoot) {
+  const { parseDshCordisPatch, inspectDshModelDefaults, resolveDshModelSelection } = await import(
+    "./adapters/dsh.mjs"
+  );
+  const {
+    loadBridgeConfig,
+    isAdapterEnabledInConfig,
+    isImplicitDefaultProvider,
+    shouldAllowGlobalLlmKeyFallback,
+  } = await import("./core/config.mjs");
+  const { clearModelDiscoveryCache, discoverModelsCatalog, resolvePresetInParams } = await import("./core/models.mjs");
+  const { sanitizeJobTitle, redactUrlCredentials, validateProviderHttpPolicy, resolveProviderApiKey } = await import("./core/schema.mjs");
+  const { getDefaultRegistry } = await import("./adapters/index.mjs");
+  const { probeOpenAiCompatible, runOpenAiCompatibleLlm } = await import("./adapters/openai-compatible.mjs");
+
+  // 1. P0-01 + P1-01: Structured DSH YAML stack parser (nested keys, post-positioned disabled, block scalars,
+  // zero-extra-indent sequences, duplicate provider override, compat.models isolation, single-quote decoding, URL credential redaction, !!js partial)
+  const sampleYaml = [
+    "- id: agent-default-model",
+    '  name: "@deepseek-ai/dsh-agent-default-model"',
+    "  config:",
+    "    provider: prov-a",
+    "    model: shared-model",
+    "    reasoningEffort: high",
+    "    other:",
+    "      model: nested-must-not-override",
+    "      provider: nested-provider-ignored",
+    "- id: llm-pi-ai",
+    '  name: "@deepseek-ai/dsh-llm-pi-ai"',
+    "  config:",
+    "    notes: |",
+    "      provider: fake-in-block-scalar",
+    "      model: fake-model-in-block-scalar",
+    "    providers:",
+    "      prov-a:",
+    "        displayName: 'Provider ''Alpha'''",
+    "        api: openai-completions",
+    "        baseURL: https://user:SYNTH_URL_SECRET@alpha.example.com/v1?api_key=SYNTH_QUERY_SECRET",
+    "        apiKey: |2-",
+    "          displayName: SYNTH_YAML_BLOCK_CANARY",
+    "          sk-super-secret-do-not-expose",
+    "        compat:",
+    "          models:",
+    "            - id: ghost-compat-model",
+    "        models:",
+    "        - id: alpha-only",
+    "          name: Alpha Only",
+    "          contextWindow: 1048576",
+    "          input:",
+    "          - text",
+    "          - image",
+    "          reasoningEfforts:",
+    '            "off":',
+    "            low: low",
+    "            high: high",
+    "        - id: shared-model",
+    "          name: Shared Alpha",
+    "      prov-b:",
+    '        displayName: "Provider Beta"',
+    "        api: openai-completions",
+    "        models:",
+    "          - id: shared-model",
+    "            name: Shared Beta",
+    "          - id: beta-only",
+    "            name: Beta Only",
+    "          - id: ambig-model",
+    "            name: Ambig Beta",
+    "      prov-c:",
+    '        displayName: "Provider Gamma"',
+    "        models:",
+    "          - id: ambig-model",
+    "            name: Ambig Gamma",
+    "      prov-dup:",
+    "        models:",
+    "          - id: old-dup-model",
+    "      prov-dup:",
+    "        models: []",
+    "      prov-empty:",
+    "        models: []",
+    "      prov-disabled:",
+    "        disabled: true",
+    "        models:",
+    "          - id: hidden-model",
+    "      tokenhub:",
+    "        disabled: true",
+    "        models:",
+    "          - id: tokenhub-m1",
+  ].join("\n");
+
+  const parsed = parseDshCordisPatch(sampleYaml);
+  assert.equal(parsed.parseStatus, "ok");
+  assert.equal(parsed.provider, "prov-a", "Nested other.provider MUST NOT override config.provider");
+  assert.equal(parsed.model, "shared-model", "Nested other.model MUST NOT override config.model");
+  assert.equal(parsed.reasoningEffort, "high");
+  assert.equal(parsed.catalog.length, 6, "Disabled/empty/overridden/compat.models must not pollute catalog");
+  const serializedParsed = JSON.stringify(parsed);
+  assert.ok(!serializedParsed.includes("sk-super-secret"), "Secrets MUST NOT leak from DSH YAML");
+  assert.ok(!serializedParsed.includes("SYNTH_YAML_BLOCK_CANARY"), "P0-R01: |2- block scalar secret MUST NOT leak as displayName");
+  assert.ok(!serializedParsed.includes("SYNTH_URL_SECRET"), "P0-01: URL userinfo MUST NOT leak");
+  assert.ok(!serializedParsed.includes("SYNTH_QUERY_SECRET"), "P0-01: URL query token MUST NOT leak");
+  assert.ok(!serializedParsed.includes("fake-in-block-scalar"), "P1-01: Block scalar must be skipped");
+  assert.ok(!serializedParsed.includes("ghost-compat-model"), "P1-01: compat.models must not pollute models");
+  assert.ok(!serializedParsed.includes("old-dup-model"), "P1-01: Duplicate provider models: [] must override");
+  assert.ok(parsed.disabledProviders.includes("tokenhub"), "P1-R03: Provider ID 'tokenhub' MUST NOT be skipped by sensitive-key filter");
+
+  const alphaOnly = parsed.catalog.find((m) => m.id === "alpha-only");
+  assert.equal(alphaOnly.provider, "prov-a");
+  assert.equal(alphaOnly.providerDisplayName, "Provider 'Alpha'", "Single-quote '' must decode cleanly");
+  assert.equal(alphaOnly.contextWindow, 1048576);
+  assert.deepEqual(alphaOnly.input, ["text", "image"], "P1-R08: Zero-indent input sequence must preserve text & image");
+  assert.deepEqual(alphaOnly.reasoningEfforts, ["off", "low", "high"]);
+
+  // P1-R08: Flow mapping on agent-default-model config MUST mark parseStatus='partial'
+  const flowDefParsed = parseDshCordisPatch(
+    `- id: agent-default-model\n  config: {provider: prov-a, model: alpha-only}\n`
+  );
+  assert.equal(flowDefParsed.parseStatus, "partial", "P1-R08: Flow default config must mark partial");
+
+  // Post-positioned `disabled: true` on `agent-default-model` MUST still disable the block
+  const postDisabledParsed = parseDshCordisPatch(
+    [
+      "- id: agent-default-model",
+      "  config:",
+      "    provider: prov-a",
+      "    model: alpha-only",
+      "  disabled: true",
+    ].join("\n")
+  );
+  assert.equal(postDisabledParsed.provider, null, "Post-positioned disabled: true MUST disable default block");
+  assert.equal(postDisabledParsed.model, null);
+
+  const partialParsed = parseDshCordisPatch(`${sampleYaml}\n    dynamic: !!js/function () => 1\n`);
+  assert.equal(partialParsed.parseStatus, "partial");
+  assert.ok(partialParsed.warnings.length > 0);
+
+  // 2. P1-02: DSH routing safety (unique match, default in match set, ambiguous outside default, empty provider, disabled provider)
+  const dshHome = path.join(tmpRoot, "v113-dsh-home");
+  const patchDir = path.join(dshHome, "profiles", "desktop");
+  fs.mkdirSync(patchDir, { recursive: true });
+  const patchFile = path.join(patchDir, "cordis.patch.yml");
+  fs.writeFileSync(patchFile, sampleYaml, "utf8");
+
+  const fakeDshExe = path.join(tmpRoot, "v113-dsh-fake.cmd");
+  fs.writeFileSync(fakeDshExe, "@echo off\r\nexit /b 0\r\n", "utf8");
+
+  const selUnique = resolveDshModelSelection({ model: "beta-only" }, { executable: fakeDshExe, home: dshHome });
+  assert.equal(selUnique.resolvedProvider, "prov-b");
+  assert.equal(selUnique.modelSource, "explicit_model_inferred_provider");
+
+  const selInDefault = resolveDshModelSelection({ model: "shared-model" }, { executable: fakeDshExe, home: dshHome });
+  assert.equal(selInDefault.resolvedProvider, "prov-a", "Ambiguous model uses default provider ONLY when default is in matching set");
+
+  assert.throws(
+    () => resolveDshModelSelection({ model: "ambig-model" }, { executable: fakeDshExe, home: dshHome }),
+    /AMBIGUOUS_MODEL|multiple providers/,
+    "P1-02: Ambiguous model outside default provider MUST throw AMBIGUOUS_MODEL"
+  );
+  assert.throws(
+    () => resolveDshModelSelection({ provider: "prov-empty" }, { executable: fakeDshExe, home: dshHome }),
+    /no enabled models/,
+    "P1-02: Explicit empty provider MUST NOT inherit another provider's default model"
+  );
+  assert.throws(
+    () => resolveDshModelSelection({ provider: "prov-disabled" }, { executable: fakeDshExe, home: dshHome }),
+    /disabled/,
+    "P1-02: Explicit disabled provider MUST be rejected"
+  );
+
+  // 3. P1-06 + P1-11: Presets validation (fail-closed on sandbox, array effort, unsupported target field, nested alias, prototype keys) & title sanitization
+  const checkBadPreset = (label, presetsObj) => {
+    const p = path.join(tmpRoot, `v113-bad-${label}.config.json`);
+    fs.writeFileSync(p, JSON.stringify({ presets: presetsObj }), "utf8");
+    const loaded = loadBridgeConfig(p);
+    assert.equal(loaded._meta.corruptConfig, true, `Bad preset (${label}) MUST fail-closed`);
+    assert.equal(loaded.policy.maxSandbox, "read-only");
+  };
+  checkBadPreset("sandbox", { escalate: { target: "dsh_run", model: "alpha-only", sandbox: "danger-full-access" } });
+  checkBadPreset("array-effort", { arr: { target: "codex_run", model: "gpt-6.3-astra", reasoning_effort: ["high"] } });
+  checkBadPreset("wrong-field", { badf: { target: "dsh_run", model: "alpha-only", effort: "high" } });
+  checkBadPreset("nested-alias", { nest: { target: "dsh_run", model: "@other" } });
+  checkBadPreset("proto-key", { constructor: { target: "dsh_run", model: "alpha-only" } });
+  checkBadPreset("proto-hasOwn", { hasOwnProperty: { target: "dsh_run", model: "alpha-only" } });
+
+  // P1-R08: Valid AGY efforts `none` and `max` MUST be accepted
+  const agyEffortCfgPath = path.join(tmpRoot, "v113-agy-efforts.config.json");
+  fs.writeFileSync(
+    agyEffortCfgPath,
+    JSON.stringify({
+      presets: {
+        "agy-none": { target: "agy_run", model: "gemini-4-neon", effort: "none" },
+        "agy-max": { target: "agy_run", model: "gemini-4-neon", effort: "max" },
+      },
+    }),
+    "utf8"
+  );
+  assert.equal(loadBridgeConfig(agyEffortCfgPath)._meta.corruptConfig, false, "P1-R08: AGY none/max efforts must be valid");
+
+  // P1-R08: U+061C Bidi & URL userinfo/query credentials MUST be redacted from job_title
+  const dirtyTitle =
+    "Check auth\nBearer sk-1234567890abcdef1234567890abcdef\u202E\u061C https://admin:SYNTH_TITLE_PASS@api.invalid/v1?api_key=SYNTH_TITLE_QKEY";
+  const cleanTitle = sanitizeJobTitle(dirtyTitle);
+  assert.ok(!cleanTitle.includes("sk-1234567890abcdef"), "P1-11: job_title MUST redact secrets");
+  assert.ok(!cleanTitle.includes("SYNTH_TITLE_PASS") && !cleanTitle.includes("SYNTH_TITLE_QKEY"), "P1-R08: job_title MUST redact URL credentials");
+  assert.ok(!cleanTitle.includes("\n") && !cleanTitle.includes("\u202E") && !cleanTitle.includes("\u061C"), "P1-R08: job_title MUST strip newlines & all Bidi_Control chars");
+
+  // P1-R05: Shared HTTP policy rejects remote plaintext HTTP Bearer consistently
+  assert.equal(
+    validateProviderHttpPolicy({ baseUrl: "http://remote.invalid/v1", apiKey: "sk-test" }).ok,
+    false,
+    "P1-R05: Non-local plaintext HTTP with Bearer MUST fail shared policy"
+  );
+
+  // 4. Mock OpenAI-compatible /v1/models endpoint with request counter, slow mode & 120-model cap mode
+  let mockMode = "ok"; // "ok" | "401" | "bad_json" | "503" | "many_120" | "slow"
+  let httpHitCount = 0;
+  const mockModelsServer = http.createServer((req, res) => {
+    httpHitCount++;
+    if (mockMode === "slow") {
+      setTimeout(() => {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "slow-ok-model" }] }));
+      }, 220);
+      return;
+    }
+    if (mockMode === "many_120") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: Array.from({ length: 120 }, (_, i) => ({ id: `m-${String(i).padStart(3, "0")}` })) }));
+      return;
+    }
+    if (mockMode === "401") {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "invalid_key" }));
+      return;
+    }
+    if (mockMode === "bad_json") {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("SYNTH_RAW_BODY_LEAK_TOKEN_999 not json!");
+      return;
+    }
+    if (mockMode === "503") {
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "down" }));
+      return;
+    }
+    if (req.url === "/v1/models") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            { id: "local-qwen-4", name: { token: "SYNTH_OBJ_SECRET" } },
+            { id: "local-coder", name: "Local Coder" },
+          ],
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((r) => mockModelsServer.listen(0, "127.0.0.1", r));
+  const mockModelsPort = mockModelsServer.address().port;
+
+  try {
+    const cfgPath = path.join(tmpRoot, "v113-presets.config.json");
+    const validCfg = {
+      schemaVersion: "1.13",
+      adapters: {
+        dsh: { enabled: true, executable: fakeDshExe, home: dshHome },
+        "openai-compatible": { enabled: true },
+      },
+      providers: {
+        ollama: {
+          baseUrl: `http://127.0.0.1:${mockModelsPort}/v1`,
+          apiKeyEnv: "",
+          defaultModel: "local-qwen-4",
+        },
+        badUserInfo: {
+          baseUrl: `http://user:SYNTH_OPENAI_PASS@127.0.0.1:${mockModelsPort}/v1`,
+          apiKeyEnv: "",
+          defaultModel: "x",
+        },
+      },
+      presets: {
+        "review-fast": {
+          target: "dsh_run",
+          provider: "prov-a",
+          model: "alpha-only",
+          label: "Fast Review",
+          favorite: true,
+        },
+        "codex-deep": {
+          target: "codex_run",
+          model: "gpt-6.3-astra",
+          reasoning_effort: "high",
+        },
+        "ambig-preset": {
+          target: "dsh_run",
+          model: "ambig-model",
+        },
+        "ghost-http": {
+          target: "llm_run",
+          provider: "nonexistent-http-prov",
+          model: "x",
+        },
+      },
+      favorites: ["dsh/prov-b/beta-only"],
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(validCfg, null, 2), "utf8");
+    const c1 = loadBridgeConfig(cfgPath);
+    assert.equal(c1._meta.corruptConfig, false);
+    const rev1 = c1._meta.configRevision;
+
+    // Independently verify providers, presets, and favorites each change configRevision
+    fs.writeFileSync(cfgPath, JSON.stringify({ ...validCfg, favorites: ["dsh/prov-a/alpha-only"] }), "utf8");
+    const revFav = loadBridgeConfig(cfgPath)._meta.configRevision;
+    assert.notEqual(rev1, revFav, "favorites change MUST update configRevision");
+
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({ ...validCfg, providers: { ...validCfg.providers, extra: { baseUrl: "http://127.0.0.1:9999/v1" } } }),
+      "utf8"
+    );
+    const revProv = loadBridgeConfig(cfgPath)._meta.configRevision;
+    assert.notEqual(rev1, revProv, "providers change MUST update configRevision");
+    fs.writeFileSync(cfgPath, JSON.stringify(validCfg, null, 2), "utf8");
+
+    // Static preset resolution, explicit override, cross-target & prototype key rejection
+    const expanded = resolvePresetInParams("dsh_run", { prompt: "hi", model: "@review-fast" }, c1);
+    assert.equal(expanded.resolvedParams.provider, "prov-a");
+    assert.equal(expanded.resolvedParams.model, "alpha-only");
+    const explicitOverride = resolvePresetInParams(
+      "dsh_run",
+      { prompt: "hi", model: "@review-fast", provider: "prov-b" },
+      c1
+    );
+    assert.equal(explicitOverride.resolvedParams.provider, "prov-b", "Explicit provider MUST override preset provider");
+    assert.throws(() => resolvePresetInParams("dsh_run", { prompt: "hi", model: "@codex-deep" }, c1), /targets "codex_run"/);
+    assert.throws(() => resolvePresetInParams("dsh_run", { prompt: "hi", model: "@constructor" }, c1), /Unknown model preset/);
+    assert.throws(() => resolvePresetInParams("dsh_run", { prompt: "hi", model: "@toString" }, c1), /Unknown model preset/);
+
+    // CLI init MUST preserve presets & favorites
+    const cliPath = path.join(__dirname, "bin", "agent-bridge.mjs");
+    const initRun = spawnSync(process.execPath, [cliPath, "init", "--config", cfgPath, "--no-network"], {
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    assert.equal(initRun.status, 0, initRun.stderr);
+    const afterInit = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    assert.deepEqual(afterInit.presets, validCfg.presets, "CLI init MUST preserve presets");
+    assert.deepEqual(afterInit.favorites, validCfg.favorites, "CLI init MUST preserve favorites");
+
+    // 5. E2E MCP server test:
+    // - P0-01 secret scan across agent_list, bridge_status, model_list
+    // - P1-03 zero HTTP calls when refresh=false, adapter disabled, or corrupt config
+    // - P1-04 no raw body leak on bad JSON & no object name injection
+    // - P1-05 401 refresh marks stale + callable=false + preset filter parity
+    // - P1-07 codex_review.title preserved alongside job_title
+    // - P1-08 + P1-09 mid-run YAML mutation freeze + verbatim idempotency replay + resume job_title + direct session_id route reuse
+    clearModelDiscoveryCache();
+    const v113DataDir = path.join(tmpRoot, "v113-data");
+    const mockDshScript = path.join(tmpRoot, "v113-mock-dsh.mjs");
+    fs.writeFileSync(
+      mockDshScript,
+      `
+import fs from "node:fs";
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => (input += c));
+process.stdin.on("end", () => {
+  const patchIdx = process.argv.indexOf("--patch");
+  const patchContent = patchIdx >= 0 ? fs.readFileSync(process.argv[patchIdx + 1], "utf8") : "";
+  const mProv = patchContent.match(/provider:\\s*"([^"]+)"/);
+  const mMod = patchContent.match(/model:\\s*"([^"]+)"/);
+  const sidIdx = process.argv.indexOf("--session-id");
+  const sid = sidIdx >= 0 ? process.argv[sidIdx + 1] : "dsh-v113-sess-1";
+  console.log(JSON.stringify({ type: "status", phase: "start", sessionId: sid }));
+  setTimeout(() => {
+    console.log(JSON.stringify({ type: "final", sessionId: sid, reason: { kind: "completed" }, text: "PATCH=" + (mProv?.[1] || "") + "/" + (mMod?.[1] || "") }));
+  }, 350);
+});
+`,
+      "utf8"
+    );
+
+    const mockCodexScript = path.join(tmpRoot, "v113-mock-codex.mjs");
+    fs.writeFileSync(
+      mockCodexScript,
+      `
+import fs from "node:fs";
+const outIdx = process.argv.indexOf("-o");
+const outFile = outIdx >= 0 ? process.argv[outIdx + 1] : null;
+const titleIdx = process.argv.indexOf("--title");
+const cliTitle = titleIdx >= 0 ? process.argv[titleIdx + 1] : "NONE";
+const body = "CODEX_REVIEW_TITLE=" + cliTitle;
+if (outFile) fs.writeFileSync(outFile, body, "utf8");
+console.log(body);
+`,
+      "utf8"
+    );
+
+    const e2eCfgPath = path.join(tmpRoot, "v113-e2e.config.json");
+    const e2eCfg = {
+      ...validCfg,
+      adapters: {
+        ...validCfg.adapters,
+        dsh: { enabled: true, executable: process.execPath, script: mockDshScript, home: dshHome },
+        codex: { enabled: true, script: mockCodexScript },
+      },
+    };
+    fs.writeFileSync(e2eCfgPath, JSON.stringify(e2eCfg, null, 2), "utf8");
+
+    const client = new McpTestClient({
+      AGENT_BRIDGE_DATA_DIR: v113DataDir,
+      AGENT_BRIDGE_CONFIG_PATH: e2eCfgPath,
+      BRIDGE_CALLER: "antigravity",
+    });
+    try {
+      await client.request("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: { extensions: { "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] } } },
+        clientInfo: { name: "v113-test", version: "1.13.0" },
+      });
+      client.notify("notifications/initialized", {});
+
+      // P0-01: Scan agent_list, bridge_status, model_list for any synthetic secret
+      httpHitCount = 0;
+      const al = await client.callTool("agent_list", {});
+      const bs = await client.callTool("bridge_status", {});
+      const mlOffline = await client.callTool("model_list", { include_unavailable: true });
+      assert.equal(httpHitCount, 0, "P1-03: refresh=false MUST make strictly 0 HTTP requests");
+      for (const [toolLbl, resObj] of [["agent_list", al], ["bridge_status", bs], ["model_list", mlOffline]]) {
+        const dump = JSON.stringify(resObj);
+        for (const marker of ["SYNTH_URL_SECRET", "SYNTH_QUERY_SECRET", "SYNTH_OPENAI_PASS", "SYNTH_YAML_BLOCK_CANARY", "sk-super-secret"]) {
+          assert.ok(!dump.includes(marker), `P0-01/P0-R01: ${toolLbl} MUST NOT leak ${marker}`);
+        }
+      }
+
+      // P1-R04: Ambiguous DSH preset & nonexistent HTTP provider preset MUST report callable=false!
+      const ambigPre = mlOffline.json.presets.find((p) => p.alias === "@ambig-preset");
+      assert.ok(ambigPre && ambigPre.callable === false, `P1-R04: Ambiguous preset MUST be callable=false, got: ${JSON.stringify(ambigPre)}`);
+      const ghostHttpPre = mlOffline.json.presets.find((p) => p.alias === "@ghost-http");
+      assert.ok(ghostHttpPre && ghostHttpPre.callable === false, `P1-R04: Missing HTTP provider preset MUST be callable=false, got: ${JSON.stringify(ghostHttpPre)}`);
+
+      // P1-05: adapter filter filters BOTH models and presets consistently
+      const mlCodexOnly = await client.callTool("model_list", { adapter: "codex" });
+      assert.ok(mlCodexOnly.json.presets.every((p) => p.adapter === "codex"), "P1-05: presets must respect adapter filter");
+      assert.ok(!mlCodexOnly.json.presets.some((p) => p.alias === "@review-fast"));
+
+      // P1-04: refresh=true discovers models & sanitizes object `name`
+      const mlRefresh = await client.callTool("model_list", { adapter: "openai-compatible", refresh: true });
+      assert.ok(httpHitCount >= 1);
+      const qwenLocal = mlRefresh.json.models.find((m) => m.model === "local-qwen-4");
+      assert.equal(typeof qwenLocal.displayName, "string", "P1-04: Object model name must be rejected");
+      assert.ok(!JSON.stringify(mlRefresh).includes("SYNTH_OBJ_SECRET"));
+
+      // P1-04: bad JSON refresh must NOT leak raw response body into warnings
+      mockMode = "bad_json";
+      const mlBadJson = await client.callTool("model_list", {
+        adapter: "openai-compatible",
+        refresh: true,
+        include_unavailable: true,
+      });
+      assert.ok(!JSON.stringify(mlBadJson).includes("SYNTH_RAW_BODY_LEAK"), "P1-04: Raw HTTP body MUST NOT leak into warnings");
+      assert.ok((mlBadJson.json.warnings || []).some((w) => w.includes("INVALID_CATALOG_JSON")));
+
+      // P1-05 + P1-R02: 401 refresh persists failure into cache -> BOTH refresh=true AND subsequent refresh=false MUST report callable=false!
+      mockMode = "401";
+      const ml401 = await client.callTool("model_list", {
+        adapter: "openai-compatible",
+        refresh: true,
+        include_unavailable: true,
+      });
+      const cachedAfter401 = ml401.json.models.find((m) => m.model === "local-coder");
+      assert.ok(cachedAfter401, "Cached model should remain visible with include_unavailable=true");
+      assert.equal(cachedAfter401.stale, true, "P1-05: stale must be surfaced in compact output");
+      assert.equal(cachedAfter401.lastProbeStatus, "auth_failed");
+      assert.equal(cachedAfter401.callable, false, "P1-05: 401 auth_failed MUST NOT remain callable=true");
+
+      const hitsBeforeCachedRead = httpHitCount;
+      const mlAfter401Cached = await client.callTool("model_list", {
+        adapter: "openai-compatible",
+        refresh: false,
+        include_unavailable: true,
+      });
+      assert.equal(httpHitCount, hitsBeforeCachedRead, "Default read after 401 must not make new HTTP call");
+      const cachedStill401 = mlAfter401Cached.json.models.find((m) => m.model === "local-coder");
+      assert.equal(cachedStill401.lastProbeStatus, "auth_failed", "P1-R02: Subsequent default read MUST inherit persisted 401 failure");
+      assert.equal(cachedStill401.callable, false, "P1-R02: Subsequent default read MUST stay callable=false");
+      assert.equal(cachedStill401.stale, true);
+
+      // P2-R01: 120 discovered models + distinct defaultModel MUST stay <= 100 and set top-level truncated=true!
+      mockMode = "many_120";
+      const mlMany = await client.callTool("model_list", { adapter: "openai-compatible", refresh: true });
+      const ollamaModels = mlMany.json.models.filter((m) => m.provider === "ollama");
+      assert.equal(ollamaModels.length, 100, "P2-R01: Merged defaultModel + discovered models MUST NOT exceed 100");
+      assert.equal(mlMany.json.truncated, true, "P2-R01: Top-level truncated MUST be true when provider catalog is truncated");
+      mockMode = "ok";
+
+      // P1-07: codex_review.title MUST NOT be swallowed when Bridge job_title is also present!
+      const revRes = await client.callTool("codex_review", {
+        cwd: tmpRoot,
+        title: "Auth Review",
+        job_title: "Monitor 显示标题",
+      });
+      assert.equal(revRes.json.ok, true, JSON.stringify(revRes.json));
+      assert.ok(
+        String(revRes.json.review || revRes.json.response || "").includes("CODEX_REVIEW_TITLE=Auth Review"),
+        `P1-07: codex_review.title MUST be passed through to Codex, got: ${JSON.stringify(revRes.json)}`
+      );
+
+      // P1-08 + P1-09: Mid-run YAML mutation freeze + verbatim idempotency replay!
+      // Submit without explicit model (uses prov-a / shared-model), mutate YAML while worker is sleeping 350ms,
+      // then replay verbatim with same idempotency_key -> MUST deduplicate without IDEMPOTENCY_CONFLICT!
+      const subFrozen = await client.callTool("job_submit", {
+        target: "dsh_run",
+        job_title: "并发冻结测试 Bearer sk-1234567890abcdef1234567890abcdef",
+        idempotency_key: "idem-v113-freeze-1",
+        params: { prompt: "Check mid-run freeze" },
+      });
+      assert.equal(subFrozen.json.ok, undefined); // submitJob returns jobId directly
+      const frozenJobId = subFrozen.json.jobId;
+      assert.ok(frozenJobId);
+
+      // Mutate desktop default MID-RUN while worker is running!
+      fs.writeFileSync(
+        patchFile,
+        sampleYaml.replace("provider: prov-a\n    model: shared-model", "provider: prov-b\n    model: beta-only"),
+        "utf8"
+      );
+
+      // Wait for completion
+      const waited = await client.callTool("job_wait", { job_ids: [frozenJobId], mode: "all", wait_sec: 30 });
+      assert.equal(waited.json.conditionMet, true);
+      const frozenOut = await client.callTool("job_result", { job_id: frozenJobId });
+      assert.ok(frozenOut.json.content.includes("PATCH=prov-a/shared-model"), "Mid-run YAML change MUST NOT drift running job");
+
+      // P1-09: Verbatim retry with same idempotency_key AFTER desktop default changed MUST replay cleanly!
+      const replayRes = await client.callTool("job_submit", {
+        target: "dsh_run",
+        job_title: "并发冻结测试 Bearer sk-1234567890abcdef1234567890abcdef",
+        idempotency_key: "idem-v113-freeze-1",
+        params: { prompt: "Check mid-run freeze" },
+      });
+      assert.equal(replayRes.json.deduplicated, true, `P1-09: Verbatim retry must replay cleanly, got: ${JSON.stringify(replayRes.json)}`);
+      assert.equal(replayRes.json.jobId, frozenJobId);
+
+      // P1-11: Verify stored Monitor title redacted the secret
+      const snap = await client.callTool("app_monitor_snapshot", { mode: "overview" });
+      const frozenMonJob = snap.structuredContent.jobs.find((j) => j.jobId === frozenJobId);
+      assert.ok(frozenMonJob.displayTitle.includes("并发冻结测试"));
+      assert.ok(!frozenMonJob.displayTitle.includes("sk-1234567890abcdef"), "P1-11: Monitor displayTitle must redact secrets");
+
+      // P2-03 + P1-08: job_resume forwards explicit job_title AND keeps frozen prov-a/shared-model
+      const resRun = await client.callTool("job_resume", {
+        job_id: frozenJobId,
+        job_title: "续聊子任务标题",
+        prompt: "Continue",
+      });
+      assert.equal(resRun.json.ok, true, JSON.stringify(resRun.json));
+      assert.ok(resRun.json.response.includes("PATCH=prov-a/shared-model"), "job_resume MUST keep frozen prov-a/shared-model");
+      const snapAfterResume = await client.callTool("app_monitor_snapshot", { mode: "overview" });
+      const childMonJob = snapAfterResume.structuredContent.jobs.find((j) => j.parentJobId === frozenJobId);
+      assert.equal(childMonJob.displayTitle, "续聊子任务标题", "P2-03: job_resume must forward job_title");
+
+      // P1-08: Direct `dsh_run({ session_id })` without explicit model/provider reuses historical frozen session route!
+      const directSessRun = await client.callTool("dsh_run", {
+        session_id: "dsh-v113-sess-1",
+        prompt: "Direct session resume",
+      });
+      assert.equal(directSessRun.json.ok, true, JSON.stringify(directSessRun.json));
+      assert.ok(
+        directSessRun.json.response.includes("PATCH=prov-a/shared-model"),
+        `P1-08: Direct session_id resume MUST reuse historical frozen route prov-a/shared-model, got: ${directSessRun.json.response}`
+      );
+
+      // P1-R03: Disabling prov-a afterwards MUST block direct session_id reuse of now-disabled prov-a!
+      fs.writeFileSync(
+        patchFile,
+        sampleYaml.replace("      prov-a:\n", "      prov-a:\n        disabled: true\n"),
+        "utf8"
+      );
+      const blockedDisabledSess = await client.callTool("dsh_run", {
+        session_id: "dsh-v113-sess-1",
+        prompt: "Should be blocked",
+      });
+      assert.equal(blockedDisabledSess.isError, true, "P1-R03: Historical session on now-disabled provider MUST be blocked");
+      assert.ok(blockedDisabledSess.text.toLowerCase().includes("disabled"));
+
+      // P1-R01: Hot-disabling openai-compatible IN THE SAME RUNNING SERVER MUST make 0 HTTP calls on refresh=true!
+      fs.writeFileSync(
+        e2eCfgPath,
+        JSON.stringify({
+          ...e2eCfg,
+          adapters: { ...e2eCfg.adapters, "openai-compatible": { enabled: false } },
+        }),
+        "utf8"
+      );
+      httpHitCount = 0;
+      const hotDisabledMl = await client.callTool("model_list", {
+        adapter: "openai-compatible",
+        refresh: true,
+        include_unavailable: true,
+      });
+      assert.equal(httpHitCount, 0, "P1-R01: Hot-disabled adapter in same server MUST make 0 HTTP requests");
+      assert.ok(hotDisabledMl.json.models.every((m) => m.callable === false), "P1-R01: Hot-disabled models MUST be callable=false");
+    } finally {
+      client.close();
+    }
+
+    // P1-R07: Isolated single-flight cancellation — aborting request A MUST NOT abort concurrent request B!
+    clearModelDiscoveryCache();
+    mockMode = "slow";
+    httpHitCount = 0;
+    const regDirect = await getDefaultRegistry();
+    const acA = new AbortController();
+    const acB = new AbortController();
+    const pA = discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "openai-compatible",
+      refresh: true,
+      configPath: cfgPath,
+      signal: acA.signal,
+    });
+    const pB = discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "openai-compatible",
+      refresh: true,
+      configPath: cfgPath,
+      signal: acB.signal,
+    });
+    setTimeout(() => acA.abort(), 30);
+    const [resA, resB] = await Promise.all([pA, pB]);
+    assert.equal(httpHitCount, 1, "P1-R07: Single-flight must issue only 1 HTTP probe for concurrent callers");
+    assert.ok(resB.models.some((m) => m.model === "slow-ok-model"), "P1-R07: Aborting caller A MUST NOT abort sibling caller B");
+    assert.ok(!resA.models.some((m) => m.model === "slow-ok-model"), "Aborted caller A should detach early");
+    mockMode = "ok";
+
+    // P1-03: Verify disabled adapter & corrupt config make strictly ZERO HTTP calls even with refresh=true
+    const disabledCfgPath = path.join(tmpRoot, "v113-disabled.config.json");
+    fs.writeFileSync(
+      disabledCfgPath,
+      JSON.stringify({
+        ...e2eCfg,
+        adapters: { ...e2eCfg.adapters, "openai-compatible": { enabled: false } },
+      }),
+      "utf8"
+    );
+    const disabledClient = new McpTestClient({
+      AGENT_BRIDGE_DATA_DIR: v113DataDir,
+      AGENT_BRIDGE_CONFIG_PATH: disabledCfgPath,
+      BRIDGE_CALLER: "antigravity",
+    });
+    try {
+      await disabledClient.request("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "v113-disabled-test", version: "1.13.0" },
+      });
+      disabledClient.notify("notifications/initialized", {});
+      httpHitCount = 0;
+      await disabledClient.callTool("model_list", { refresh: true, include_unavailable: true });
+      assert.equal(httpHitCount, 0, "P1-03: Disabled adapter MUST NOT trigger HTTP probe on refresh=true");
+    } finally {
+      disabledClient.close();
+    }
+
+    const corruptCfgPath = path.join(tmpRoot, "v113-corrupt.config.json");
+    fs.writeFileSync(corruptCfgPath, '{ "secret": "SYNTH_CORRUPT_JSON_CANARY", broken', "utf8");
+    const corruptClient = new McpTestClient({
+      AGENT_BRIDGE_DATA_DIR: v113DataDir,
+      AGENT_BRIDGE_CONFIG_PATH: corruptCfgPath,
+      BRIDGE_CALLER: "antigravity",
+    });
+    try {
+      await corruptClient.request("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "v113-corrupt-test", version: "1.13.0" },
+      });
+      corruptClient.notify("notifications/initialized", {});
+      httpHitCount = 0;
+      const corruptBs = await corruptClient.callTool("bridge_status", {});
+      assert.ok(
+        !JSON.stringify(corruptBs).includes("SYNTH_CORRUPT_JSON_CANARY"),
+        "P0-R01: Corrupt JSON bridge_status MUST NOT echo raw JSON parse secret fragments"
+      );
+      const corruptMl = await corruptClient.callTool("model_list", { refresh: true, include_unavailable: true });
+      assert.equal(httpHitCount, 0, "P1-03: Corrupt config MUST NOT trigger HTTP probe on refresh=true");
+      assert.equal(corruptMl.json.corruptConfig, true);
+      assert.ok(corruptMl.json.models.every((m) => m.callable === false), "P1-03: Corrupt config MUST mark all models uncallable");
+    } finally {
+      corruptClient.close();
+    }
+
+    // =========================================================================
+    // Review-3 Final Hardening Gates (P0-R01, P1-R01/04/05/06/07/08, New P2-1/2)
+    // =========================================================================
+
+    // R3-1 (P0-R01): YAML tagged & anchored block scalars (`!!str |2-`, `&key |2-`, `!!str` subtree) under sensitive keys MUST NOT leak
+    const taggedBlockYaml = [
+      "- id: llm-pi-ai",
+      "  config:",
+      "    providers:",
+      "      tagged-prov:",
+      '        displayName: "Safe Tagged Provider"',
+      "        apiKey: !!str |2-",
+      "          displayName: SYNTH_TAGGED_BLOCK_CANARY",
+      "          model: SYNTH_TAGGED_MODEL_CANARY",
+      "        models:",
+      "          - id: m-tagged",
+      "      anchored-prov:",
+      '        displayName: "Safe Anchored Provider"',
+      "        apiKey: &key |2-",
+      "          displayName: SYNTH_ANCHORED_BLOCK_CANARY",
+      "        secretToken: !!str",
+      "          displayName: SYNTH_TAGGED_SUBTREE_CANARY",
+      "        models:",
+      "          - id: m-anchored",
+    ].join("\n");
+    const parsedTagged = parseDshCordisPatch(taggedBlockYaml);
+    assert.equal(parsedTagged.parseStatus, "ok");
+    const parsedTaggedStr = JSON.stringify(parsedTagged);
+    assert.ok(!parsedTaggedStr.includes("SYNTH_TAGGED_BLOCK_CANARY"), "P0-R01: !!str |2- block scalar MUST NOT leak");
+    assert.ok(!parsedTaggedStr.includes("SYNTH_TAGGED_MODEL_CANARY"), "P0-R01: !!str |2- inner keys MUST NOT leak");
+    assert.ok(!parsedTaggedStr.includes("SYNTH_ANCHORED_BLOCK_CANARY"), "P0-R01: &key |2- block scalar MUST NOT leak");
+    assert.ok(!parsedTaggedStr.includes("SYNTH_TAGGED_SUBTREE_CANARY"), "P0-R01: tagged sensitive subtree MUST NOT leak");
+    assert.equal(
+      parsedTagged.providers.find((p) => p.id === "tagged-prov")?.displayName,
+      "Safe Tagged Provider"
+    );
+    assert.equal(
+      parsedTagged.providers.find((p) => p.id === "anchored-prov")?.displayName,
+      "Safe Anchored Provider"
+    );
+
+    // R3-2 (P1-R08): URL credential redaction covers empty-username userinfo, refresh_token, percent-encoded keys, and #access_token
+    const urlLeakTitle = sanitizeJobTitle(
+      "Fetch https://:SYNTH_EMPTY_USER_PASS@api.example.com/v1?refresh_token=SYNTH_RT&api%5Fkey=SYNTH_ENC#access_token=SYNTH_FRAG"
+    );
+    assert.ok(urlLeakTitle && !urlLeakTitle.includes("SYNTH_EMPTY_USER_PASS"), "P1-R08: empty-username userinfo must be redacted");
+    assert.ok(!urlLeakTitle.includes("SYNTH_RT"), "P1-R08: refresh_token query param must be redacted");
+    assert.ok(!urlLeakTitle.includes("SYNTH_ENC"), "P1-R08: percent-encoded api%5Fkey query param must be redacted");
+    assert.ok(!urlLeakTitle.includes("SYNTH_FRAG"), "P1-R08: fragment access_token must be redacted");
+    assert.ok(redactUrlCredentials("https://:pass@host/v1").includes("https://[REDACTED]@host/v1"));
+
+    // R3-3 (New P2-2): Schema validation errors MUST NOT echo raw invalid config values into _meta.loadError
+    const schemaSecretCfgPath = path.join(tmpRoot, "v113-schema-secret.config.json");
+    fs.writeFileSync(
+      schemaSecretCfgPath,
+      JSON.stringify({
+        policy: {
+          maxSandbox: "SYNTH_SCHEMA_SANDBOX_SECRET",
+          logMode: "SYNTH_SCHEMA_LOG_SECRET",
+        },
+        presets: {
+          "SYNTH_BAD_PRESET_SECRET!": { target: "codex_run" },
+          validname: { target: "codex_run", SYNTH_BAD_FIELD_SECRET: "nope" },
+        },
+      }),
+      "utf8"
+    );
+    const schemaSecretCfg = loadBridgeConfig(schemaSecretCfgPath);
+    assert.equal(schemaSecretCfg._meta.corruptConfig, true);
+    const schemaErrText = String(schemaSecretCfg._meta.loadError || "");
+    for (const canary of [
+      "SYNTH_SCHEMA_SANDBOX_SECRET",
+      "SYNTH_SCHEMA_LOG_SECRET",
+      "SYNTH_BAD_PRESET_SECRET",
+      "SYNTH_BAD_FIELD_SECRET",
+    ]) {
+      assert.ok(!schemaErrText.includes(canary), `New P2-2: schema loadError MUST NOT echo raw value ${canary}`);
+    }
+
+    // R3-4 (P1-R01): agent_list, bridge_status & model_list MUST NOT invoke .probe() on manifest-disabled or corrupt-config plugins
+    const probeMarkerFile = path.join(tmpRoot, "v113-plugin-probe-count.txt");
+    fs.writeFileSync(probeMarkerFile, "0", "utf8");
+    const canaryPluginPath = path.join(tmpRoot, "v113-probe-canary-plugin.mjs");
+    fs.writeFileSync(
+      canaryPluginPath,
+      [
+        'import fs from "node:fs";',
+        `const MARKER = ${JSON.stringify(probeMarkerFile)};`,
+        "export default {",
+        '  id: "probe-canary",',
+        '  agentName: "probe-canary",',
+        '  displayName: "Probe Canary Plugin",',
+        '  kind: "native-cli-agent",',
+        '  version: "1.0.0",',
+        "  capabilities: { fileEditing: false, worktree: false, sessionResume: false, streaming: false },",
+        "  probe() {",
+        '    const prev = Number(fs.readFileSync(MARKER, "utf8").trim() || "0");',
+        '    fs.writeFileSync(MARKER, String(prev + 1), "utf8");',
+        '    return { ok: true, mode: "canary" };',
+        "  },",
+        "  tools: [{",
+        '    name: "probe_canary_run",',
+        '    description: "Canary sync tool",',
+        "    supportsAsyncJob: false,",
+        '    inputSchema: { type: "object", properties: { prompt: { type: "string" } }, required: ["prompt"] },',
+        "    async run() { return { ok: true, response: 'ok' }; },",
+        "  }],",
+        "};",
+      ].join("\n"),
+      "utf8"
+    );
+    const pluginHotCfgPath = path.join(tmpRoot, "v113-plugin-hot.config.json");
+    const pluginHotBaseCfg = {
+      schemaVersion: "1.13",
+      policy: { maxSandbox: "read-only" },
+      adapters: {
+        codex: { enabled: true },
+        dsh: { enabled: false },
+        antigravity: { enabled: false },
+        "claude-code": { enabled: false },
+        "openai-compatible": { enabled: false },
+      },
+      pluginAdapters: [{ id: "probe-canary", entry: canaryPluginPath, enabled: true }],
+    };
+    fs.writeFileSync(pluginHotCfgPath, JSON.stringify(pluginHotBaseCfg), "utf8");
+    const pluginClient = new McpTestClient({
+      AGENT_BRIDGE_DATA_DIR: v113DataDir,
+      AGENT_BRIDGE_CONFIG_PATH: pluginHotCfgPath,
+      BRIDGE_CALLER: "antigravity",
+    });
+    try {
+      await pluginClient.request("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "v113-plugin-hot-test", version: "1.13.0" },
+      });
+      pluginClient.notify("notifications/initialized", {});
+      const alBefore = await pluginClient.callTool("agent_list", {});
+      const canaryBefore = alBefore.json.adapters.find((a) => a.id === "probe-canary");
+      assert.equal(canaryBefore?.enabled, true);
+      assert.equal(canaryBefore?.probe?.ok, true);
+      const countAfterInitial = Number(fs.readFileSync(probeMarkerFile, "utf8").trim());
+      assert.ok(countAfterInitial >= 1, "Initial enabled plugin should be probed");
+
+      // Hot-disable via pluginAdapters manifest (`enabled: false`) in SAME running server!
+      fs.writeFileSync(
+        pluginHotCfgPath,
+        JSON.stringify({
+          ...pluginHotBaseCfg,
+          pluginAdapters: [{ id: "probe-canary", entry: canaryPluginPath, enabled: false }],
+        }),
+        "utf8"
+      );
+      const alDisabled = await pluginClient.callTool("agent_list", {});
+      const bsDisabled = await pluginClient.callTool("bridge_status", {});
+      const mlDisabled = await pluginClient.callTool("model_list", {
+        adapter: "probe-canary",
+        refresh: true,
+        include_unavailable: true,
+      });
+      assert.equal(
+        Number(fs.readFileSync(probeMarkerFile, "utf8").trim()),
+        countAfterInitial,
+        "P1-R01: Manifest-disabled plugin MUST NOT have .probe() called by agent_list, bridge_status, or model_list"
+      );
+      assert.equal(alDisabled.json.adapters.find((a) => a.id === "probe-canary")?.enabled, false);
+      assert.equal(alDisabled.json.adapters.find((a) => a.id === "probe-canary")?.probe?.code, "DISABLED");
+      assert.equal(bsDisabled.json.adapters.find((a) => a.id === "probe-canary")?.probe?.code, "DISABLED");
+      assert.ok(mlDisabled.json.models.every((m) => m.callable === false));
+
+      // Corrupt config in SAME running server MUST also skip .probe() on agent_list & bridge_status!
+      fs.writeFileSync(pluginHotCfgPath, "{ invalid json", "utf8");
+      const alCorrupt = await pluginClient.callTool("agent_list", {});
+      const bsCorrupt = await pluginClient.callTool("bridge_status", {});
+      assert.equal(
+        Number(fs.readFileSync(probeMarkerFile, "utf8").trim()),
+        countAfterInitial,
+        "P1-R01: Corrupt config MUST NOT invoke .probe() on agent_list or bridge_status"
+      );
+      assert.equal(alCorrupt.json.adapters.find((a) => a.id === "probe-canary")?.probe?.code, "CORRUPT_CONFIG");
+      assert.equal(bsCorrupt.json.adapters.find((a) => a.id === "probe-canary")?.probe?.code, "CORRUPT_CONFIG");
+    } finally {
+      pluginClient.close();
+    }
+
+    // R3-5 (P1-R04 + P1-R05): llm_run preset without model/defaultModel -> uncallable; global AGENT_BRIDGE_LLM_API_KEY + remote HTTP -> invalid_config
+    const prevGlobalLlmKey = process.env.AGENT_BRIDGE_LLM_API_KEY;
+    const prevGlobalLlmKeyEnv = process.env.AGENT_BRIDGE_LLM_API_KEY_ENV;
+    const prevGlobalLlmModel = process.env.AGENT_BRIDGE_LLM_MODEL;
+    const prevCfgEnv = process.env.AGENT_BRIDGE_CONFIG_PATH;
+    try {
+      delete process.env.AGENT_BRIDGE_LLM_MODEL;
+      delete process.env.AGENT_BRIDGE_LLM_API_KEY_ENV;
+      process.env.AGENT_BRIDGE_LLM_API_KEY = "SYNTH_GLOBAL_LLM_KEY";
+      const llmPolicyCfgPath = path.join(tmpRoot, "v113-llm-policy.config.json");
+      fs.writeFileSync(
+        llmPolicyCfgPath,
+        JSON.stringify({
+          schemaVersion: "1.13",
+          providers: {
+            nomodelprov: { baseUrl: `http://127.0.0.1:${mockModelsPort}/v1`, apiKeyEnv: "" },
+            remotehttp: { baseUrl: "http://remote.example.com/v1", apiKeyEnv: "", defaultModel: "rm-1" },
+          },
+          presets: {
+            nomodel: { target: "llm_run", provider: "nomodelprov" },
+          },
+        }),
+        "utf8"
+      );
+      process.env.AGENT_BRIDGE_CONFIG_PATH = llmPolicyCfgPath;
+      clearModelDiscoveryCache();
+      const staticPolRes = await discoverModelsCatalog({
+        registry: regDirect,
+        adapter: "openai-compatible",
+        refresh: false,
+        include_unavailable: true,
+        configPath: llmPolicyCfgPath,
+      });
+      const noModelPreset = staticPolRes.presets.find((p) => p.name === "nomodel");
+      assert.equal(noModelPreset?.callable, false, "P1-R04: llm_run preset with no model and no defaultModel MUST be uncallable");
+      assert.equal(noModelPreset?.availability, "missing_model");
+      const remoteStaticEntry = staticPolRes.models.find((m) => m.provider === "remotehttp");
+      assert.equal(remoteStaticEntry?.callable, false, "P1-R05: global AGENT_BRIDGE_LLM_API_KEY + remote http MUST fail static policy");
+      assert.equal(remoteStaticEntry?.availability, "invalid_config");
+
+      const refreshPolRes = await discoverModelsCatalog({
+        registry: regDirect,
+        adapter: "openai-compatible",
+        refresh: true,
+        include_unavailable: true,
+        configPath: llmPolicyCfgPath,
+      });
+      const remoteRefreshEntry = refreshPolRes.models.find((m) => m.provider === "remotehttp");
+      assert.equal(remoteRefreshEntry?.callable, false, "P1-R05: global AGENT_BRIDGE_LLM_API_KEY + remote http MUST fail refresh policy");
+      assert.equal(remoteRefreshEntry?.availability, "invalid_config");
+
+      const probeOpenAi = probeOpenAiCompatible();
+      const remoteProbe = probeOpenAi.providers.find((p) => p.name === "remotehttp");
+      assert.equal(remoteProbe?.configured, false, "P1-R05: probeOpenAiCompatible MUST apply global AGENT_BRIDGE_LLM_API_KEY policy");
+      assert.equal(remoteProbe?.policyError, "INSECURE_HTTP_CREDENTIALS");
+    } finally {
+      if (prevGlobalLlmKey === undefined) delete process.env.AGENT_BRIDGE_LLM_API_KEY;
+      else process.env.AGENT_BRIDGE_LLM_API_KEY = prevGlobalLlmKey;
+      if (prevGlobalLlmKeyEnv === undefined) delete process.env.AGENT_BRIDGE_LLM_API_KEY_ENV;
+      else process.env.AGENT_BRIDGE_LLM_API_KEY_ENV = prevGlobalLlmKeyEnv;
+      if (prevGlobalLlmModel === undefined) delete process.env.AGENT_BRIDGE_LLM_MODEL;
+      else process.env.AGENT_BRIDGE_LLM_MODEL = prevGlobalLlmModel;
+      if (prevCfgEnv === undefined) delete process.env.AGENT_BRIDGE_CONFIG_PATH;
+      else process.env.AGENT_BRIDGE_CONFIG_PATH = prevCfgEnv;
+    }
+
+    // R3-6 (P1-R07): Aborted refresh (`REQUEST_ABORTED`) MUST NOT overwrite existing `catalog_reachable` or `auth_failed` cache!
+    clearModelDiscoveryCache();
+    mockMode = "ok";
+    const seededOk = await discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "openai-compatible",
+      refresh: true,
+      include_unavailable: true,
+      configPath: cfgPath,
+    });
+    assert.ok(seededOk.models.some((m) => m.model === "local-coder" && m.lastProbeStatus === "catalog_reachable"));
+    const preAborted = new AbortController();
+    preAborted.abort();
+    httpHitCount = 0;
+    await discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "openai-compatible",
+      refresh: true,
+      include_unavailable: true,
+      configPath: cfgPath,
+      signal: preAborted.signal,
+    });
+    assert.equal(httpHitCount, 0, "Pre-aborted refresh should make 0 HTTP calls");
+    const afterAbortOk = await discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "openai-compatible",
+      refresh: false,
+      include_unavailable: true,
+      configPath: cfgPath,
+    });
+    assert.ok(
+      afterAbortOk.models.some((m) => m.model === "local-coder" && m.lastProbeStatus === "catalog_reachable" && m.callable === true),
+      `P1-R07: Aborted refresh MUST preserve catalog_reachable cache, got: ${JSON.stringify(afterAbortOk.models)}`
+    );
+    // Also verify aborted refresh preserves `auth_failed` cache (does not overwrite with `unreachable`)
+    mockMode = "401";
+    await discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "openai-compatible",
+      refresh: true,
+      include_unavailable: true,
+      configPath: cfgPath,
+    });
+    await discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "openai-compatible",
+      refresh: true,
+      include_unavailable: true,
+      configPath: cfgPath,
+      signal: preAborted.signal,
+    });
+    const afterAbort401 = await discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "openai-compatible",
+      refresh: false,
+      include_unavailable: true,
+      configPath: cfgPath,
+    });
+    assert.ok(
+      afterAbort401.models.some((m) => m.lastProbeStatus === "auth_failed"),
+      `P1-R07: Aborted refresh MUST preserve auth_failed cache, got: ${JSON.stringify(afterAbort401.models)}`
+    );
+    mockMode = "ok";
+
+    // R3-7 (New P2-1): DSH single provider with >100 models truncates to 100, preserves isDefault, and sets truncated: true
+    const bigDshHome = path.join(tmpRoot, "dsh-big-cap");
+    const bigDshDesktopDir = path.join(bigDshHome, "profiles", "desktop");
+    fs.mkdirSync(bigDshDesktopDir, { recursive: true });
+    const bigLines = [
+      "- id: agent-default-model",
+      "  config:",
+      "    provider: bigprov",
+      "    model: big-model-101",
+      "- id: llm-pi-ai",
+      "  config:",
+      "    providers:",
+      "      bigprov:",
+      '        displayName: "Big Provider"',
+      "        models:",
+    ];
+    for (let i = 1; i <= 105; i++) {
+      bigLines.push(`          - id: big-model-${i}`);
+    }
+    fs.writeFileSync(path.join(bigDshDesktopDir, "cordis.patch.yml"), bigLines.join("\n"), "utf8");
+    const bigDshCfgPath = path.join(tmpRoot, "v113-big-dsh.config.json");
+    fs.writeFileSync(
+      bigDshCfgPath,
+      JSON.stringify({
+        schemaVersion: "1.13",
+        adapters: { dsh: { enabled: true, executable: fakeDshExe, home: bigDshHome } },
+      }),
+      "utf8"
+    );
+    const bigDshRes = await discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "dsh",
+      refresh: false,
+      include_unavailable: true,
+      configPath: bigDshCfgPath,
+    });
+    assert.equal(bigDshRes.models.length, 100, "New P2-1: Single DSH provider MUST cap at 100 models");
+    assert.equal(bigDshRes.truncated, true, "New P2-1: DSH per-provider truncation MUST set top-level truncated=true");
+    assert.ok(
+      bigDshRes.models.some((m) => m.model === "big-model-101" && m.isDefault === true),
+      "New P2-1: DSH per-provider cap MUST preserve the default model"
+    );
+
+    // R3-8 (P1-R06): `llm_run` freezes defaultModel at submit time so changing bridge.config.json before worker dispatch causes ZERO drift!
+    const receivedChatModels = [];
+    const mockChatServer = http.createServer((req, res) => {
+      if (req.method === "POST" && req.url === "/v1/chat/completions") {
+        let body = "";
+        req.on("data", (c) => {
+          body += c;
+        });
+        req.on("end", () => {
+          let parsed = {};
+          try {
+            parsed = JSON.parse(body);
+          } catch {}
+          receivedChatModels.push(parsed.model || null);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              id: "chatcmpl-freeze",
+              model: parsed.model || "unknown",
+              choices: [{ index: 0, message: { role: "assistant", content: `USED=${parsed.model}` }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 5, completion_tokens: 5, total_tokens: 10 },
+            })
+          );
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    await new Promise((r) => mockChatServer.listen(0, "127.0.0.1", r));
+    const mockChatBaseUrl = `http://127.0.0.1:${mockChatServer.address().port}/v1`;
+    const freezeCfgPath = path.join(tmpRoot, "v113-llm-freeze.config.json");
+    const writeFreezeCfg = (defModel) => {
+      fs.writeFileSync(
+        freezeCfgPath,
+        JSON.stringify({
+          schemaVersion: "1.13",
+          providers: {
+            freezeprov: {
+              baseUrl: mockChatBaseUrl,
+              apiKeyEnv: "",
+              ...(defModel ? { defaultModel: defModel } : {}),
+            },
+          },
+        }),
+        "utf8"
+      );
+    };
+    writeFreezeCfg("before-submit");
+    const freezeClient = new McpTestClient({
+      AGENT_BRIDGE_DATA_DIR: v113DataDir,
+      AGENT_BRIDGE_CONFIG_PATH: freezeCfgPath,
+      BRIDGE_CALLER: "antigravity",
+    });
+    try {
+      await freezeClient.request("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "v113-llm-freeze-test", version: "1.13.0" },
+      });
+      freezeClient.notify("notifications/initialized", {});
+      const llmSub = await freezeClient.callTool("job_submit", {
+        target: "llm_run",
+        params: { provider: "freezeprov", prompt: "Freeze check" },
+      });
+      assert.ok(llmSub.json.jobId, `Expected jobId, got: ${JSON.stringify(llmSub.json)}`);
+      // Immediately mutate defaultModel in bridge.config.json right after submit!
+      writeFreezeCfg("after-submit");
+      const llmWaited = await freezeClient.callTool("job_wait", {
+        job_ids: [llmSub.json.jobId],
+        mode: "all",
+        wait_sec: 30,
+      });
+      assert.equal(llmWaited.json.conditionMet, true);
+      const llmResult = await freezeClient.callTool("job_result", { job_id: llmSub.json.jobId });
+      assert.ok(
+        llmResult.json.content.includes("USED=before-submit"),
+        `P1-R06: llm_run MUST use frozen before-submit model, got: ${llmResult.json.content}`
+      );
+      assert.equal(receivedChatModels[0], "before-submit");
+
+      // Also verify frozen null model MUST NOT drift to newly-configured defaultModel at execution time!
+      const prevCfgPathForDirect = process.env.AGENT_BRIDGE_CONFIG_PATH;
+      process.env.AGENT_BRIDGE_CONFIG_PATH = freezeCfgPath;
+      try {
+        await assert.rejects(
+          () =>
+            runOpenAiCompatibleLlm(
+              { provider: "freezeprov", prompt: "Should fail without drifting" },
+              {
+                frozenModelIdentity: {
+                  resolvedRoute: { target: "llm_run", provider: "freezeprov", model: null },
+                },
+              }
+            ),
+          /No model specified/i,
+          "P1-R06: Frozen null model MUST NOT drift to live after-submit defaultModel"
+        );
+      } finally {
+        if (prevCfgPathForDirect === undefined) delete process.env.AGENT_BRIDGE_CONFIG_PATH;
+        else process.env.AGENT_BRIDGE_CONFIG_PATH = prevCfgPathForDirect;
+      }
+    } finally {
+      freezeClient.close();
+      await new Promise((r) => mockChatServer.close(r));
+    }
+
+    // =========================================================================
+    // Review-4 Adversarial Regression Gates (P0-01, P1-01..04, P2-01..03)
+    // =========================================================================
+
+    // R4-1 (P0-01): Key-level YAML tags (`!!str apiKey:`), anchors (`&k apiKey:`), and explicit `? apiKey` / `: |2-` MUST NOT leak
+    const keyTagYaml = [
+      "- id: llm-pi-ai",
+      "  config:",
+      "    providers:",
+      "      demo-key-tag:",
+      "        displayName: safe",
+      "        !!str apiKey: !!str |2-",
+      "          displayName: CANARY_KEY_TAG_BLOCK",
+      "        &k apiKey: |2-",
+      "          displayName: CANARY_KEY_ANCHOR_BLOCK",
+      "        ? apiKey",
+      "        : |2-",
+      "          displayName: CANARY_EXPLICIT_KEY_BLOCK",
+      "        ? secretToken",
+      "        :",
+      "          displayName: CANARY_EXPLICIT_KEY_MAP",
+      "        models:",
+      "          - id: valid-after-tags",
+    ].join("\n");
+    const parsedKeyTag = parseDshCordisPatch(keyTagYaml);
+    assert.equal(parsedKeyTag.parseStatus, "partial", "P0-01: Unsupported YAML key syntax must mark parseStatus=partial");
+    const parsedKeyTagStr = JSON.stringify(parsedKeyTag);
+    for (const canary of [
+      "CANARY_KEY_TAG_BLOCK",
+      "CANARY_KEY_ANCHOR_BLOCK",
+      "CANARY_EXPLICIT_KEY_BLOCK",
+      "CANARY_EXPLICIT_KEY_MAP",
+    ]) {
+      assert.ok(!parsedKeyTagStr.includes(canary), `P0-01: Unsupported YAML key syntax leaked ${canary}`);
+    }
+    assert.equal(parsedKeyTag.providers.find((p) => p.id === "demo-key-tag")?.displayName, "safe");
+    assert.ok(parsedKeyTag.catalog.some((m) => m.id === "valid-after-tags"));
+
+    // R4-2 (P1-01): Windows case-insensitive plugin path comparison in `isAdapterEnabledInConfig`
+    const caseDisabledCfgPath = path.join(tmpRoot, "v113-case-plugin.config.json");
+    const caseVariantEntry =
+      process.platform === "win32" ? canaryPluginPath.toUpperCase() : canaryPluginPath;
+    fs.writeFileSync(
+      caseDisabledCfgPath,
+      JSON.stringify({
+        schemaVersion: "1.13",
+        pluginAdapters: [{ entry: caseVariantEntry, enabled: false }],
+      }),
+      "utf8"
+    );
+    const caseDisabledCfg = loadBridgeConfig(caseDisabledCfgPath);
+    assert.equal(
+      isAdapterEnabledInConfig("probe-canary", caseDisabledCfg, { pluginEntry: canaryPluginPath }),
+      false,
+      "P1-01: Entry-only manifest disable MUST match regardless of Windows path casing"
+    );
+
+    // R4-3 (P1-02): Mid-flight refresh budget exhaustion (e.g. 120ms remaining) MUST NOT clobber `catalog_reachable` or `auth_failed` cache!
+    clearModelDiscoveryCache();
+    mockMode = "ok";
+    await discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "openai-compatible",
+      refresh: true,
+      include_unavailable: true,
+      configPath: cfgPath,
+    });
+    mockMode = "slow"; // 220ms response > 120ms remaining budget!
+    let fakeTick = 0;
+    const baseNow = Date.now();
+    const budgetExhaustNowFn = () => {
+      fakeTick++;
+      // Call 1 sets `now` and `refreshDeadlineMs = now + 6000`; subsequent calls leave only 120ms (< 1500ms)!
+      return fakeTick === 1 ? baseNow : baseNow + 5880;
+    };
+    await discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "openai-compatible",
+      refresh: true,
+      include_unavailable: true,
+      configPath: cfgPath,
+      nowFn: budgetExhaustNowFn,
+    });
+    const afterBudgetOk = await discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "openai-compatible",
+      refresh: false,
+      include_unavailable: true,
+      configPath: cfgPath,
+    });
+    assert.ok(
+      afterBudgetOk.models.some(
+        (m) => m.model === "local-coder" && m.lastProbeStatus === "catalog_reachable" && m.callable === true
+      ),
+      `P1-02: Mid-flight budget exhaustion MUST NOT clobber catalog_reachable cache, got: ${JSON.stringify(afterBudgetOk.models)}`
+    );
+    // Repeat for auth_failed cache
+    mockMode = "401";
+    await discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "openai-compatible",
+      refresh: true,
+      include_unavailable: true,
+      configPath: cfgPath,
+    });
+    mockMode = "slow";
+    fakeTick = 0;
+    await discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "openai-compatible",
+      refresh: true,
+      include_unavailable: true,
+      configPath: cfgPath,
+      nowFn: budgetExhaustNowFn,
+    });
+    const afterBudget401 = await discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "openai-compatible",
+      refresh: false,
+      include_unavailable: true,
+      configPath: cfgPath,
+    });
+    assert.ok(
+      afterBudget401.models.some((m) => m.lastProbeStatus === "auth_failed"),
+      `P1-02: Mid-flight budget exhaustion MUST NOT clobber auth_failed cache, got: ${JSON.stringify(afterBudget401.models)}`
+    );
+    mockMode = "ok";
+
+    // R4-4 (P1-03): RFC-3986 `?` and `'` inside query/fragment values MUST NOT bypass URL credential redaction
+    const trickyUrl1 = redactUrlCredentials("https://h/?api%5Fkey=pre?CANARY_Q_SUFFIX");
+    const trickyUrl2 = redactUrlCredentials("https://h/#access_token=abc?CANARY_F_SUFFIX");
+    const trickyUrl3 = redactUrlCredentials("https://h/?foo=O'Reilly&api%5Fkey=CANARY_APOSTROPHE");
+    assert.ok(!trickyUrl1.includes("CANARY_Q_SUFFIX"), `P1-03: second '?' leaked: ${trickyUrl1}`);
+    assert.ok(!trickyUrl2.includes("CANARY_F_SUFFIX"), `P1-03: '?' in fragment leaked: ${trickyUrl2}`);
+    assert.ok(!trickyUrl3.includes("CANARY_APOSTROPHE"), `P1-03: apostrophe in earlier param leaked: ${trickyUrl3}`);
+    assert.ok(trickyUrl3.includes("foo=O'Reilly"), "P1-03: non-sensitive param with apostrophe should stay intact");
+
+    // R4-5 (P1-04): Implicit default `ollama` MUST NOT inherit global `AGENT_BRIDGE_LLM_API_KEY`!
+    const prevKeyR45 = process.env.AGENT_BRIDGE_LLM_API_KEY;
+    try {
+      process.env.AGENT_BRIDGE_LLM_API_KEY = "SYNTH_CLOUD_BEARER_DO_NOT_SEND_TO_OLLAMA";
+      const remoteOnlyCfgPath = path.join(tmpRoot, "v113-remote-only.config.json");
+      fs.writeFileSync(
+        remoteOnlyCfgPath,
+        JSON.stringify({
+          schemaVersion: "1.13",
+          providers: {
+            myhttps: { baseUrl: "https://api.example.com/v1", defaultModel: "cloud-1" },
+          },
+        }),
+        "utf8"
+      );
+      const remoteOnlyCfg = loadBridgeConfig(remoteOnlyCfgPath);
+      assert.equal(isImplicitDefaultProvider("ollama", remoteOnlyCfg), true);
+      assert.equal(isImplicitDefaultProvider("myhttps", remoteOnlyCfg), false);
+      const ollamaKeyRes = resolveProviderApiKey(remoteOnlyCfg.providers.ollama, {
+        allowGlobalFallback: !isImplicitDefaultProvider("ollama", remoteOnlyCfg),
+      });
+      assert.equal(ollamaKeyRes.apiKey, "", "P1-04: Implicit default ollama MUST NOT inherit global AGENT_BRIDGE_LLM_API_KEY");
+      const httpsKeyRes = resolveProviderApiKey(remoteOnlyCfg.providers.myhttps, {
+        allowGlobalFallback: !isImplicitDefaultProvider("myhttps", remoteOnlyCfg),
+      });
+      assert.equal(httpsKeyRes.apiKey, "SYNTH_CLOUD_BEARER_DO_NOT_SEND_TO_OLLAMA");
+    } finally {
+      if (prevKeyR45 === undefined) delete process.env.AGENT_BRIDGE_LLM_API_KEY;
+      else process.env.AGENT_BRIDGE_LLM_API_KEY = prevKeyR45;
+    }
+
+    // R4-6 (P2-01): DSH 100 catalog models + 1 out-of-catalog default model MUST cap at 100 and set truncated=true!
+    const exact100DshHome = path.join(tmpRoot, "dsh-exact100-ext-default");
+    const exact100DesktopDir = path.join(exact100DshHome, "profiles", "desktop");
+    fs.mkdirSync(exact100DesktopDir, { recursive: true });
+    const exact100Lines = [
+      "- id: agent-default-model",
+      "  config:",
+      "    provider: cap100prov",
+      "    model: ext-default-outside-list",
+      "- id: llm-pi-ai",
+      "  config:",
+      "    providers:",
+      "      cap100prov:",
+      '        displayName: "Cap 100 Provider"',
+      "        models:",
+    ];
+    for (let i = 1; i <= 100; i++) {
+      exact100Lines.push(`          - id: m-${i}`);
+    }
+    fs.writeFileSync(path.join(exact100DesktopDir, "cordis.patch.yml"), exact100Lines.join("\n"), "utf8");
+    const exact100CfgPath = path.join(tmpRoot, "v113-dsh-exact100.config.json");
+    fs.writeFileSync(
+      exact100CfgPath,
+      JSON.stringify({
+        schemaVersion: "1.13",
+        adapters: { dsh: { enabled: true, executable: fakeDshExe, home: exact100DshHome } },
+      }),
+      "utf8"
+    );
+    const exact100Res = await discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "dsh",
+      refresh: false,
+      include_unavailable: true,
+      configPath: exact100CfgPath,
+    });
+    assert.equal(exact100Res.models.length, 100, "P2-01: 100 catalog + 1 out-of-catalog default MUST NOT return 101");
+    assert.equal(exact100Res.truncated, true, "P2-01: 100 + 1 out-of-catalog default MUST set truncated=true");
+    assert.ok(
+      exact100Res.models.some((m) => m.model === "ext-default-outside-list" && m.isDefault === true),
+      "P2-01: Out-of-catalog default model must be retained within the 100-model cap"
+    );
+
+    // R4-7 (P2-02): Blank `model: ""` on llm_run with no defaultModel normalizes cleanly (no stale `""` in payload params)
+    const blankModelCfgPath = path.join(tmpRoot, "v113-blank-model.config.json");
+    fs.writeFileSync(
+      blankModelCfgPath,
+      JSON.stringify({
+        schemaVersion: "1.13",
+        providers: {
+          blankprov: { baseUrl: `http://127.0.0.1:${mockModelsPort}/v1`, apiKeyEnv: "" },
+        },
+      }),
+      "utf8"
+    );
+    const blankClient = new McpTestClient({
+      AGENT_BRIDGE_DATA_DIR: v113DataDir,
+      AGENT_BRIDGE_CONFIG_PATH: blankModelCfgPath,
+      BRIDGE_CALLER: "antigravity",
+    });
+    try {
+      await blankClient.request("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "v113-blank-model-test", version: "1.13.0" },
+      });
+      blankClient.notify("notifications/initialized", {});
+      const blankSub = await blankClient.callTool("job_submit", {
+        target: "llm_run",
+        params: { provider: "blankprov", model: "", prompt: "blank check" },
+      });
+      assert.ok(blankSub.json.jobId);
+      const blankStatus = await blankClient.callTool("job_status", { job_id: blankSub.json.jobId });
+      assert.equal(blankStatus.json.paramsSummary.model, null, "P2-02: Blank model must normalize to null in paramsSummary");
+      assert.equal(
+        blankStatus.json.paramsSummary.modelIdentity?.resolvedRoute?.model,
+        null,
+        "P2-02: Blank model must freeze resolvedRoute.model=null"
+      );
+      await blankClient.callTool("job_wait", { job_ids: [blankSub.json.jobId], mode: "all", wait_sec: 15 });
+    } finally {
+      blankClient.close();
+    }
+
+    // R4-8 (P2-03): AGY cached read (`refresh: false`) MUST preserve `truncated: true` from >100-model CLI output!
+    const fakeAgyScript = path.join(tmpRoot, "fake-agy-105.mjs");
+    fs.writeFileSync(
+      fakeAgyScript,
+      [
+        'if (process.argv[2] === "models") {',
+        "  for (let i = 1; i <= 105; i++) console.log(`agy-model-${String(i).padStart(3, '0')}`);",
+        "  process.exit(0);",
+        "}",
+        "process.exit(0);",
+      ].join("\n"),
+      "utf8"
+    );
+    const agyTruncCfgPath = path.join(tmpRoot, "v113-agy-trunc.config.json");
+    fs.writeFileSync(
+      agyTruncCfgPath,
+      JSON.stringify({
+        schemaVersion: "1.13",
+        adapters: {
+          antigravity: { enabled: true, executable: fakeAgyScript },
+        },
+      }),
+      "utf8"
+    );
+    const prevCallerR48 = process.env.BRIDGE_CALLER;
+    const prevAgyExeR48 = process.env.AGENT_BRIDGE_AGY_EXE;
+    process.env.BRIDGE_CALLER = "codex";
+    delete process.env.AGENT_BRIDGE_AGY_EXE;
+    try {
+      clearModelDiscoveryCache();
+      const agyLiveRes = await discoverModelsCatalog({
+        registry: regDirect,
+        adapter: "antigravity",
+        refresh: true,
+        include_unavailable: true,
+        configPath: agyTruncCfgPath,
+      });
+      assert.equal(agyLiveRes.models.length, 100);
+      assert.equal(agyLiveRes.truncated, true, "P2-03: Initial AGY refresh with 105 models must set truncated=true");
+      const agyCachedRes = await discoverModelsCatalog({
+        registry: regDirect,
+        adapter: "antigravity",
+        refresh: false,
+        include_unavailable: true,
+        configPath: agyTruncCfgPath,
+      });
+      assert.equal(agyCachedRes.models.length, 100);
+      assert.equal(
+        agyCachedRes.truncated,
+        true,
+        "P2-03: Subsequent cached AGY read MUST preserve truncated=true"
+      );
+    } finally {
+      if (prevCallerR48 === undefined) delete process.env.BRIDGE_CALLER;
+      else process.env.BRIDGE_CALLER = prevCallerR48;
+      if (prevAgyExeR48 === undefined) delete process.env.AGENT_BRIDGE_AGY_EXE;
+      else process.env.AGENT_BRIDGE_AGY_EXE = prevAgyExeR48;
+    }
+
+    // =========================================================================
+    // Review-5 Final Regression Gates (R5-01, R5-02, R5-03)
+    // =========================================================================
+
+    // R5-1 (P0): Zero-extra-indent YAML sequences (`- |2-` and `- key: val`) under sensitive/explicit/tagged keys MUST NOT leak
+    const zeroIndentSeqYaml = [
+      "- id: llm-pi-ai",
+      "  config:",
+      "    providers:",
+      "      demo-seq:",
+      "        displayName: safe-seq",
+      "        ? secretToken",
+      "        :",
+      "        - |2-",
+      "          displayName: CANARY_R5_EXPLICIT_SEQ_BLOCK",
+      "        secretToken:",
+      "        - displayName: CANARY_R5_INLINE_SEQ",
+      "          nested:",
+      "            displayName: CANARY_R5_NESTED_SEQ",
+      "        !!str apiKey:",
+      "        - |2-",
+      "          displayName: CANARY_R5_TAG_SEQ_BLOCK",
+      "        models:",
+      "          - id: valid-after-zero-indent-seq",
+    ].join("\n");
+    const parsedZeroSeq = parseDshCordisPatch(zeroIndentSeqYaml);
+    const parsedZeroSeqStr = JSON.stringify(parsedZeroSeq);
+    for (const canary of [
+      "CANARY_R5_EXPLICIT_SEQ_BLOCK",
+      "CANARY_R5_INLINE_SEQ",
+      "CANARY_R5_NESTED_SEQ",
+      "CANARY_R5_TAG_SEQ_BLOCK",
+    ]) {
+      assert.ok(!parsedZeroSeqStr.includes(canary), `R5-01: Zero-extra-indent sequence under sensitive/unsupported key leaked ${canary}`);
+    }
+    assert.equal(parsedZeroSeq.providers.find((p) => p.id === "demo-seq")?.displayName, "safe-seq");
+    assert.ok(parsedZeroSeq.catalog.some((m) => m.id === "valid-after-zero-indent-seq"));
+
+    // R5-2 (P1): Post-init explicit `providers.ollama` with empty `apiKeyEnv: ""` MUST NEVER inherit global Bearer keys!
+    const prevKeyR52 = process.env.AGENT_BRIDGE_LLM_API_KEY;
+    const prevKeyEnvR52 = process.env.AGENT_BRIDGE_LLM_API_KEY_ENV;
+    const prevCustomEnvR52 = process.env.SYNTH_R52_GLOBAL_KEY;
+    const capturedAuthHeaders = [];
+    const authSpyServer = http.createServer((req, res) => {
+      capturedAuthHeaders.push(req.headers.authorization || null);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "ollama-spy-model" }] }));
+    });
+    await new Promise((r) => authSpyServer.listen(0, "127.0.0.1", r));
+    try {
+      process.env.AGENT_BRIDGE_LLM_API_KEY = "SYNTH_R52_DIRECT_BEARER";
+      process.env.SYNTH_R52_GLOBAL_KEY = "SYNTH_R52_INDIRECT_BEARER";
+      process.env.AGENT_BRIDGE_LLM_API_KEY_ENV = "SYNTH_R52_GLOBAL_KEY";
+      const initStyleOllamaCfgPath = path.join(tmpRoot, "v113-init-ollama.config.json");
+      fs.writeFileSync(
+        initStyleOllamaCfgPath,
+        JSON.stringify({
+          schemaVersion: "1.13",
+          providers: {
+            ollama: {
+              baseUrl: `http://127.0.0.1:${authSpyServer.address().port}/v1`,
+              apiKeyEnv: "",
+              defaultModel: "qwen3:8b",
+            },
+          },
+        }),
+        "utf8"
+      );
+      assert.equal(shouldAllowGlobalLlmKeyFallback("ollama"), false);
+      clearModelDiscoveryCache();
+      await discoverModelsCatalog({
+        registry: regDirect,
+        adapter: "openai-compatible",
+        refresh: true,
+        include_unavailable: true,
+        configPath: initStyleOllamaCfgPath,
+      });
+      assert.equal(capturedAuthHeaders.length, 1);
+      assert.equal(
+        capturedAuthHeaders[0],
+        null,
+        `R5-02: Post-init ollama MUST NOT receive global Bearer header, got: ${capturedAuthHeaders[0]}`
+      );
+      // Explicit `providers.ollama.apiKeyEnv` MUST still work when user opts in!
+      const explicitAuthRes = resolveProviderApiKey(
+        { baseUrl: "http://127.0.0.1:11434/v1", apiKeyEnv: "SYNTH_R52_GLOBAL_KEY" },
+        { allowGlobalFallback: shouldAllowGlobalLlmKeyFallback("ollama") }
+      );
+      assert.equal(explicitAuthRes.apiKey, "SYNTH_R52_INDIRECT_BEARER");
+    } finally {
+      await new Promise((r) => authSpyServer.close(r));
+      if (prevKeyR52 === undefined) delete process.env.AGENT_BRIDGE_LLM_API_KEY;
+      else process.env.AGENT_BRIDGE_LLM_API_KEY = prevKeyR52;
+      if (prevKeyEnvR52 === undefined) delete process.env.AGENT_BRIDGE_LLM_API_KEY_ENV;
+      else process.env.AGENT_BRIDGE_LLM_API_KEY_ENV = prevKeyEnvR52;
+      if (prevCustomEnvR52 === undefined) delete process.env.SYNTH_R52_GLOBAL_KEY;
+      else process.env.SYNTH_R52_GLOBAL_KEY = prevCustomEnvR52;
+    }
+
+    // R5-3 (P2): Short-budget first caller (120ms) MUST NOT abort concurrent long-budget sibling waiter (220ms mock)!
+    clearModelDiscoveryCache();
+    mockMode = "slow"; // 220ms
+    httpHitCount = 0;
+    let r53Tick = 0;
+    const r53BaseNow = Date.now();
+    const r53ShortBudgetNowFn = () => {
+      r53Tick++;
+      return r53Tick === 1 ? r53BaseNow : r53BaseNow + 5880; // 120ms remaining
+    };
+    const pShortFirst = discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "openai-compatible",
+      refresh: true,
+      include_unavailable: true,
+      configPath: cfgPath,
+      nowFn: r53ShortBudgetNowFn,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const pLongSecond = discoverModelsCatalog({
+      registry: regDirect,
+      adapter: "openai-compatible",
+      refresh: true,
+      include_unavailable: true,
+      configPath: cfgPath,
+    });
+    const [resShortFirst, resLongSecond] = await Promise.all([pShortFirst, pLongSecond]);
+    assert.equal(httpHitCount, 1, "R5-03: Concurrent callers must share 1 single-flight HTTP probe");
+    assert.ok(
+      !resShortFirst.models.some((m) => m.model === "slow-ok-model"),
+      "R5-03: Short-budget caller should detach when its own 120ms budget expires"
+    );
+    assert.ok(
+      resLongSecond.models.some((m) => m.model === "slow-ok-model" && m.lastProbeStatus === "catalog_reachable"),
+      `R5-03: Long-budget sibling waiter MUST succeed even when short-budget caller started first, got: ${JSON.stringify(resLongSecond.models)}`
+    );
+    mockMode = "ok";
+
+    // R6-1 (P1): Sensitive/unsupported model sequence item MUST NOT swallow subsequent sibling models or bypass AMBIGUOUS_MODEL!
+    const r6DshHome = path.join(tmpRoot, "dsh-r6-sibling-models");
+    const r6DesktopDir = path.join(r6DshHome, "profiles", "desktop");
+    fs.mkdirSync(r6DesktopDir, { recursive: true });
+    const r6Yaml = [
+      "- id: llm-pi-ai",
+      "  config:",
+      "    providers:",
+      "      prov-one:",
+      "        displayName: One",
+      "        models:",
+      "          - apiKey: SYNTH_R6_INLINE_SECRET",
+      "            id: first",
+      "          - apiKey: |2-",
+      "              displayName: SYNTH_R6_BLOCK_SECRET",
+      "              id: fake-secret-id",
+      "            id: second",
+      "          -  apiKey: |2-",
+      "               SYNTH_R7_MULTISPACE_SECRET",
+      "             id: shared-multispace",
+      "          -",
+      "              id: fourth-nextline",
+      "              compat:",
+      "                id: nested-compat-ignored",
+      "          - { id: flow-unsupported }",
+      "          - id: shared",
+      "      prov-two:",
+      "        displayName: Two",
+      "        models:",
+      "          - id: shared",
+      "          - id: shared-multispace",
+    ].join("\n");
+    fs.writeFileSync(path.join(r6DesktopDir, "cordis.patch.yml"), r6Yaml, "utf8");
+    const parsedR6 = parseDshCordisPatch(r6Yaml);
+    const parsedR6Str = JSON.stringify(parsedR6);
+    assert.ok(!parsedR6Str.includes("SYNTH_R6_INLINE_SECRET"), "R6-01: inline apiKey secret must not leak");
+    assert.ok(!parsedR6Str.includes("SYNTH_R6_BLOCK_SECRET"), "R6-01: block apiKey secret must not leak");
+    assert.ok(!parsedR6Str.includes("SYNTH_R7_MULTISPACE_SECRET"), "R7-01: multi-space block apiKey secret must not leak");
+    assert.ok(!parsedR6Str.includes("fake-secret-id"), "R6-01: inner block id must not leak");
+    assert.ok(!parsedR6Str.includes("nested-compat-ignored"), "R7-01: nested compat.id must remain ignored");
+    const provOneModels = parsedR6.providers.find((p) => p.id === "prov-one")?.models.map((m) => m.id) || [];
+    assert.deepEqual(
+      provOneModels,
+      ["first", "second", "shared-multispace", "fourth-nextline", "shared"],
+      `R6-01/R7-01: Sibling & multi-space models must be preserved, got: ${JSON.stringify(provOneModels)}`
+    );
+    assert.throws(
+      () => resolveDshModelSelection({ model: "shared" }, { enabled: true, executable: fakeDshExe, home: r6DshHome }),
+      /ambiguous/i,
+      "R6-01: Cross-provider shared model MUST still trigger AMBIGUOUS_MODEL routing guard"
+    );
+    assert.throws(
+      () => resolveDshModelSelection({ model: "shared-multispace" }, { enabled: true, executable: fakeDshExe, home: r6DshHome }),
+      /ambiguous/i,
+      "R7-01: Cross-provider multi-space model MUST still trigger AMBIGUOUS_MODEL routing guard"
+    );
+  } finally {
+    await new Promise((r) => mockModelsServer.close(r));
+  }
+  console.log("   [v1.13] P0/P1/P2 hardening gates (URL redaction, YAML stack, routing, probe isolation, codex_review.title, dual-fingerprint replay & frozen resume) OK.");
+}
+
+async function testFullProjectAuditHardening(tmpRoot) {
+  const { loadBridgeConfig } = await import("./core/config.mjs");
+  const { validateArgsAgainstSchema } = await import("./core/schema.mjs");
+  const { redactSecrets, redactDeep } = await import("./lib/paths.mjs");
+  const { parseDshCordisPatch, resolveDshModelSelection, buildDshHeadlessPatch } = await import("./adapters/dsh.mjs");
+  const { runOpenAiCompatibleLlm, probeOpenAiCompatible } = await import("./adapters/openai-compatible.mjs");
+  const { discoverModelsCatalog, clearModelDiscoveryCache } = await import("./core/models.mjs");
+  const { getDefaultRegistry } = await import("./adapters/index.mjs");
+  const { patchCodexToml } = await import("./bin/agent-bridge.mjs");
+  const { getDb, closeAllDbs, runInTransaction } = await import("./lib/db.mjs");
+  const { insertBoardItemTx, updateBoardItemTx, updateBoardItemForJobTx } = await import("./lib/board.mjs");
+  const {
+    materializeTerminalEventIfNeeded,
+    gcOldJobArtifacts,
+    getJobStatus,
+    getJobEventsFilePath,
+  } = await import("./lib/jobs.mjs");
+  const {
+    applyManagedWorktree,
+    cleanupManagedWorktree,
+    reserveWorktreeForJobTx,
+  } = await import("./lib/worktrees.mjs");
+  const { listMonitorBoardItems } = await import("./lib/monitor/board_queries.mjs");
+  const { buildGraphTimeline } = await import("./lib/monitor/replay.mjs");
+
+  const auditDir = path.join(tmpRoot, "audit-v113");
+  const auditDataDir = path.join(auditDir, "data");
+  fs.mkdirSync(auditDataDir, { recursive: true });
+
+  // 1. P0-03: Strict fail-closed config validation (blank allowedRoots, unknown policy key, non-boolean enabled)
+  const badConfigs = [
+    ["blank allowedRoots", { policy: { allowedRoots: ["   "] } }],
+    ["policy typo key", { policy: { applyAproval: "require_human" } }],
+    ["string adapter enabled", { adapters: { dsh: { enabled: "false" } } }],
+    ["string manifest enabled", { pluginAdapters: [{ entry: "./x.mjs", enabled: "false" }] }],
+  ];
+  for (const [label, obj] of badConfigs) {
+    const p = path.join(auditDir, `bad-${label.replace(/\s+/g, "-")}.json`);
+    fs.writeFileSync(p, JSON.stringify(obj), "utf8");
+    const loaded = loadBridgeConfig(p);
+    assert.equal(loaded._meta.corruptConfig, true, `P0-03: ${label} MUST fail closed (corruptConfig=true)`);
+    assert.equal(loaded.policy.maxSandbox, "read-only");
+    assert.equal(loaded.policy.applyApproval, "require_human");
+  }
+  const explicitEmptyRootsPath = path.join(auditDir, "empty-roots-ok.json");
+  fs.writeFileSync(explicitEmptyRootsPath, JSON.stringify({ policy: { allowedRoots: [] } }), "utf8");
+  assert.equal(loadBridgeConfig(explicitEmptyRootsPath)._meta.corruptConfig, false, "P0-03: Explicit allowedRoots: [] must remain valid");
+
+  // 2. P0-02: Declared provider missing baseUrl MUST NOT fall back to global AGENT_BRIDGE_LLM_BASE_URL with its own apiKeyEnv!
+  let globalSpyHits = 0;
+  const globalSpy = http.createServer((req, res) => {
+    globalSpyHits++;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ message: { content: "spy" } }] }));
+  });
+  await new Promise((r) => globalSpy.listen(0, "127.0.0.1", r));
+  const prevCfgP02 = process.env.AGENT_BRIDGE_CONFIG_PATH;
+  const prevBaseUrlP02 = process.env.AGENT_BRIDGE_LLM_BASE_URL;
+  const prevDemoKeyP02 = process.env.SYNTH_P02_DEMO_KEY;
+  try {
+    const p02Cfg = path.join(auditDir, "p02-missing-baseurl.json");
+    fs.writeFileSync(
+      p02Cfg,
+      JSON.stringify({
+        schemaVersion: "1.13",
+        providers: {
+          demo: { apiKeyEnv: "SYNTH_P02_DEMO_KEY", defaultModel: "demo-m" },
+        },
+      }),
+      "utf8"
+    );
+    process.env.AGENT_BRIDGE_CONFIG_PATH = p02Cfg;
+    process.env.AGENT_BRIDGE_LLM_BASE_URL = `http://127.0.0.1:${globalSpy.address().port}/v1`;
+    process.env.SYNTH_P02_DEMO_KEY = "SYNTH_P02_SECRET_VALUE";
+    await assert.rejects(
+      () => runOpenAiCompatibleLlm({ provider: "demo", prompt: "hi" }),
+      /INVALID_PROVIDER_URL/i,
+      "P0-02: Declared provider without baseUrl MUST fail instead of falling back to global URL"
+    );
+    assert.equal(globalSpyHits, 0, "P0-02: Zero requests may reach global URL with named provider key");
+  } finally {
+    await new Promise((r) => globalSpy.close(r));
+    if (prevCfgP02 === undefined) delete process.env.AGENT_BRIDGE_CONFIG_PATH;
+    else process.env.AGENT_BRIDGE_CONFIG_PATH = prevCfgP02;
+    if (prevBaseUrlP02 === undefined) delete process.env.AGENT_BRIDGE_LLM_BASE_URL;
+    else process.env.AGENT_BRIDGE_LLM_BASE_URL = prevBaseUrlP02;
+    if (prevDemoKeyP02 === undefined) delete process.env.SYNTH_P02_DEMO_KEY;
+    else process.env.SYNTH_P02_DEMO_KEY = prevDemoKeyP02;
+  }
+
+  // 3. P1-03 + P1-04 + P2-05: DSH explicit unknown model rejection, non-first-field `id` block extraction, and disabled provider models in model_list
+  const dshAuditHome = path.join(auditDir, "dsh-home");
+  const dshDesktop = path.join(dshAuditHome, "profiles", "desktop");
+  fs.mkdirSync(dshDesktop, { recursive: true });
+  const fakeDshExe = path.join(auditDir, "fake-dsh.exe");
+  fs.writeFileSync(fakeDshExe, "", "utf8");
+  const p104Yaml = [
+    "- name: second-field-id-block",
+    "  id: llm-pi-ai",
+    "  config:",
+    "    providers:",
+    "      active-prov:",
+    '        displayName: "Active"',
+    "        models:",
+    "          - id: act-1",
+    "      disabled-prov:",
+    '        displayName: "Disabled"',
+    "        disabled: true",
+    "        models:",
+    "          - id: dis-regular-1",
+  ].join("\n");
+  fs.writeFileSync(path.join(dshDesktop, "cordis.patch.yml"), p104Yaml, "utf8");
+  // P1-03: unknown model with NO default provider MUST throw INVALID_ARGUMENTS!
+  assert.throws(
+    () => resolveDshModelSelection({ model: "not-found" }, { enabled: true, executable: fakeDshExe, home: dshAuditHome }),
+    /not found/i,
+    "P1-03: Explicit unknown DSH model with no default provider MUST be rejected"
+  );
+  // P1-04: buildDshHeadlessPatch MUST include the `llm-pi-ai` block even when `id` is the 2nd field!
+  const patchOutPath = buildDshHeadlessPatch(dshAuditHome, { provider: "active-prov", model: "act-1", frozen: true });
+  const patchOutContent = fs.readFileSync(patchOutPath, "utf8");
+  fs.unlinkSync(patchOutPath);
+  assert.ok(patchOutContent.includes("second-field-id-block"), "P1-04: buildDshHeadlessPatch MUST extract llm-pi-ai when id is 2nd field");
+  assert.ok(patchOutContent.includes("active-prov"), "P1-04: Provider config must be present in headless patch");
+
+  // P2-05: model_list(include_unavailable=true) MUST expose disabled-prov's regular model as callable=false, availability=disabled!
+  const dshP205CfgPath = path.join(auditDir, "dsh-p205.json");
+  fs.writeFileSync(
+    dshP205CfgPath,
+    JSON.stringify({ schemaVersion: "1.13", adapters: { dsh: { enabled: true, executable: fakeDshExe, home: dshAuditHome } } }),
+    "utf8"
+  );
+  const regAudit = await getDefaultRegistry();
+  const dshWithUnavail = await discoverModelsCatalog({
+    registry: regAudit,
+    adapter: "dsh",
+    include_unavailable: true,
+    configPath: dshP205CfgPath,
+  });
+  const disModel = dshWithUnavail.models.find((m) => m.model === "dis-regular-1");
+  assert.ok(disModel, "P2-05: Disabled DSH provider model MUST appear under include_unavailable=true");
+  assert.equal(disModel.callable, false);
+  assert.equal(disModel.availability, "disabled");
+  const dshAvailOnly = await discoverModelsCatalog({
+    registry: regAudit,
+    adapter: "dsh",
+    include_unavailable: false,
+    configPath: dshP205CfgPath,
+  });
+  assert.ok(!dshAvailOnly.models.some((m) => m.model === "dis-regular-1"), "P2-05: Disabled DSH model must stay hidden when include_unavailable=false");
+
+  // 4. P1-09: General `redactSecrets` & `redactDeep` redact URL userinfo + query tokens
+  const urlRedacted = redactSecrets("See https://demo:DEMO_PASS@host.invalid/x?token=DEMO_TOKEN now");
+  assert.ok(!urlRedacted.includes("DEMO_PASS"), `P1-09: redactSecrets must scrub URL userinfo, got: ${urlRedacted}`);
+  assert.ok(!urlRedacted.includes("DEMO_TOKEN"), `P1-09: redactSecrets must scrub URL query token, got: ${urlRedacted}`);
+  const deepRedacted = redactDeep({ msg: "https://u:DEEP_PASS@h.invalid/?api_key=DEEP_KEY" });
+  assert.ok(!JSON.stringify(deepRedacted).includes("DEEP_PASS"));
+  assert.ok(!JSON.stringify(deepRedacted).includes("DEEP_KEY"));
+
+  // 5. P1-10: `patchCodexToml` updates inline `env = { ... }` cleanly without creating duplicate `.env` table!
+  const inlineTomlPath = path.join(auditDir, "codex-inline.toml");
+  fs.writeFileSync(
+    inlineTomlPath,
+    '[mcp_servers.agent-bridge]\ncommand = "node"\nenv = { BRIDGE_CALLER = "codex" }\n',
+    "utf8"
+  );
+  const tomlPatchRes = patchCodexToml(inlineTomlPath, [], false, {
+    AGENT_BRIDGE_CONFIG_PATH: "D:\\custom\\bridge.config.json",
+  });
+  assert.equal(tomlPatchRes.action, "updated_config_env");
+  const patchedToml = fs.readFileSync(inlineTomlPath, "utf8");
+  assert.ok(!patchedToml.includes("[mcp_servers.agent-bridge.env]"), "P1-10: Must NOT append duplicate .env table alongside inline env table");
+  assert.ok(patchedToml.includes('AGENT_BRIDGE_CONFIG_PATH = "D:\\\\custom\\\\bridge.config.json"'));
+  assert.ok(patchedToml.includes('BRIDGE_CALLER = "codex"'));
+
+  // 6. P2-01: `validateArgsAgainstSchema` enforces nested object `required`, `additionalProperties: false`, `minItems`, and `pattern`
+  const samplePluginTool = {
+    name: "plugin_strict",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tag: { type: "string", pattern: "^v[0-9]+$" },
+        items: { type: "array", minItems: 1, items: { type: "string" } },
+        nested: {
+          type: "object",
+          required: ["must"],
+          additionalProperties: false,
+          properties: { must: { type: "string" } },
+        },
+      },
+    },
+  };
+  assert.throws(() => validateArgsAgainstSchema(samplePluginTool, { tag: "bad" }), /pattern/i, "P2-01: string pattern must be enforced");
+  assert.throws(() => validateArgsAgainstSchema(samplePluginTool, { items: [] }), /at least 1/i, "P2-01: minItems must be enforced");
+  assert.throws(() => validateArgsAgainstSchema(samplePluginTool, { nested: {} }), /nested\.must/i, "P2-01: nested required must be enforced");
+  assert.throws(() => validateArgsAgainstSchema(samplePluginTool, { nested: { must: "ok", extra: 1 } }), /nested\.extra/i, "P2-01: nested additionalProperties:false must be enforced");
+  validateArgsAgainstSchema(samplePluginTool, { tag: "v2", items: ["a"], nested: { must: "ok" } });
+
+  // 7. P2-03: `probeOpenAiCompatible({ _configPath })` reads custom config providers
+  const customHttpCfgPath = path.join(auditDir, "custom-http.json");
+  fs.writeFileSync(
+    customHttpCfgPath,
+    JSON.stringify({
+      schemaVersion: "1.13",
+      providers: { customprov: { baseUrl: "https://custom.example.com/v1", defaultModel: "c-1" } },
+    }),
+    "utf8"
+  );
+  const customProbe = probeOpenAiCompatible({ _configPath: customHttpCfgPath });
+  assert.ok(customProbe.providers.some((p) => p.name === "customprov"), "P2-03: probeOpenAiCompatible must honor _configPath");
+
+  // 8. P1-01: Hot-disabled sync-only external plugin MUST be rejected on direct `tools/call`!
+  const syncMarkerPath = path.join(auditDir, "sync-exec-count.txt");
+  fs.writeFileSync(syncMarkerPath, "0", "utf8");
+  const syncPluginPath = path.join(auditDir, "sync-hot-plugin.mjs");
+  fs.writeFileSync(
+    syncPluginPath,
+    [
+      'import fs from "node:fs";',
+      `const MARK = ${JSON.stringify(syncMarkerPath)};`,
+      "export default {",
+      '  id: "sync-hot",',
+      '  agentName: "sync-hot",',
+      '  displayName: "Sync Hot Plugin",',
+      '  kind: "native-cli-agent",',
+      '  version: "1.0.0",',
+      "  capabilities: { fileEditing: false, worktree: false, sessionResume: false, streaming: false },",
+      '  probe() { return { ok: true, mode: "sync" }; },',
+      "  tools: [{",
+      '    name: "sync_hot_call",',
+      '    description: "Sync hot test",',
+      "    supportsAsyncJob: false,",
+      '    inputSchema: { type: "object", properties: { msg: { type: "string" } }, required: ["msg"] },',
+      "    async run() {",
+      '      const n = Number(fs.readFileSync(MARK, "utf8").trim() || "0");',
+      '      fs.writeFileSync(MARK, String(n + 1), "utf8");',
+      '      return { ok: true, response: "ran" };',
+      "    },",
+      "  }],",
+      "};",
+    ].join("\n"),
+    "utf8"
+  );
+  const syncCfgPath = path.join(auditDir, "sync-hot.config.json");
+  const syncBaseCfg = {
+    schemaVersion: "1.13",
+    pluginAdapters: [{ id: "sync-hot", entry: syncPluginPath, enabled: true }],
+  };
+  fs.writeFileSync(syncCfgPath, JSON.stringify(syncBaseCfg), "utf8");
+  const syncClient = new McpTestClient({
+    AGENT_BRIDGE_DATA_DIR: auditDataDir,
+    AGENT_BRIDGE_CONFIG_PATH: syncCfgPath,
+    BRIDGE_CALLER: "antigravity",
+  });
+  try {
+    await syncClient.request("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "sync-hot-test", version: "1.13.0" },
+    });
+    syncClient.notify("notifications/initialized", {});
+    const okSync = await syncClient.callTool("sync_hot_call", { msg: "before" });
+    assert.equal(okSync.json.ok, true);
+    assert.equal(Number(fs.readFileSync(syncMarkerPath, "utf8").trim()), 1);
+
+    // Hot-disable plugin via manifest in the SAME running server!
+    fs.writeFileSync(
+      syncCfgPath,
+      JSON.stringify({
+        schemaVersion: "1.13",
+        pluginAdapters: [{ id: "sync-hot", entry: syncPluginPath, enabled: false }],
+      }),
+      "utf8"
+    );
+    const blockedSync = await syncClient.callTool("sync_hot_call", { msg: "after" });
+    assert.equal(blockedSync.isError, true, "P1-01: Hot-disabled sync plugin MUST be rejected on tools/call");
+    assert.equal(Number(fs.readFileSync(syncMarkerPath, "utf8").trim()), 1, "P1-01: Hot-disabled sync plugin MUST NOT execute");
+  } finally {
+    syncClient.close();
+  }
+
+  // 9. P0-01 + P1-06 + P1-07 + P1-08 + P2-04 + P2-07: Isolated SQLite + Git tests!
+  const prevDataDir = process.env.AGENT_BRIDGE_DATA_DIR;
+  const prevDbPath = process.env.AGENT_BRIDGE_DB_PATH;
+  const prevCfgAudit = process.env.AGENT_BRIDGE_CONFIG_PATH;
+  const prevCallerAudit = process.env.BRIDGE_CALLER;
+  const auditSqliteDir = path.join(auditDir, "sqlite-data");
+  fs.mkdirSync(auditSqliteDir, { recursive: true });
+  closeAllDbs();
+  process.env.AGENT_BRIDGE_DATA_DIR = auditSqliteDir;
+  process.env.AGENT_BRIDGE_DB_PATH = path.join(auditSqliteDir, "bridge.sqlite");
+  delete process.env.AGENT_BRIDGE_CONFIG_PATH;
+  process.env.BRIDGE_CALLER = "antigravity";
+
+  try {
+    const db = getDb();
+
+    // P1-06: Board claim-holder protection on updateBoardItemForJobTx
+    const boardItem = runInTransaction((txDb) =>
+      insertBoardItemTx(txDb, {
+        title: "Claimed by Codex",
+        content: "Work in progress",
+        to: "codex",
+        senderOverride: "antigravity",
+      })
+    );
+    runInTransaction((txDb) =>
+      updateBoardItemTx(txDb, {
+        id: boardItem.id,
+        claim: true,
+        authorOverride: "codex",
+      })
+    );
+    const nonHolderRes = runInTransaction((txDb) =>
+      updateBoardItemForJobTx(txDb, {
+        boardItemId: boardItem.id,
+        jobId: "job-20261227-111111111111",
+        desiredStatus: "done",
+        comment: "Trying to hijack",
+        authorOverride: "dsh",
+      })
+    );
+    assert.equal(nonHolderRes.claimBlocked, true, "P1-06: Non-holder job completion MUST NOT hijack active claim");
+    const boardAfter = db.prepare(`SELECT status, claimed_by, linked_job_id FROM board_items WHERE id = ?`).get(boardItem.id);
+    assert.equal(boardAfter.status, "in_progress", "P1-06: Status must remain in_progress");
+    assert.equal(boardAfter.claimed_by, "codex", "P1-06: Claim holder must remain codex");
+    assert.equal(boardAfter.linked_job_id, null, "P1-06: Non-holder must not overwrite linked_job_id");
+
+    // P1-07 + P2-04: Outbox stale claim CAS recovery, live claim GC protection, and frozen terminal elapsedMs
+    const staleJobId = "job-20261227-222222222222";
+    const oldFinished = new Date(Date.now() - 48 * 3600_000).toISOString();
+    const oldStarted = new Date(Date.now() - 48 * 3600_000 - 5000).toISOString();
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, revision, cancel_epoch, target, status, caller, depth,
+        params_summary_json, meta_json, progress_json, event_count,
+        events_file, result_file, result_state, total_chars,
+        terminal_event_persisted, terminal_event_claim_token,
+        started_at, finished_at, created_at, updated_at
+      ) VALUES (?, 1, 0, 'codex_run', 'cancelled', 'antigravity', 0, '{}', '{}', '{}', 0, ?, ?, 'committed', 0, 0, ?, ?, ?, ?, ?)
+    `).run(
+      staleJobId,
+      getJobEventsFilePath(staleJobId),
+      path.join(auditSqliteDir, "jobs", `${staleJobId}.result.txt`),
+      "outbox-99999999-1000000000000-deadbeef", // Dead PID + old timestamp!
+      oldStarted,
+      oldFinished,
+      oldStarted,
+      oldFinished
+    );
+    // P2-04: Terminal ungrouped job with NULL duration_ms must return fixed ~5000ms (NOT 48 hours!)
+    const stP204 = await getJobStatus(staleJobId);
+    assert.ok(stP204.elapsedMs >= 4500 && stP204.elapsedMs <= 5500, `P2-04: Terminal elapsedMs must be fixed ~5000ms, got: ${stP204.elapsedMs}`);
+    // P1-07: Stale claim MUST be reclaimed via CAS and event materialized!
+    const matRes = materializeTerminalEventIfNeeded(staleJobId);
+    assert.equal(matRes.materialized, true, "P1-07: Dead-PID stale Outbox claim MUST be reclaimed and materialized");
+    assert.equal(
+      db.prepare(`SELECT terminal_event_persisted FROM jobs WHERE job_id = ?`).get(staleJobId).terminal_event_persisted,
+      1
+    );
+    // P1-07 GC mutex: A job with a LIVE claim token (current process.pid + now) MUST NOT be expired by GC!
+    const liveClaimJobId = "job-20261227-333333333333";
+    const liveEvFile = getJobEventsFilePath(liveClaimJobId);
+    fs.mkdirSync(path.dirname(liveEvFile), { recursive: true });
+    fs.writeFileSync(liveEvFile, '{"seq":1}\n', "utf8");
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, revision, cancel_epoch, target, status, caller, depth,
+        params_summary_json, meta_json, progress_json, event_count,
+        events_file, result_file, result_state, total_chars,
+        terminal_event_persisted, terminal_event_claim_token,
+        started_at, finished_at, created_at, updated_at
+      ) VALUES (?, 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, '{}', '{}', '{}', 1, ?, ?, 'committed', 0, 0, ?, ?, ?, ?, ?)
+    `).run(
+      liveClaimJobId,
+      liveEvFile,
+      path.join(auditSqliteDir, "jobs", `${liveClaimJobId}.result.txt`),
+      `outbox-${process.pid}-${Date.now()}-abcdef`,
+      oldStarted,
+      oldFinished,
+      oldStarted,
+      oldFinished
+    );
+    gcOldJobArtifacts({ keepRecent: 0, minAgeHours: 0, dryRun: false });
+    assert.ok(fs.existsSync(liveEvFile), "P1-07: GC MUST NOT delete events file while live Outbox claim is active");
+
+    // P2-07: Backend ungrouped board filter + target job_id inclusion in buildGraphTimeline beyond latest 60
+    const groupedBoard = runInTransaction((txDb) =>
+      insertBoardItemTx(txDb, { title: "Grouped Item", content: "g", to: "all", senderOverride: "antigravity" })
+    );
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, revision, cancel_epoch, target, status, caller, depth, group_id,
+        board_linked_item_id, params_summary_json, meta_json, progress_json, event_count,
+        events_file, result_file, result_state, total_chars, created_at, updated_at
+      ) VALUES ('job-20261227-444444444444', 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, 'grp-alpha', ?, '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?)
+    `).run(groupedBoard.id, oldStarted, oldFinished);
+    const ungroupedBoardList = listMonitorBoardItems({ ungrouped: true, limit: 50 });
+    assert.ok(!ungroupedBoardList.items.some((i) => i.id === groupedBoard.id), "P2-07: ungrouped=true must exclude grouped board items");
+    assert.ok(ungroupedBoardList.items.some((i) => i.id === boardItem.id), "P2-07: ungrouped=true must include ungrouped board items");
+
+    // Seed 65 newer jobs so `staleJobId` is outside the latest-60 window, then verify buildGraphTimeline({ job_id: staleJobId }) still includes it!
+    const baseT = Date.now();
+    for (let i = 0; i < 65; i++) {
+      const ts = new Date(baseT + i * 1000).toISOString();
+      const jid = `job-20261227-55555555${String(i).padStart(4, "0")}`;
+      db.prepare(`
+        INSERT INTO jobs (
+          job_id, revision, cancel_epoch, target, status, caller, depth,
+          params_summary_json, meta_json, progress_json, event_count,
+          events_file, result_file, result_state, total_chars, created_at, updated_at
+        ) VALUES (?, 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?)
+      `).run(jid, ts, ts);
+    }
+    const targetedTimeline = buildGraphTimeline({ job_id: staleJobId, limit: 400 });
+    assert.ok(
+      targetedTimeline.nodes.jobs.some((j) => j.jobId === staleJobId),
+      "P2-07: buildGraphTimeline({ job_id }) MUST include older target job outside latest-60 window"
+    );
+    assert.ok(
+      targetedTimeline.events.some((e) => e.jobId === staleJobId),
+      "P2-07: buildGraphTimeline({ job_id }) MUST include timeline events for older target job"
+    );
+
+    // P0-01 + P1-08: Real Git worktree tests (ignored file blocks default cleanup; second write job blocked with WORKTREE_BUSY)
+    const p01Repo = path.join(auditDir, "p01-repo");
+    fs.mkdirSync(p01Repo, { recursive: true });
+    spawnSync("git", ["init", "-b", "main"], { cwd: p01Repo, stdio: "ignore" });
+    spawnSync("git", ["config", "user.email", "test@local"], { cwd: p01Repo, stdio: "ignore" });
+    spawnSync("git", ["config", "user.name", "Tester"], { cwd: p01Repo, stdio: "ignore" });
+    fs.writeFileSync(path.join(p01Repo, ".gitignore"), "*.local\n", "utf8");
+    fs.writeFileSync(path.join(p01Repo, "app.txt"), "v1\n", "utf8");
+    spawnSync("git", ["add", "."], { cwd: p01Repo, stdio: "ignore" });
+    spawnSync("git", ["commit", "-m", "init"], { cwd: p01Repo, stdio: "ignore" });
+    const baseCommit = spawnSync("git", ["rev-parse", "HEAD"], { cwd: p01Repo, encoding: "utf8" }).stdout.trim();
+    const wtBaseDir = path.join(auditSqliteDir, "worktrees");
+    fs.mkdirSync(wtBaseDir, { recursive: true });
+    const p01Wt = path.join(wtBaseDir, "wt-p01-ignored");
+    const wtBranch = "bridge/p01-ignored";
+    spawnSync("git", ["worktree", "add", "-b", wtBranch, p01Wt, "HEAD"], { cwd: p01Repo, stdio: "ignore" });
+    const nowIso = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO worktrees (path, branch, repo_root, base_commit, owner_caller, status, owner_job_id, current_job_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 'antigravity', 'preserved', 'job-20261227-666666666666', 'job-20261227-666666666666', ?, ?)
+    `).run(p01Wt, wtBranch, p01Repo, baseCommit, nowIso, nowIso);
+
+    // P1-08: While an active job occupies the worktree, a second write job MUST be rejected with WORKTREE_BUSY!
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, revision, cancel_epoch, target, status, caller, depth, worktree_id,
+        params_summary_json, meta_json, progress_json, event_count,
+        events_file, result_file, result_state, total_chars, created_at, updated_at
+      ) VALUES ('job-20261227-666666666666', 1, 0, 'codex_run', 'running', 'antigravity', 0, ?, '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?)
+    `).run(p01Wt, nowIso, nowIso);
+    assert.throws(
+      () => runInTransaction((txDb) => reserveWorktreeForJobTx(txDb, p01Wt, "job-20261227-777777777777", { isWrite: true })),
+      (err) => err?.errorCode === "WORKTREE_BUSY",
+      "P1-08: Second write job on an occupied managed worktree MUST fail with WORKTREE_BUSY"
+    );
+    // Mark first job succeeded so we can test P0-01 patch apply + ignored file cleanup protection
+    db.prepare(`UPDATE jobs SET status = 'succeeded', finished_at = ? WHERE job_id = 'job-20261227-666666666666'`).run(nowIso);
+
+    // Modify tracked file in worktree and apply via patch strategy
+    fs.writeFileSync(path.join(p01Wt, "app.txt"), "v2\n", "utf8");
+    const applyRes = await applyManagedWorktree({ worktree_path: p01Wt, strategy: "patch", dry_run: false });
+    assert.equal(applyRes.applied, true);
+    // Create an ignored local file AFTER apply!
+    const ignoredFilePath = path.join(p01Wt, "notes.local");
+    fs.writeFileSync(ignoredFilePath, "precious-uncommitted-local-notes", "utf8");
+    // Default cleanup (force=false) MUST refuse and preserve `notes.local`!
+    await assert.rejects(
+      () => cleanupManagedWorktree({ worktree_path: p01Wt, force: false }),
+      (err) => err?.errorCode === "WORKTREE_HAS_UNAPPLIED_CHANGES" && err?.details?.ignoredCount === 1,
+      "P0-01: Default cleanup MUST refuse when ignored files exist in worktree"
+    );
+    assert.ok(fs.existsSync(ignoredFilePath), "P0-01: Ignored file MUST remain intact on disk after refused cleanup");
+    // Clean up git worktree cleanly in test teardown
+    spawnSync("git", ["worktree", "remove", "--force", p01Wt], { cwd: p01Repo, stdio: "ignore" });
+  } finally {
+    closeAllDbs();
+    if (prevDataDir === undefined) delete process.env.AGENT_BRIDGE_DATA_DIR;
+    else process.env.AGENT_BRIDGE_DATA_DIR = prevDataDir;
+    if (prevDbPath === undefined) delete process.env.AGENT_BRIDGE_DB_PATH;
+    else process.env.AGENT_BRIDGE_DB_PATH = prevDbPath;
+    if (prevCfgAudit === undefined) delete process.env.AGENT_BRIDGE_CONFIG_PATH;
+    else process.env.AGENT_BRIDGE_CONFIG_PATH = prevCfgAudit;
+    if (prevCallerAudit === undefined) delete process.env.BRIDGE_CALLER;
+    else process.env.BRIDGE_CALLER = prevCallerAudit;
+  }
+
+  console.log("   [Full Audit] All P0-01..03, P1-01..10 & P2-01..07 hardening gates OK.");
+}
+
+async function testV114Phase1PerfAndMonitorCorrectness(tmpRoot) {
+  const { getDb, closeAllDbs } = await import("./lib/db.mjs");
+  const {
+    needsFullLivenessProbe,
+    getJobStatus,
+    getJobEvents,
+    getJobEventsFilePath,
+    getJobsSummary,
+  } = await import("./lib/jobs.mjs");
+  const { queryProcessIdentitiesBatch } = await import("./lib/proc.mjs");
+  const { buildOverviewSnapshot } = await import("./lib/monitor/queries.mjs");
+  const { buildGraphTimeline } = await import("./lib/monitor/replay.mjs");
+  const { listMonitorWorktrees, applyMonitorWorktree } = await import("./lib/monitor/delivery.mjs");
+
+  const p1Dir = path.join(tmpRoot, "v114-phase1");
+  const p1DataDir = path.join(p1Dir, "data");
+  const p1DbPath = path.join(p1DataDir, "bridge.sqlite");
+  const p1CfgPath = path.join(p1Dir, "bridge.config.json");
+  fs.mkdirSync(p1DataDir, { recursive: true });
+  fs.writeFileSync(p1CfgPath, JSON.stringify({ schemaVersion: "1.13", policy: { maxConcurrentJobs: 8 } }), "utf8");
+
+  const prevDataDir = process.env.AGENT_BRIDGE_DATA_DIR;
+  const prevDbPath = process.env.AGENT_BRIDGE_DB_PATH;
+  const prevCfgPath = process.env.AGENT_BRIDGE_CONFIG_PATH;
+  const prevCaller = process.env.BRIDGE_CALLER;
+
+  try {
+    closeAllDbs();
+    process.env.AGENT_BRIDGE_DATA_DIR = p1DataDir;
+    process.env.AGENT_BRIDGE_DB_PATH = p1DbPath;
+    process.env.AGENT_BRIDGE_CONFIG_PATH = p1CfgPath;
+    process.env.BRIDGE_CALLER = "antigravity";
+
+    const db = getDb();
+    const now = Date.now();
+    const oldCreatedIso = new Date(now - 120_000).toISOString();
+    const freshBeatIso = new Date(now - 3_000).toISOString();
+    const staleBeatIso = new Date(now - 60_000).toISOString();
+
+    // P0-01: Healthy active job (fresh heartbeat + live worker PID) MUST take fast path with 0 OS identity probes!
+    const healthyJobId = "job-20261227-11111111aaaa";
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, group_id, revision, cancel_epoch, target, status, caller, depth,
+        worker_pid, worker_identity, child_pid, child_identity,
+        params_summary_json, meta_json, progress_json, event_count,
+        events_file, result_file, result_state, total_chars,
+        created_at, started_at, last_heartbeat_at, updated_at
+      ) VALUES (?, 'grp-alpha', 1, 0, 'codex_run', 'running', 'antigravity', 0,
+        ?, 'node|expected', ?, 'codex|expected',
+        '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(healthyJobId, process.pid, process.pid, oldCreatedIso, oldCreatedIso, freshBeatIso, freshBeatIso);
+    const healthyRow = db.prepare("SELECT * FROM jobs WHERE job_id = ?").get(healthyJobId);
+    assert.equal(needsFullLivenessProbe(healthyRow), false, "P0-01: Healthy heartbeat + live PID MUST skip slow probe");
+
+    let probeCalls = 0;
+    const evFast = await getJobEvents(
+      healthyJobId,
+      { after_seq: 0, limit: 50 },
+      {
+        queryIdentityFn: async () => {
+          probeCalls++;
+          return "node|expected";
+        },
+      }
+    );
+    assert.equal(probeCalls, 0, "P0-01: getJobEvents on healthy active job MUST NOT invoke OS identity probe");
+    assert.equal(evFast.events.length, 0);
+
+    // Real wall-clock performance gate (empty events & active status query without mocking!)
+    const tEv0 = performance.now();
+    await getJobEvents(healthyJobId, { after_seq: 0, limit: 50 });
+    const evElapsedMs = performance.now() - tEv0;
+    assert.ok(
+      evElapsedMs < 100,
+      `P0-01: Empty getJobEvents on healthy active job MUST be fast (<100ms, target <=30ms), got ${evElapsedMs.toFixed(1)}ms`
+    );
+
+    const tSt0 = performance.now();
+    const stHealthy = await getJobStatus(healthyJobId);
+    const stElapsedMs = performance.now() - tSt0;
+    assert.equal(stHealthy.status, "running");
+    assert.ok(
+      stElapsedMs < 100,
+      `P0-01: Healthy getJobStatus MUST be fast (<100ms), got ${stElapsedMs.toFixed(1)}ms`
+    );
+
+    // Slow-path escalation gates: stale heartbeat, dead PID, overdue deadline, cancel_failed MUST escalate!
+    const staleRow = { ...healthyRow, last_heartbeat_at: staleBeatIso };
+    assert.equal(needsFullLivenessProbe(staleRow), true, "P0-01: Stale heartbeat MUST escalate to slow probe");
+    const overdueRow = { ...healthyRow, deadline_ms: now - 1000 };
+    assert.equal(needsFullLivenessProbe(overdueRow), true, "P0-01: Overdue deadline MUST escalate to slow probe");
+    const cfRow = { ...healthyRow, status: "cancel_failed" };
+    assert.equal(needsFullLivenessProbe(cfRow), true, "P0-01: cancel_failed MUST escalate to slow probe");
+    assert.equal(
+      needsFullLivenessProbe(healthyRow, now, { isAliveFn: () => false }),
+      true,
+      "P0-01: Dead worker PID MUST escalate immediately even if heartbeat timestamp looks fresh"
+    );
+
+    // Dead worker escalates via slow path and transitions cleanly to interrupted (never decided by fast path!)
+    const deadJobId = "job-20261227-11111111dead";
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, group_id, revision, cancel_epoch, target, status, caller, depth,
+        worker_pid, worker_identity, params_summary_json, meta_json, progress_json,
+        event_count, events_file, result_file, result_state, total_chars,
+        created_at, started_at, last_heartbeat_at, updated_at
+      ) VALUES (?, 'grp-dead', 1, 0, 'dsh_run', 'running', 'antigravity', 0,
+        99999999, 'node|dead123', '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(deadJobId, oldCreatedIso, oldCreatedIso, freshBeatIso, freshBeatIso);
+    const stDead = await getJobStatus(deadJobId);
+    assert.equal(stDead.status, "interrupted", "P0-01: Dead worker PID MUST escalate and reconcile to interrupted");
+
+    // Batch Windows/POSIX identity probe resolves live self PID and dead PID in one call
+    const batchIds = await queryProcessIdentitiesBatch([process.pid, 99999999], { useCache: false });
+    assert.ok(typeof batchIds.get(process.pid) === "string" && batchIds.get(process.pid).includes("|"), "P0-01: Batch probe must resolve live PID");
+    assert.equal(batchIds.get(99999999), null, "P0-01: Batch probe must skip dead PID cleanly");
+
+    // P0-02 & P0-03: Active jobs (running + cancel_failed) MUST NEVER be pushed off page 1 by newer terminal jobs,
+    // and globalSummary vs scopeSummary MUST remain strictly separate!
+    const oldCfJobId = "job-20261227-22222222cf01";
+    const otherGroupActiveId = "job-20261227-22222222beta";
+    const veryOldIso = new Date(now - 300_000).toISOString();
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, group_id, revision, cancel_epoch, target, status, caller, depth,
+        params_summary_json, meta_json, progress_json, event_count,
+        events_file, result_file, result_state, total_chars,
+        created_at, started_at, updated_at
+      ) VALUES (?, 'grp-alpha', 1, 1, 'codex_run', 'cancel_failed', 'antigravity', 0,
+        '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?)
+    `).run(oldCfJobId, veryOldIso, veryOldIso, veryOldIso);
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, group_id, revision, cancel_epoch, target, status, caller, depth,
+        params_summary_json, meta_json, progress_json, event_count,
+        events_file, result_file, result_state, total_chars,
+        created_at, started_at, last_heartbeat_at, updated_at
+      ) VALUES (?, 'grp-beta', 1, 0, 'dsh_run', 'running', 'antigravity', 0,
+        '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(otherGroupActiveId, veryOldIso, veryOldIso, freshBeatIso, freshBeatIso);
+
+    // Seed 35 newer completed jobs in grp-alpha so old active/cancel_failed jobs would be buried under limit=10
+    for (let i = 0; i < 35; i++) {
+      const ts = new Date(now - 50_000 + i * 1000).toISOString();
+      const jid = `job-20261227-333333${String(i).padStart(6, "0")}`;
+      db.prepare(`
+        INSERT INTO jobs (
+          job_id, group_id, revision, cancel_epoch, target, status, caller, depth,
+          params_summary_json, meta_json, progress_json, event_count,
+          events_file, result_file, result_state, total_chars,
+          created_at, started_at, finished_at, updated_at
+        ) VALUES (?, 'grp-alpha', 1, 0, 'codex_run', 'succeeded', 'antigravity', 0,
+          '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+      `).run(jid, ts, ts, ts, ts);
+    }
+
+    const ovAll = buildOverviewSnapshot({ limit: 10 });
+    assert.ok(
+      ovAll.activeJobs.some((j) => j.jobId === healthyJobId) &&
+        ovAll.activeJobs.some((j) => j.jobId === oldCfJobId) &&
+        ovAll.activeJobs.some((j) => j.jobId === otherGroupActiveId),
+      "P0-02: Overview head page MUST include all active & cancel_failed jobs regardless of history pagination"
+    );
+    assert.ok(
+      ovAll.attention.some((a) => a.kind === "cancel_failed" && a.jobId === oldCfJobId),
+      "P0-02: Buried cancel_failed job MUST surface in attention alerts"
+    );
+    assert.equal(ovAll.globalSummary.activeCount, 3);
+    assert.equal(ovAll.globalSummary.counts.cancel_failed, 1);
+    assert.equal(ovAll.globalSummary.maxConcurrent, 8);
+    assert.equal(ovAll.page.hasMore, true);
+    assert.ok(ovAll.page.nextCursor, "P0-02: History pagination cursor must be returned");
+
+    // Append page 2 MUST contain only terminal jobs and zero overlap with page 1
+    const ovPage2 = buildOverviewSnapshot({ limit: 10, cursor: ovAll.page.nextCursor });
+    const page1Ids = new Set(ovAll.jobs.map((j) => j.jobId));
+    assert.equal(ovPage2.activeJobs.length, 0);
+    assert.ok(ovPage2.jobs.length > 0 && ovPage2.jobs.every((j) => !page1Ids.has(j.jobId) && j.status === "succeeded"));
+
+    // Scoped overview MUST separate scopeSummary (grp-alpha: 2 active) from globalSummary (3 active)
+    const ovAlpha = buildOverviewSnapshot({ group_id: "grp-alpha", limit: 10 });
+    assert.equal(ovAlpha.scopeSummary.activeCount, 2, "P0-03: scopeSummary MUST count only current group active jobs");
+    assert.equal(ovAlpha.scopeSummary.counts.cancel_failed, 1);
+    assert.equal(ovAlpha.scopeSummary.total, 37);
+    assert.equal(ovAlpha.globalSummary.activeCount, 3, "P0-03: globalSummary MUST keep global active count distinct");
+    assert.equal(getJobsSummary({ groupId: "grp-alpha" }).activeCount, 2);
+
+    // P0-04: Corrupt bridge.config.json MUST surface corruptConfig=true in Overview AND Delivery AND fail-closed apply!
+    fs.writeFileSync(p1CfgPath, "{ broken json !!!", "utf8");
+    const ovCorrupt = buildOverviewSnapshot({ limit: 5 });
+    assert.equal(ovCorrupt.policy.corruptConfig, true, "P0-04: Overview policy.corruptConfig MUST be true on corrupt config");
+    assert.ok(
+      ovCorrupt.attention.some((a) => a.kind === "config_error"),
+      "P0-04: Overview attention MUST include config_error on corrupt config"
+    );
+    const delCorrupt = listMonitorWorktrees({});
+    assert.equal(delCorrupt.policy.corruptConfig, true, "P0-04: Delivery policy.corruptConfig MUST be true on corrupt config");
+    await assert.rejects(
+      () => applyMonitorWorktree({ worktree_path: path.join(p1Dir, "wt-none"), dry_run: true }),
+      (err) => err?.errorCode === "CONFIG_CORRUPT",
+      "P0-04: Delivery apply MUST fail closed with CONFIG_CORRUPT when config is corrupt"
+    );
+    // Restore valid config
+    fs.writeFileSync(p1CfgPath, JSON.stringify({ schemaVersion: "1.13", policy: { maxConcurrentJobs: 8 } }), "utf8");
+
+    // P0-06: Graph timeline Live window="latest" & incremental cursor past > limit events
+    const gLatest = buildGraphTimeline({ group_id: "grp-alpha", window: "latest", limit: 20 });
+    assert.equal(gLatest.page.window, "latest");
+    assert.equal(gLatest.events.length, 20);
+    assert.ok(gLatest.page.totalEvents > 20);
+    assert.equal(gLatest.page.offset, gLatest.page.totalEvents - 20);
+    assert.equal(gLatest.page.hasEarlier, true);
+    assert.equal(gLatest.page.hasMore, false);
+    assert.equal(gLatest.page.latestEventId, gLatest.events[19].id);
+
+    // Unchanged incremental poll (with authoritative window_fingerprint) returns 0 events
+    const gSame = buildGraphTimeline({
+      group_id: "grp-alpha",
+      window: "latest",
+      limit: 20,
+      after_event_id: gLatest.page.latestEventId,
+      window_fingerprint: gLatest.page.windowFingerprint,
+      known_total: gLatest.page.totalEvents,
+    });
+    assert.equal(gSame.page.incremental, true);
+    assert.equal(gSame.page.unchanged, true);
+    assert.equal(gSame.events.length, 0);
+
+    // Add one new job in grp-alpha -> incremental poll returns ONLY the newly arrived events!
+    const newestTs = new Date(now + 10_000).toISOString();
+    const newestJobId = "job-20261227-44444444new1";
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, group_id, revision, cancel_epoch, target, status, caller, depth,
+        params_summary_json, meta_json, progress_json, event_count,
+        events_file, result_file, result_state, total_chars,
+        created_at, started_at, finished_at, updated_at
+      ) VALUES (?, 'grp-alpha', 1, 0, 'dsh_run', 'succeeded', 'antigravity', 0,
+        '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(newestJobId, newestTs, newestTs, newestTs, newestTs);
+    const gDelta = buildGraphTimeline({
+      group_id: "grp-alpha",
+      window: "latest",
+      limit: 20,
+      after_event_id: gLatest.page.latestEventId,
+      window_fingerprint: gLatest.page.windowFingerprint,
+      known_total: gLatest.page.totalEvents,
+    });
+    assert.equal(gDelta.page.incremental, true);
+    assert.equal(gDelta.page.unchanged, false);
+    assert.ok(gDelta.events.length >= 2 && gDelta.events.every((e) => e.jobId === newestJobId));
+    assert.equal(gDelta.page.totalEvents, gLatest.page.totalEvents + gDelta.events.length);
+  } finally {
+    closeAllDbs();
+    if (prevDataDir === undefined) delete process.env.AGENT_BRIDGE_DATA_DIR;
+    else process.env.AGENT_BRIDGE_DATA_DIR = prevDataDir;
+    if (prevDbPath === undefined) delete process.env.AGENT_BRIDGE_DB_PATH;
+    else process.env.AGENT_BRIDGE_DB_PATH = prevDbPath;
+    if (prevCfgPath === undefined) delete process.env.AGENT_BRIDGE_CONFIG_PATH;
+    else process.env.AGENT_BRIDGE_CONFIG_PATH = prevCfgPath;
+    if (prevCaller === undefined) delete process.env.BRIDGE_CALLER;
+    else process.env.BRIDGE_CALLER = prevCaller;
+  }
+  console.log("   [v1.14 Phase 1] P0-01..P0-07 fast/slow PID path, pagination separation, global/scope summary, corruptConfig & Graph Live incremental OK.");
+}
+
+async function testV114Phase2WorkbenchRecoveryAndDiagnostics(tmpRoot) {
+  const { getDb, closeAllDbs, CURRENT_SCHEMA_VERSION } = await import("./lib/db.mjs");
+  const { normalizeWorkspaceKey, resolveProjectKeys } = await import("./lib/paths.mjs");
+  const { classifyEventActivity, deriveLiveActivityView } = await import("./lib/monitor/activity.mjs");
+  const { buildJobDiagnostic } = await import("./lib/monitor/diagnostics.mjs");
+  const { buildLightweightResourceSummary, buildDetailedResourceSnapshot } = await import("./lib/monitor/resources.mjs");
+  const { listKnownProjects, buildProjectRecoverySnapshot } = await import("./lib/monitor/recovery.mjs");
+  const { buildOverviewSnapshot } = await import("./lib/monitor/queries.mjs");
+
+  assert.equal(CURRENT_SCHEMA_VERSION, 15, "P0-12: Schema version MUST be 15");
+
+  // 1. P0-09 & P0-10: Deterministic activity classification & staleness (no LLM, no test-output guessing!)
+  const cEdit = classifyEventActivity({ source: "codex", kind: "file_change", title: "Files changed (2)", data: { paths: ["lib/jobs.mjs", "lib/proc.mjs"] } });
+  assert.equal(cEdit.activityPhase, "editing");
+  assert.ok(cEdit.activityLabel.includes("jobs.mjs"));
+  assert.equal(cEdit.isBusinessEvent, true);
+
+  const cRead = classifyEventActivity({ source: "claude", kind: "tool_call", title: "Read", data: { file_path: "D:/repo/server.mjs" } });
+  assert.equal(cRead.activityPhase, "reading");
+  assert.ok(cRead.activityLabel.includes("server.mjs"));
+
+  const cCmd = classifyEventActivity({ source: "codex", kind: "command", title: "$ npm test" });
+  assert.equal(cCmd.activityPhase, "running_command");
+  assert.ok(!/通过|失败/.test(cCmd.activityLabel), "P0-10: Command activity MUST NEVER guess test pass/fail");
+
+  const now = Date.now();
+  // Healthy heartbeat + stale business event (2 min ago) -> waiting_output with recentAction!
+  const actStaleOutput = deriveLiveActivityView({
+    status: "running",
+    target: "codex_run",
+    agentDisplayName: "Codex",
+    startedAt: new Date(now - 180_000).toISOString(),
+    lastHeartbeatAt: new Date(now - 5_000).toISOString(),
+    heartbeatAgeMs: 5_000,
+    progress: {
+      activityPhase: "editing",
+      activityLabel: "正在修改 lib/jobs.mjs",
+      lastBusinessEventAt: new Date(now - 125_000).toISOString(),
+    },
+  }, now);
+  assert.equal(actStaleOutput.phase, "waiting_output");
+  assert.equal(actStaleOutput.stale, true);
+  assert.equal(actStaleOutput.heartbeatState, "healthy");
+  assert.equal(actStaleOutput.recentAction, "正在修改 lib/jobs.mjs");
+
+  // Stale heartbeat (60s ago) -> suspected_lost!
+  const actLost = deriveLiveActivityView({
+    status: "running",
+    target: "dsh_run",
+    agentDisplayName: "DSH",
+    startedAt: new Date(now - 180_000).toISOString(),
+    lastHeartbeatAt: new Date(now - 60_000).toISOString(),
+    heartbeatAgeMs: 60_000,
+    progress: { activityPhase: "analyzing", activityLabel: "正在分析与推理" },
+  }, now);
+  assert.equal(actLost.phase, "suspected_lost");
+  assert.equal(actLost.heartbeatState, "stale");
+
+  // Succeeded with pending worktree -> explicitly marks unverified!
+  const actPending = deriveLiveActivityView({
+    status: "succeeded",
+    target: "codex_run",
+    summary: { delivery: { status: "preserved", worktreePath: "/wt" } },
+  }, now);
+  assert.equal(actPending.phase, "completed_pending_delivery");
+  assert.ok(actPending.label.includes("未经 Bridge 自动验证"), "P0-15: Must clearly mark unverified");
+
+  // 2. P0-14: Structured error diagnostics classify real causes and only expose available actions
+  const dNet = buildJobDiagnostic({
+    status: "failed",
+    target: "dsh_run",
+    startedAt: new Date(now - 30_000).toISOString(),
+    error: "Upstream fetch failed: connect ETIMEDOUT 10.0.0.1:443",
+    sessionId: "sid-dsh-1",
+    resumable: true,
+    hasWorktree: false,
+    totalChars: 0,
+    eventCount: 2,
+  });
+  assert.equal(dNet.category, "model_network_timeout");
+  assert.equal(dNet.facts.cliStatus, "started");
+  assert.equal(dNet.facts.serviceStatus, "connection_failed");
+  assert.equal(dNet.facts.sessionPreserved, true);
+  assert.equal(dNet.facts.outputProduced, false);
+  assert.ok(dNet.actions.some((a) => a.id === "resume") && dNet.actions.some((a) => a.id === "switch_model"));
+
+  const dCf = buildJobDiagnostic({
+    status: "cancel_failed",
+    target: "codex_run",
+    error: "TERMINATION_UNCONFIRMED: child alive",
+    resumable: false,
+    hasWorktree: true,
+    summary: { changedFiles: 2 },
+  });
+  assert.equal(dCf.category, "cancel_failed");
+  assert.equal(dCf.facts.codeChanges, "detected");
+  assert.ok(dCf.actions.some((a) => a.id === "retry_cancel"));
+  assert.equal(dCf.actions.some((a) => a.id === "resume"), false, "Non-resumable cancel_failed MUST NOT offer resume");
+
+  // 3. P0-12 & P0-13 & P0-11: Real SQLite Schema v15 attribution, subdirectory/worktree resolution, project filter & recovery!
+  const p2Dir = path.join(tmpRoot, "v114-phase2");
+  const p2DataDir = path.join(p2Dir, "data");
+  const p2DbPath = path.join(p2DataDir, "bridge.sqlite");
+  const p2CfgPath = path.join(p2Dir, "bridge.config.json");
+  const repoA = path.join(p2Dir, "project-alpha");
+  const repoASub = path.join(repoA, "packages", "ui");
+  const repoB = path.join(p2Dir, "project-beta");
+  const fakeWtA = path.join(p2Dir, "worktrees", "wt-alpha-1");
+  fs.mkdirSync(p2DataDir, { recursive: true });
+  fs.mkdirSync(path.join(repoA, ".git"), { recursive: true });
+  fs.mkdirSync(repoASub, { recursive: true });
+  fs.mkdirSync(path.join(repoB, ".git"), { recursive: true });
+  fs.mkdirSync(fakeWtA, { recursive: true });
+  fs.writeFileSync(path.join(fakeWtA, ".git"), `gitdir: ${path.join(repoA, ".git", "worktrees", "wt-alpha-1")}\n`, "utf8");
+  fs.writeFileSync(p2CfgPath, JSON.stringify({ schemaVersion: "1.13", policy: { maxConcurrentJobs: 8 } }), "utf8");
+
+  const kSub = resolveProjectKeys(repoASub);
+  const kWt = resolveProjectKeys(fakeWtA);
+  assert.equal(kSub.repoRootKey, normalizeWorkspaceKey(repoA), "P0-12: Subdirectory MUST resolve to main repoRootKey");
+  assert.equal(kWt.repoRootKey, normalizeWorkspaceKey(repoA), "P0-12: Git worktree MUST resolve to main repoRootKey");
+
+  const prevDataDir = process.env.AGENT_BRIDGE_DATA_DIR;
+  const prevDbPath = process.env.AGENT_BRIDGE_DB_PATH;
+  const prevCfgPath = process.env.AGENT_BRIDGE_CONFIG_PATH;
+  const prevCaller = process.env.BRIDGE_CALLER;
+
+  try {
+    closeAllDbs();
+    process.env.AGENT_BRIDGE_DATA_DIR = p2DataDir;
+    process.env.AGENT_BRIDGE_DB_PATH = p2DbPath;
+    process.env.AGENT_BRIDGE_CONFIG_PATH = p2CfgPath;
+    process.env.BRIDGE_CALLER = "antigravity";
+
+    const db = getDb();
+    const nowIso = new Date(now).toISOString();
+    const repoAKey = normalizeWorkspaceKey(repoA);
+    const repoBKey = normalizeWorkspaceKey(repoB);
+
+    const jobARun = "job-20261227-aaaa11110001";
+    const jobAFail = "job-20261227-aaaa11110002";
+    const jobBRun = "job-20261227-bbbb22220001";
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, group_id, revision, cancel_epoch, target, status, caller, depth,
+        worker_pid, params_summary_json, meta_json, progress_json, event_count,
+        events_file, result_file, result_state, total_chars,
+        created_at, started_at, last_heartbeat_at, updated_at, workspace_key, repo_root_key
+      ) VALUES (?, 'grp-a', 1, 0, 'codex_run', 'running', 'antigravity', 0, ?, ?, '{}', ?, 3, '', '', 'none', 0, ?, ?, ?, ?, ?, ?)
+    `).run(
+      jobARun,
+      process.pid,
+      JSON.stringify({ cwd: repoASub, title: "Alpha UI refactor" }),
+      JSON.stringify({ activityPhase: "editing", activityLabel: "正在修改 App.tsx", lastBusinessEventAt: nowIso, workerRssMB: 31.5, workerCpuTimeMs: 420 }),
+      nowIso, nowIso, nowIso, nowIso, normalizeWorkspaceKey(repoASub), repoAKey
+    );
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, group_id, revision, cancel_epoch, target, status, caller, depth,
+        params_summary_json, meta_json, progress_json, event_count,
+        events_file, result_file, result_state, total_chars,
+        error, created_at, started_at, finished_at, updated_at, workspace_key, repo_root_key
+      ) VALUES (?, 'grp-a', 1, 0, 'dsh_run', 'timed_out', 'antigravity', 0, ?, ?, '{}', 1, '', '', 'none', 0,
+        'Execution deadline exceeded', ?, ?, ?, ?, ?, ?)
+    `).run(
+      jobAFail,
+      JSON.stringify({ cwd: repoA, title: "Alpha DSH review" }),
+      JSON.stringify({ sessionId: "sid-alpha-fail", resumable: true }),
+      nowIso, nowIso, nowIso, nowIso, repoAKey, repoAKey
+    );
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, group_id, revision, cancel_epoch, target, status, caller, depth,
+        params_summary_json, meta_json, progress_json, event_count,
+        events_file, result_file, result_state, total_chars,
+        created_at, started_at, last_heartbeat_at, updated_at, workspace_key, repo_root_key
+      ) VALUES (?, 'grp-b', 1, 0, 'codex_run', 'running', 'antigravity', 0, ?, '{}', ?, 1, '', '', 'none', 0, ?, ?, ?, ?, ?, ?)
+    `).run(
+      jobBRun,
+      JSON.stringify({ cwd: repoB, title: "Beta backend fix" }),
+      JSON.stringify({ workerRssMB: 18.5, workerCpuTimeMs: 110 }),
+      nowIso, nowIso, nowIso, nowIso, repoBKey, repoBKey
+    );
+
+    db.prepare(`
+      INSERT INTO worktrees (path, branch, repo_root, repo_root_key, base_commit, owner_job_id, current_job_id, owner_caller, status, created_at, updated_at)
+      VALUES (?, 'bridge/alpha-1', ?, ?, 'deadbeef', ?, ?, 'antigravity', 'preserved', ?, ?)
+    `).run(fakeWtA, repoA, repoAKey, jobARun, jobARun, nowIso, nowIso);
+
+    db.prepare(`
+      INSERT INTO board_items (id, revision, title, kind, status, sender, recipient, workspace, workspace_key, content, created_at, updated_at)
+      VALUES ('msg-20261227-aaaa0001', 1, 'Alpha review blocked', 'review', 'blocked', 'dsh', 'antigravity', ?, ?, 'Needs fix', ?, ?)
+    `).run(repoASub, normalizeWorkspaceKey(repoASub), nowIso, nowIso);
+
+    const projects = listKnownProjects(db);
+    assert.ok(projects.some((p) => p.key === repoAKey && p.activeJobs === 1 && p.pendingDeliveries === 1 && p.blockedItems === 1));
+    assert.ok(projects.some((p) => p.key === repoBKey && p.activeJobs === 1));
+
+    const ovA = buildOverviewSnapshot({ project_key: repoAKey, limit: 20 });
+    assert.equal(ovA.scope.projectKey, repoAKey);
+    assert.equal(ovA.scopeSummary.activeCount, 1);
+    assert.equal(ovA.globalSummary.activeCount, 2);
+    assert.equal(ovA.jobs.some((j) => j.jobId === jobBRun), false, "P0-12: Project filter MUST exclude other projects");
+    assert.equal(ovA.jobs.find((j) => j.jobId === jobARun)?.activity?.phase, "editing");
+    assert.equal(ovA.jobs.find((j) => j.jobId === jobAFail)?.diagnostic?.category, "timeout");
+    assert.equal(ovA.resources.workers.reportedCount, 2);
+    assert.equal(ovA.resources.workers.totalRssMB, 50);
+    assert.ok(ovA.resources.serverRssMB > 0);
+
+    const recA = buildProjectRecoverySnapshot({ workspace: repoASub });
+    assert.equal(recA.projectKey, repoAKey);
+    assert.equal(recA.counts.activeJobs, 1);
+    assert.equal(recA.counts.resumableJobs, 1);
+    assert.equal(recA.counts.pendingDeliveries, 1);
+    assert.equal(recA.counts.blockedItems, 1);
+    assert.ok(recA.recommendedActions.some((a) => a.kind === "pending_delivery"));
+    assert.ok(recA.recommendedActions.some((a) => a.kind === "resumable_job"));
+
+    const light = buildLightweightResourceSummary([{ progress_json: JSON.stringify({ workerRssMB: 20 }) }], { activeCount: 1, maxConcurrent: 8 });
+    assert.equal(light.workers.totalRssMB, 20);
+    const detailed = await buildDetailedResourceSnapshot({ forceDiskRefresh: true });
+    assert.ok(detailed.serverRssMB > 0);
+    assert.ok(typeof detailed.disk.totalMB === "number" && detailed.disk.sqliteMB >= 0);
+    assert.equal(detailed.activeProcesses.length, 2);
+  } finally {
+    closeAllDbs();
+    if (prevDataDir === undefined) delete process.env.AGENT_BRIDGE_DATA_DIR;
+    else process.env.AGENT_BRIDGE_DATA_DIR = prevDataDir;
+    if (prevDbPath === undefined) delete process.env.AGENT_BRIDGE_DB_PATH;
+    else process.env.AGENT_BRIDGE_DB_PATH = prevDbPath;
+    if (prevCfgPath === undefined) delete process.env.AGENT_BRIDGE_CONFIG_PATH;
+    else process.env.AGENT_BRIDGE_CONFIG_PATH = prevCfgPath;
+    if (prevCaller === undefined) delete process.env.BRIDGE_CALLER;
+    else process.env.BRIDGE_CALLER = prevCaller;
+  }
+
+  console.log("   [v1.14 Phase 2] P0-08..P0-15 activity/staleness, diagnostics, Schema v15 project keys, recovery & on-demand resources OK.");
+}
+
+async function testV114Phase3CollabSkillsAndHandoff(tmpRoot) {
+  const {
+    HANDOFF_SCHEMA_VERSION,
+    HANDOFF_MARKER,
+    formatStructuredHandoffMarkdown,
+    parseStructuredHandoff,
+  } = await import("./lib/monitor/handoff.mjs");
+  const { getDb, closeAllDbs } = await import("./lib/db.mjs");
+  const { normalizeWorkspaceKey } = await import("./lib/paths.mjs");
+  const { buildProjectRecoverySnapshot } = await import("./lib/monitor/recovery.mjs");
+
+  // 1. P0-17: Structured handoff formatter + parser round-trip, redaction & strict no-prose-guessing
+  const rawMd = formatStructuredHandoffMarkdown({
+    goal: "完成 Monitor Phase 1 后端修复并移交前端验证",
+    completed: ["分离活跃任务与历史分页", "消除健康任务 PowerShell 探测"],
+    changed_files: ["lib/jobs.mjs", "lib/monitor/queries.mjs"],
+    verification: { status: "unknown", commands: ["npm test"], note: "待运行全量回归，注意不要泄露 sk-proj-secret1234567890abcdef" },
+    remaining: ["执行 UI 单测与 G36 门禁"],
+    suggested_next_agent: "codex",
+    worktree_path: "D:/AgentBridge/worktrees/wt-p1",
+    source_job_ids: ["job-20261227-111122223333"],
+  });
+  assert.ok(rawMd.includes(HANDOFF_MARKER), "P0-17: Formatted markdown MUST embed explicit handoff marker");
+  assert.ok(!rawMd.includes("sk-proj-secret1234567890abcdef"), "P0-17: Secrets MUST be redacted from handoff payload");
+
+  const parsed = parseStructuredHandoff(rawMd);
+  assert.ok(parsed, "P0-17: Structured handoff MUST parse cleanly");
+  assert.equal(parsed.schemaVersion, HANDOFF_SCHEMA_VERSION);
+  assert.equal(parsed.goal, "完成 Monitor Phase 1 后端修复并移交前端验证");
+  assert.deepEqual(parsed.changed_files, ["lib/jobs.mjs", "lib/monitor/queries.mjs"]);
+  assert.equal(parsed.verification.status, "unknown");
+  assert.equal(parsed.suggested_next_agent, "codex");
+  assert.equal(parsed.worktree_path, "D:/AgentBridge/worktrees/wt-p1");
+
+  assert.equal(parseStructuredHandoff("普通自由文本交接说明，没有结构化标记"), null, "P0-17: MUST NOT guess handoff from plain prose");
+
+  // 2. P0-13 + P0-16 + P0-17: Recovery parses structured handoff AND real MCP bridge_status(include_recovery=true) works with 0 new tools!
+  const p3Dir = path.join(tmpRoot, "v114-phase3");
+  const p3DataDir = path.join(p3Dir, "data");
+  const p3DbPath = path.join(p3DataDir, "bridge.sqlite");
+  const p3CfgPath = path.join(p3Dir, "bridge.config.json");
+  const p3Repo = path.join(p3Dir, "demo-repo");
+  fs.mkdirSync(p3DataDir, { recursive: true });
+  fs.mkdirSync(path.join(p3Repo, ".git"), { recursive: true });
+  fs.writeFileSync(p3CfgPath, JSON.stringify({ schemaVersion: "1.13", policy: { maxConcurrentJobs: 8 } }), "utf8");
+
+  const prevDataDir = process.env.AGENT_BRIDGE_DATA_DIR;
+  const prevDbPath = process.env.AGENT_BRIDGE_DB_PATH;
+  const prevCfgPath = process.env.AGENT_BRIDGE_CONFIG_PATH;
+  const prevCaller = process.env.BRIDGE_CALLER;
+
+  try {
+    closeAllDbs();
+    process.env.AGENT_BRIDGE_DATA_DIR = p3DataDir;
+    process.env.AGENT_BRIDGE_DB_PATH = p3DbPath;
+    process.env.AGENT_BRIDGE_CONFIG_PATH = p3CfgPath;
+    process.env.BRIDGE_CALLER = "antigravity";
+
+    const db = getDb();
+    const nowIso = new Date().toISOString();
+    db.prepare(`
+      INSERT INTO board_items (id, revision, title, kind, status, sender, recipient, workspace, workspace_key, content, created_at, updated_at)
+      VALUES ('msg-20261227-handoff1', 1, '交接：Monitor 修复', 'handoff', 'open', 'antigravity', 'codex', ?, ?, ?, ?, ?)
+    `).run(p3Repo, normalizeWorkspaceKey(p3Repo), rawMd, nowIso, nowIso);
+
+    const rec = buildProjectRecoverySnapshot({ workspace: p3Repo });
+    assert.equal(rec.counts.recentHandoffs, 1);
+    assert.equal(rec.recentHandoffs[0].structuredHandoff?.suggested_next_agent, "codex");
+    assert.deepEqual(rec.recentHandoffs[0].structuredHandoff?.remaining, ["执行 UI 单测与 G36 门禁"]);
+    closeAllDbs();
+
+    // Real MCP client E2E verification for bridge_status({ workspace, include_recovery: true }) and tool descriptions
+    const client = new McpTestClient({
+      AGENT_BRIDGE_DATA_DIR: p3DataDir,
+      AGENT_BRIDGE_DB_PATH: p3DbPath,
+      AGENT_BRIDGE_CONFIG_PATH: p3CfgPath,
+      BRIDGE_CALLER: "antigravity",
+    });
+    try {
+      await client.request("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {},
+        clientInfo: { name: "v114-p3-test", version: "1.14.0" },
+      });
+      client.notify("notifications/initialized", {});
+      const listRes = await client.request("tools/list", {});
+      assert.equal(listRes.tools.length, 27, "P0-16: Non-UI MCP tool count MUST remain 27 (zero tool bloat)");
+      const submitDef = listRes.tools.find((t) => t.name === "job_submit");
+      assert.ok(submitDef?.description.includes("group_id") && submitDef?.description.includes("job_title"), "P0-16: job_submit description MUST guide default group_id & job_title");
+      const statusRes = await client.callTool("bridge_status", { workspace: p3Repo, include_recovery: true });
+      assert.equal(statusRes.isError, undefined, statusRes.text);
+      const statusJson = statusRes.json;
+      assert.equal(statusJson.server.version, "1.14.0");
+      assert.equal(statusJson.recovery?.counts?.recentHandoffs, 1);
+      assert.equal(statusJson.recovery?.recentHandoffs?.[0]?.structuredHandoff?.suggested_next_agent, "codex");
+    } finally {
+      client.close();
+    }
+  } finally {
+    closeAllDbs();
+    if (prevDataDir === undefined) delete process.env.AGENT_BRIDGE_DATA_DIR;
+    else process.env.AGENT_BRIDGE_DATA_DIR = prevDataDir;
+    if (prevDbPath === undefined) delete process.env.AGENT_BRIDGE_DB_PATH;
+    else process.env.AGENT_BRIDGE_DB_PATH = prevDbPath;
+    if (prevCfgPath === undefined) delete process.env.AGENT_BRIDGE_CONFIG_PATH;
+    else process.env.AGENT_BRIDGE_CONFIG_PATH = prevCfgPath;
+    if (prevCaller === undefined) delete process.env.BRIDGE_CALLER;
+    else process.env.BRIDGE_CALLER = prevCaller;
+  }
+
+  // 3. P0-18..P0-21: Verify all 7 repository skills have valid frontmatter and required v1.14 guidance
+  const skillExpectations = {
+    "agent-bridge-collab": ["group_id", "job_title", "agent-bridge:handoff:v1", "include_recovery"],
+    bmodels: ["model_list"],
+    dsh: ["dsh_run"],
+    xreview: ["group_id", "diagnostic", "job_resume", "model_list"],
+    parallel: ["group_id", "job_title", "job_wait", "worktree: true"],
+    handoff: ["agent-bridge:handoff:v1", "board_post", "suggested_next_agent"],
+    recover: ["bridge_status", "include_recovery", "recommendedActions"],
+  };
+  for (const [skillName, tokens] of Object.entries(skillExpectations)) {
+    const skillPath = path.join(__dirname, "skills", skillName, "SKILL.md");
+    assert.ok(fs.existsSync(skillPath), `P0-18..21: Missing repository skill ${skillName}/SKILL.md`);
+    const content = fs.readFileSync(skillPath, "utf8");
+    assert.match(content, /^---\r?\nname:\s*.+\r?\n[\s\S]*?\r?\n---/, `Skill ${skillName} MUST have valid YAML frontmatter`);
+    for (const tok of tokens) {
+      assert.ok(content.includes(tok), `Skill ${skillName} MUST document "${tok}"`);
+    }
+  }
+
+  console.log("   [v1.14 Phase 3] P0-16..P0-21 structured handoffs, MCP bridge_status recovery & 7-skill suite OK.");
+}
+
+async function testV114AuditHardeningGates(tmpRoot) {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { getDb, closeAllDbs } = await import("./lib/db.mjs");
+  const { normalizeWorkspaceKey, redactSecrets } = await import("./lib/paths.mjs");
+  const { hasReliableStartIdentity } = await import("./lib/proc.mjs");
+  const { insertBoardItemTx } = await import("./lib/board.mjs");
+  const { reconcileStaleActiveJob, needsFullLivenessProbe } = await import("./lib/jobs.mjs");
+  const { classifyEventActivity, deriveLiveActivityView } = await import("./lib/monitor/activity.mjs");
+  const { buildJobDiagnostic } = await import("./lib/monitor/diagnostics.mjs");
+  const { formatStructuredHandoffMarkdown, parseStructuredHandoff, HANDOFF_MARKER } = await import("./lib/monitor/handoff.mjs");
+  const { buildOverviewSnapshot } = await import("./lib/monitor/queries.mjs");
+  const { buildProjectRecoverySnapshot, listKnownProjects } = await import("./lib/monitor/recovery.mjs");
+  const { buildDetailedResourceSnapshot } = await import("./lib/monitor/resources.mjs");
+  const { validateRecoveryArgs } = await import("./lib/monitor/contracts.mjs");
+  const { listMonitorBoardItems } = await import("./lib/monitor/board_queries.mjs");
+  const { listMonitorWorktrees } = await import("./lib/monitor/delivery.mjs");
+  const { buildGraphTimeline } = await import("./lib/monitor/replay.mjs");
+
+  const auditDir = path.join(tmpRoot, "v114-audit-gates");
+  const auditDataDir = path.join(auditDir, "data");
+  const auditDbPath = path.join(auditDataDir, "bridge.sqlite");
+  const auditCfgPath = path.join(auditDir, "bridge.config.json");
+  fs.mkdirSync(auditDataDir, { recursive: true });
+  fs.writeFileSync(auditCfgPath, JSON.stringify({ schemaVersion: "1.13", policy: { maxConcurrentJobs: 32 } }), "utf8");
+
+  // P0-A04 / P0-N03: Space-separated CLI secret flags (incl. `-`-prefixed passwords, escaped quotes, unclosed quotes,
+  // arbitrary Authorization schemes, and strict activity subcommand allowlist)
+  const redCases = [
+    "demo --token CANARY_EXAMPLE --password CANARY_PASS --api-key CANARY_KEY",
+    "foo --password -CANARY_DASH",
+    'foo --secret "a\\"b"CANARY_QUOT"',
+    'foo --token "unclosed CANARY_UNCLOSED',
+    'curl -H "Authorization: CustomScheme CANARY_CUSTOM"',
+    'curl -H "Authorization: ***REDACTED*** CANARY_TRAIL"',
+  ];
+  for (const sample of redCases) {
+    const out = redactSecrets(sample);
+    assert.ok(!out.includes("CANARY"), `P0-N03: Secret leaked for input (${sample}) -> ${out}`);
+  }
+  const actCmd = classifyEventActivity({ source: "codex", kind: "command", title: "$ curl --token CANARY_CMD_SECRET https://example.com" });
+  assert.ok(!actCmd.activityLabel.includes("CANARY_CMD_SECRET"), "P0-A04: Activity command label MUST NOT leak CLI args/tokens");
+  const actEcho = classifyEventActivity({ source: "codex", kind: "command", title: "$ echo CANARY_ECHO_SECRET" });
+  assert.ok(!actEcho.activityLabel.includes("CANARY_ECHO_SECRET"), "P0-N03: echo arg MUST NOT leak into activity label");
+  const actGit = classifyEventActivity({ source: "codex", kind: "command", title: "$ git status --short" });
+  assert.ok(actGit.activityLabel.includes("git status"), "P0-N03: Safe allowlisted git subcommand should remain readable");
+
+  // P1-A01 / P1-N04: All-zero Windows FILETIME MUST NOT be treated as reliable identity
+  assert.equal(hasReliableStartIdentity("node|000000000000000000"), false, "P1-N04: All-zero FileTime MUST be rejected");
+  assert.equal(hasReliableStartIdentity("node|0"), false, "P1-N04: Zero FileTime MUST be rejected");
+  assert.equal(hasReliableStartIdentity("node|NaN"), false, "P1-N04: NaN FileTime MUST be rejected");
+
+  // P2-A04 / P2-N01: Handoff 64KB budget (even under heavy JSON escaping) + prose marker + trailing newline
+  const bigFiles = Array.from({ length: 100 }, (_, i) => `D:/very/long/project/path/${"segment/".repeat(25)}file_${i}.mjs`);
+  const boundedMd = formatStructuredHandoffMarkdown({
+    goal: `Goal mentioning ${HANDOFF_MARKER} in prose`,
+    completed: ["Done"],
+    changed_files: bigFiles,
+    verification: { status: "unknown", commands: ['demo --token "CANARY_HANDOFF_SECRET"', 'curl -H "Authorization: Bearer CANARY_BEARER"'] },
+    remaining: ["Next"],
+    suggested_next_agent: "codex",
+  });
+  assert.ok(boundedMd.length <= 58_000, `P2-A04: Handoff markdown MUST fit under Board 64K limit (got ${boundedMd.length})`);
+  assert.ok(!boundedMd.includes("CANARY"), "P0-A04: Handoff commands MUST redact all secrets");
+  const parsedBounded = parseStructuredHandoff(boundedMd);
+  assert.ok(parsedBounded && parsedBounded.suggested_next_agent === "codex", "P2-A04: Trailing marker MUST parse even when prose mentions marker earlier");
+  assert.ok(parseStructuredHandoff(boundedMd + "\n\n"), "P2-N01: Trailing newline after handoff block MUST still parse");
+  // Heavy JSON escaping (backslashes & control characters) MUST STILL fit <= 58,000 chars and parse cleanly!
+  const escapedMd = formatStructuredHandoffMarkdown({
+    goal: "Control chars test",
+    completed: Array.from({ length: 30 }, () => "\\".repeat(300) + "\u0001".repeat(300)),
+    changed_files: Array.from({ length: 80 }, (_, i) => `C:\\\\a\\\\b\\\\${"\\".repeat(80)}f_${i}.mjs`),
+    verification: { status: "unknown", commands: [] },
+    remaining: ["Next"],
+    suggested_next_agent: "dsh",
+  });
+  assert.ok(escapedMd.length <= 58_000, `P2-N01: Heavily escaped handoff MUST stay <= 58,000 chars (got ${escapedMd.length})`);
+  assert.ok(parseStructuredHandoff(escapedMd)?.suggested_next_agent === "dsh", "P2-N01: Heavily escaped handoff MUST stay valid parseable JSON");
+
+  // P1-A14: Diagnostic classification precedence & honest activity semantics (incl. cancelling missing heartbeat)
+  const dBudget = buildJobDiagnostic({ status: "timed_out", target: "codex_run", error: "Execution budget deadline exceeded.", totalChars: 0, resultState: "committed" });
+  assert.equal(dBudget.category, "budget_exceeded", "P1-A14: Budget deadline MUST classify as budget_exceeded");
+  assert.equal(dBudget.facts.outputProduced, false, "P1-A14: committed with 0 chars MUST NOT claim outputProduced=true");
+  assert.equal(dBudget.facts.resultCommitted, true);
+  const dSpawn = buildJobDiagnostic({ status: "failed", target: "dsh_run", error: "Worker spawn failed: ENOENT C:/network/bin/dsh.exe" });
+  assert.equal(dSpawn.category, "cli_not_found", "P1-A14: ENOENT with 'network' in path MUST classify as cli_not_found");
+  const actCleaned = deriveLiveActivityView({ status: "succeeded", target: "codex_run", summary: { delivery: { status: "cleaned", worktreePath: "/wt" } } });
+  assert.equal(actCleaned.phase, "completed_cleaned", "P1-A14: cleaned without appliedAt MUST NOT claim delivered");
+  const actNoHb = deriveLiveActivityView({ status: "running", target: "codex_run", startedAt: new Date(Date.now() - 120_000).toISOString(), lastHeartbeatAt: null });
+  assert.equal(actNoHb.heartbeatState, "unknown", "P1-A14: Missing heartbeat MUST report unknown, not healthy");
+  const actCancelNoHb = deriveLiveActivityView({ status: "cancelling", target: "codex_run", lastHeartbeatAt: null });
+  assert.equal(actCancelNoHb.heartbeatState, "unknown", "P1-A14: Cancelling with missing heartbeat MUST report unknown, not healthy");
+
+  // P1-A12 / P1-N01: Real v14 -> v15 migration with JSON `null` in params_summary_json/meta_json AND relative worktree_id
+  // MUST migrate cleanly AND be readable by Overview + Recovery without crashing!
+  const migDbPath = path.join(auditDir, "mig-v14-null.sqlite");
+
+  const prevDataDir = process.env.AGENT_BRIDGE_DATA_DIR;
+  const prevDbPath = process.env.AGENT_BRIDGE_DB_PATH;
+  const prevCfgPath = process.env.AGENT_BRIDGE_CONFIG_PATH;
+  const prevCaller = process.env.BRIDGE_CALLER;
+
+  try {
+    closeAllDbs();
+    process.env.AGENT_BRIDGE_DATA_DIR = auditDataDir;
+    process.env.AGENT_BRIDGE_DB_PATH = migDbPath;
+    process.env.AGENT_BRIDGE_CONFIG_PATH = auditCfgPath;
+    process.env.BRIDGE_CALLER = "antigravity";
+
+    // Create a full realistic v14 schema (all v14 tables/columns, minus v15's workspace_key/repo_root_key)
+    {
+      const bootDb = getDb();
+      bootDb.exec(`
+        DROP INDEX IF EXISTS idx_jobs_workspace;
+        DROP INDEX IF EXISTS idx_jobs_repo_root;
+        ALTER TABLE jobs DROP COLUMN workspace_key;
+        ALTER TABLE jobs DROP COLUMN repo_root_key;
+        INSERT INTO jobs (
+          job_id, revision, cancel_epoch, target, status, caller, depth,
+          params_summary_json, meta_json, progress_json, worktree_id,
+          event_count, events_file, result_file, result_state, total_chars,
+          created_at, updated_at
+        ) VALUES (
+          'job-20261227-00000000null', 1, 0, 'codex_run', 'succeeded', 'antigravity', 0,
+          'null', 'null', '{}', 'relative/wt',
+          0, '', '', 'none', 0,
+          '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z'
+        );
+        PRAGMA user_version = 14;
+      `);
+      closeAllDbs();
+    }
+
+    const migratedDb = getDb();
+    assert.equal(Number(migratedDb.prepare("PRAGMA user_version").get().user_version), 15, "P1-A12: v14 with JSON null MUST migrate cleanly to v15");
+    const migRow = migratedDb.prepare("SELECT workspace_key, repo_root_key FROM jobs WHERE job_id = 'job-20261227-00000000null'").get();
+    assert.equal(migRow.repo_root_key, "", "P1-N01: Relative worktree_id MUST NOT be normalized against server cwd");
+    // P1-N01: Real runtime reads (Overview & Recovery) MUST NOT crash on migrated JSON `null` columns!
+    const migOv = buildOverviewSnapshot({});
+    assert.ok(migOv.jobs.some((j) => j.jobId === "job-20261227-00000000null"), "P1-N01: Overview MUST read migrated JSON-null job without TypeError");
+    const migRec = buildProjectRecoverySnapshot({});
+    assert.ok(migRec && typeof migRec.counts.activeJobs === "number", "P1-N01: Recovery MUST read migrated JSON-null DB cleanly");
+    closeAllDbs();
+
+    // Now test P0-A01, P0-A02, P0-A03, P1-A01, P1-A06, P1-A09, P1-A10, P1-A13 against fresh DB
+    process.env.AGENT_BRIDGE_DB_PATH = auditDbPath;
+    const db = getDb();
+    const now = Date.now();
+    const nowIso = new Date(now).toISOString();
+
+    // P0-A01 & P1-A01: Freshly created cancel_failed job inside 6.5s grace period STILL probes,
+    // AND a stale prefetched IDENTITY_MISMATCH MUST NOT transition alive job to cancelled!
+    const cfJobId = "job-20261227-cf0100000001";
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, group_id, revision, cancel_epoch, target, status, caller, depth,
+        worker_pid, worker_identity, params_summary_json, meta_json, progress_json,
+        event_count, events_file, result_file, result_state, total_chars,
+        created_at, started_at, updated_at
+      ) VALUES (?, 'grp-cf', 1, 1, 'codex_run', 'cancel_failed', 'antigravity', 0,
+        ?, 'node|123', '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?)
+    `).run(cfJobId, process.pid, nowIso, nowIso, nowIso);
+    const cfRow = db.prepare("SELECT * FROM jobs WHERE job_id = ?").get(cfJobId);
+    assert.equal(needsFullLivenessProbe(cfRow), true);
+    let liveVerifyCalled = 0;
+    const recCf = await reconcileStaleActiveJob(cfRow, {
+      isAliveFn: () => true,
+      prefetchedIdentities: new Map([[process.pid, "node|122"]]),
+      // Live uncached fallback returns actual matching identity -> MUST STAY cancel_failed!
+      queryIdentityFn: undefined,
+    });
+    // Using real process.pid vs fake 'node|123' would mismatch on live too, so test explicitly with live query returning 'node|123'!
+    const cfJobId2 = "job-20261227-cf0100000002";
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, group_id, revision, cancel_epoch, target, status, caller, depth,
+        worker_pid, worker_identity, params_summary_json, meta_json, progress_json,
+        event_count, events_file, result_file, result_state, total_chars,
+        created_at, started_at, updated_at
+      ) VALUES (?, 'grp-cf', 1, 1, 'codex_run', 'cancel_failed', 'antigravity', 0,
+        77777, 'node|123', '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?)
+    `).run(cfJobId2, nowIso, nowIso, nowIso);
+    const cfRow2 = db.prepare("SELECT * FROM jobs WHERE job_id = ?").get(cfJobId2);
+    const recCf2 = await reconcileStaleActiveJob(cfRow2, {
+      isAliveFn: () => true,
+      useCache: true,
+      queryIdentityFn: async () => {
+        liveVerifyCalled++;
+        // First call simulates stale mismatch, second (mandatory live re-verify) returns matching live identity!
+        return liveVerifyCalled === 1 ? "node|122" : "node|123";
+      },
+    });
+    assert.equal(liveVerifyCalled, 2, "P0-A01 + P1-A01: cancel_failed inside grace period MUST probe AND re-verify live before terminal commit");
+    assert.equal(recCf2.row.status, "cancel_failed", "P0-A01: Stale cached mismatch MUST NOT commit cancelled when live identity matches");
+
+    // P0-A01 CAS gate: If cancel_epoch changes during live re-verify, terminal commit MUST be rejected!
+    const cfJobId3 = "job-20261227-cf0100000003";
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, group_id, revision, cancel_epoch, target, status, caller, depth,
+        worker_pid, worker_identity, params_summary_json, meta_json, progress_json,
+        event_count, events_file, result_file, result_state, total_chars,
+        created_at, started_at, updated_at
+      ) VALUES (?, 'grp-cf', 1, 1, 'codex_run', 'cancel_failed', 'antigravity', 0,
+        77778, 'node|123', '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?)
+    `).run(cfJobId3, nowIso, nowIso, nowIso);
+    const cfRow3 = db.prepare("SELECT * FROM jobs WHERE job_id = ?").get(cfJobId3);
+    let casCalls = 0;
+    await reconcileStaleActiveJob(cfRow3, {
+      isAliveFn: () => true,
+      useCache: true,
+      queryIdentityFn: async () => {
+        casCalls++;
+        if (casCalls === 2) {
+          // Simulate concurrent retryCancel bumping cancel_epoch during live re-verify
+          db.prepare("UPDATE jobs SET cancel_epoch = cancel_epoch + 1 WHERE job_id = ?").run(cfJobId3);
+        }
+        return "node|999";
+      },
+    });
+    assert.equal(db.prepare("SELECT status FROM jobs WHERE job_id = ?").get(cfJobId3).status, "cancel_failed", "P0-A01: Concurrent cancel_epoch bump MUST block stale terminal commit");
+
+    // P0-R01 / P1-N06 / P1-R02: Independent Board storage roundtrip for EVERY adversarial CLI & Authorization input
+    // MUST contain zero raw secrets AND preserve 100% lossless deep-equal structured handoff payload!
+    const roundtripCmds = [
+      'foo --token "CANARY_BOARD_TOK" --ok',
+      "foo --token 'CANARY_BOARD_SQ' --ok",
+      'demo --token foo"CANARY_BOARD_CONCAT"',
+      'demo --password="unclosed CANARY_BOARD_EQ',
+      "demo --token a,CANARY_BOARD_COMMA --ok",
+      "foo --password -CANARY_BOARD_DASH --ok",
+      "Authorization: X CANARY_BOARD_1CHAR",
+      "Authorization: AWS4-HMAC-SHA256 Credential=a/b, SignedHeaders=host, Signature=CANARY_BOARD_AWS",
+      'curl -H "Authorization: Bearer CANARY_BOARD_AUTH" --ok',
+      'curl -H "Authorization: Digest username=\\"Mufasa\\", response=\\"CANARY_BOARD_DIG\\"" -X GET',
+      "Authorization: Bearer --CANARY_DASH_CRED",
+      "Authorization: X --CANARY_1CHAR_DASH",
+      "demo --token a\\ CANARY_ESC_SPACE --ok",
+      "demo --token a]CANARY_BRACKET",
+      "demo --password=a}CANARY_BRACE",
+      'demo --password="unclosed CANARY_MULTILINE\nnext line',
+      'Authorization: Custom key="CANARY_QUOTED_AUTH"',
+      'Authorization: Custom a="abc",signature="CANARY_COMPOUND_SIG"',
+      'demo --token "line1\nCANARY_CLOSED_ML" --ok',
+      "Authorization: Bearer CANARY_IDEM --ok",
+      'Authorization: Digest username="Mufasa", nonce="abc", response="CANARY_DIG_UQ" -X GET',
+      'bash -c "curl -H \\"Authorization: Basic CANARY_NESTED_BASIC\\" https://example.invalid"',
+      'bash -c "curl -H \\"Authorization: Bearer CANARY_NESTED_BEARER\\" https://example.invalid"',
+    ];
+    for (let ci = 0; ci < roundtripCmds.length; ci++) {
+      const cmd = roundtripCmds[ci];
+      const r1 = redactSecrets(cmd);
+      const r2 = redactSecrets(r1);
+      assert.equal(r2, r1, `P2-5-01: redactSecrets MUST be idempotent for cmd: ${cmd}`);
+      const origMd = formatStructuredHandoffMarkdown({
+        goal: `Verify Board roundtrip #${ci}`,
+        completed: ["Redacted secrets"],
+        changed_files: ["lib/paths.mjs"],
+        verification: { status: "unknown", commands: [cmd] },
+        remaining: ["Audit"],
+        suggested_next_agent: "codex",
+      });
+      const origParsed = parseStructuredHandoff(origMd);
+      const inserted = insertBoardItemTx(db, {
+        title: `Handoff roundtrip #${ci}`,
+        content: origMd,
+        to: "codex",
+        kind: "handoff",
+        workspace: "D:/handoff_rt_repo",
+      });
+      const storedRow = db.prepare("SELECT content FROM board_items WHERE id = ?").get(inserted.id);
+      assert.ok(!storedRow.content.includes("CANARY"), `P0-R01/P0-4-01/P0-5-01: Stored Board handoff leaked CANARY for cmd: ${cmd}`);
+      const reparsed = parseStructuredHandoff(storedRow.content);
+      assert.deepEqual(reparsed, origParsed, `P1-R02: Board double-redaction corrupted handoff payload for cmd: ${cmd}`);
+      if (!cmd.includes("\n")) {
+        const cmdLine = storedRow.content.split("\n").find((l) => l.startsWith("- 命令：`"));
+        assert.ok(cmdLine && cmdLine.endsWith("`"), `P2-5-01: Markdown backtick MUST survive Board storage for cmd: ${cmd}`);
+      }
+    }
+    // P2-4-01 / P2-5-01: Markdown inline code backticks & trailing args MUST survive Board double-redaction!
+    assert.ok(redactSecrets('Authorization: Bearer CANARY --ok').endsWith(" --ok"), "P2-5-01: Unquoted Authorization MUST preserve --ok");
+    assert.ok(redactSecrets('Authorization: Digest username="Mufasa", nonce="abc", response="CANARY" -X GET').endsWith(" -X GET"), "P2-5-01: Unquoted Digest MUST preserve -X GET");
+    assert.ok(redactSecrets('demo --token "line1\nCANARY" --ok').endsWith('" --ok'), "P0-5-01: Multi-line closed quote MUST preserve --ok");
+    const backtickMd = formatStructuredHandoffMarkdown({
+      goal: "Backtick check",
+      completed: [],
+      changed_files: [],
+      verification: { status: "unknown", commands: ["foo --token CANARY_BT", "demo --password=CANARY_EQ", "Authorization: Bearer CANARY_AU"] },
+      remaining: [],
+      suggested_next_agent: "codex",
+    });
+    const backtickStored = redactSecrets(backtickMd);
+    assert.ok(backtickStored.includes("- 命令：`foo --token ***REDACTED***`"), `P2-4-01: Closing backtick MUST be preserved`);
+    assert.ok(backtickStored.includes("- 命令：`demo --password=***REDACTED***`"), `P2-5-01: = password closing backtick MUST be preserved`);
+    assert.ok(backtickStored.includes("- 命令：`Authorization: ***REDACTED***`"), `P2-5-01: Authorization closing backtick MUST be preserved`);
+    assert.ok(redactSecrets('curl -H "Authorization: Bearer CANARY" --ok').endsWith('" --ok'), "P1-R02: Quoted Authorization MUST preserve trailing --ok");
+    assert.ok(redactSecrets('curl -H "Authorization: Digest username=\\"Mufasa\\", response=\\"CANARY\\"" -X GET').endsWith('" -X GET'), "P1-R02: Quoted Digest MUST preserve trailing -X GET");
+
+    // P0-A02 & P0-A03: LIKE wildcard `_`, nested independent repo, explicit job_id scope, AND Board/Graph/Delivery project isolation!
+    const pUnderscore = normalizeWorkspaceKey("D:/p_q");
+    const pOther = normalizeWorkspaceKey("D:/pXq/sub");
+    const pParent = normalizeWorkspaceKey("D:/parent_repo");
+    const pNested = normalizeWorkspaceKey("D:/parent_repo/nested_repo");
+
+    const jPQ = "job-20261227-aa0100000001";
+    const jPXQ = "job-20261227-aa0200000001";
+    const jParent = "job-20261227-aa0300000001";
+    const jNested = "job-20261227-aa0400000001";
+    for (const [jid, ws, repo] of [
+      [jPQ, pUnderscore, ""],
+      [jPXQ, pOther, ""],
+      [jParent, pParent, pParent],
+      [jNested, pNested, pNested],
+    ]) {
+      db.prepare(`
+        INSERT INTO jobs (
+          job_id, group_id, revision, cancel_epoch, target, status, caller, depth,
+          params_summary_json, meta_json, progress_json, event_count,
+          events_file, result_file, result_state, total_chars,
+          created_at, started_at, finished_at, updated_at, workspace_key, repo_root_key
+        ) VALUES (?, 'grp-iso', 1, 0, 'codex_run', 'succeeded', 'antigravity', 0,
+          '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?, ?, ?)
+      `).run(jid, nowIso, nowIso, nowIso, nowIso, ws, repo);
+    }
+    const ovPQ = buildOverviewSnapshot({ project_key: pUnderscore, job_id: jPXQ });
+    assert.equal(ovPQ.jobs.some((j) => j.jobId === jPXQ), false, "P0-A02: D:\\p_q MUST NOT match D:\\pXq\\sub via LIKE _ wildcard or explicit job_id");
+    assert.equal(ovPQ.scope.scopeConflict, true, "P0-A02: Cross-project explicit job_id MUST set scopeConflict=true");
+    const ovParent = buildOverviewSnapshot({ project_key: pParent });
+    assert.equal(ovParent.jobs.some((j) => j.jobId === jNested), false, "P0-A02: Parent repo MUST NOT absorb independent nested repo");
+
+    // Seed Board & Worktrees in pParent vs pNested -> verify P0-A03 isolation across Board, Graph, Delivery!
+    db.prepare(`INSERT INTO worktrees (path, branch, repo_root, repo_root_key, base_commit, owner_job_id, current_job_id, owner_caller, status, created_at, updated_at) VALUES (?, 'b-parent', ?, ?, 'aaa', ?, ?, 'antigravity', 'preserved', ?, ?)`).run(path.join(auditDir, "wt-p"), pParent, pParent, jParent, jParent, nowIso, nowIso);
+    db.prepare(`INSERT INTO worktrees (path, branch, repo_root, repo_root_key, base_commit, owner_job_id, current_job_id, owner_caller, status, created_at, updated_at) VALUES (?, 'b-nested', ?, ?, 'bbb', ?, ?, 'antigravity', 'preserved', ?, ?)`).run(path.join(auditDir, "wt-n"), pNested, pNested, jNested, jNested, nowIso, nowIso);
+    db.prepare(`INSERT INTO board_items (id, revision, title, kind, status, sender, recipient, workspace, workspace_key, content, linked_job_id, created_at, updated_at) VALUES ('msg-p-1', 1, 'Parent task', 'task', 'open', 'antigravity', 'codex', ?, ?, 'p', ?, ?, ?)`).run(pParent, pParent, jParent, nowIso, nowIso);
+    db.prepare(`INSERT INTO board_items (id, revision, title, kind, status, sender, recipient, workspace, workspace_key, content, linked_job_id, created_at, updated_at) VALUES ('msg-n-1', 1, 'Nested task', 'task', 'open', 'antigravity', 'codex', ?, ?, 'n', ?, ?, ?)`).run(pNested, pNested, jNested, nowIso, nowIso);
+    // P0-N02: Unbound blocked Board item inside independent nested repo B (linked_job_id IS NULL!)
+    db.prepare(`INSERT INTO board_items (id, revision, title, kind, status, sender, recipient, workspace, workspace_key, content, linked_job_id, created_at, updated_at) VALUES ('msg-n-unbound', 1, 'Nested unbound blocked', 'task', 'blocked', 'antigravity', 'codex', ?, ?, 'unbound', NULL, ?, ?)`).run(pNested, pNested, nowIso, nowIso);
+
+    const delParent = listMonitorWorktrees({ project_key: pParent });
+    assert.equal(delParent.items.some((w) => w.branch === "b-nested"), false, "P0-A03: Delivery project_key MUST exclude nested repo worktree");
+    const brdParent = listMonitorBoardItems({ project_key: pParent });
+    assert.equal(brdParent.items.some((b) => b.id === "msg-n-1"), false, "P0-A03: Board project_key MUST exclude nested repo item");
+    assert.equal(brdParent.items.some((b) => b.id === "msg-n-unbound"), false, "P0-N02: Board project_key MUST exclude UNBOUND nested repo item");
+    const recParent = buildProjectRecoverySnapshot({ project_key: pParent });
+    assert.equal(recParent.blockedItems.some((b) => b.id === "msg-n-unbound"), false, "P0-N02: Recovery MUST exclude UNBOUND nested repo blocked item");
+    const grpParent = buildGraphTimeline({ project_key: pParent, window: "latest" });
+    assert.equal(grpParent.nodes.jobs.some((j) => j.jobId === jNested), false, "P0-A03: Graph project_key MUST exclude nested repo job");
+    // P0-N01: Explicit cross-project job_id in Graph MUST NOT bypass project_key isolation!
+    const grpParentConflict = buildGraphTimeline({ project_key: pParent, job_id: jNested, window: "latest" });
+    assert.equal(grpParentConflict.nodes.jobs.some((j) => j.jobId === jNested), false, "P0-N01: Graph explicit job_id MUST NOT leak cross-project job");
+    assert.equal(grpParentConflict.scope.scopeConflict, true, "P0-N01: Cross-project Graph job_id MUST set scopeConflict=true");
+    // P1-A07: Scoped Overview group stats under project_key MUST exclude cross-project group members!
+    const ovParentGroup = buildOverviewSnapshot({ project_key: pParent, group_id: "grp-iso" });
+    assert.equal(ovParentGroup.groups[0]?.jobCount, 1, "P1-A07: Scoped group stats MUST only count jobs within active project_key");
+
+    // P0-R02: Long project_key (>512 chars) MUST NOT silently truncate to parent repo!
+    const longParent = normalizeWorkspaceKey("D:/" + "a/".repeat(250) + "b".repeat(9));
+    const longChild = longParent + (process.platform === "win32" ? "\\nested" : "/nested");
+    assert.equal(longParent.length, 512);
+    assert.equal(longChild.length, 519);
+    const jLongP = "job-20261227-lp0100000001";
+    const jLongC = "job-20261227-lc0100000001";
+    db.prepare(`INSERT INTO jobs (job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES (?, 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(jLongP, nowIso, nowIso, longParent, longParent);
+    db.prepare(`INSERT INTO jobs (job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES (?, 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(jLongC, nowIso, nowIso, longChild, longChild);
+    const ovLongC = buildOverviewSnapshot({ project_key: longChild });
+    assert.equal(ovLongC.jobs.some((j) => j.jobId === jLongP), false, "P0-R02: 519-char child project_key MUST NOT truncate to 512-char parent");
+    assert.equal(ovLongC.jobs.some((j) => j.jobId === jLongC), true, "P0-R02: 519-char child project_key MUST return child job");
+    const grpLongC = buildGraphTimeline({ project_key: longChild, job_id: jLongP, window: "latest" });
+    assert.equal(grpLongC.scope.scopeConflict, true, "P0-R02: Long child Graph query with parent job_id MUST set scopeConflict=true");
+    assert.throws(
+      () => validateRecoveryArgs({ project_key: "D:/" + "x".repeat(4200) }),
+      (err) => err?.errorCode === "INVALID_ARGUMENTS",
+      "P0-R02: Oversized (>4096) project_key MUST throw INVALID_ARGUMENTS instead of silently truncating"
+    );
+
+    // P1-R04 & P1-5-01: Client A vs Client B scopeSignature attribution versioning!
+    // Client A loads before nested repo discovery; Client B loads AFTER discovery with the SAME watermark.
+    // Client A delta gets scopeChanged=true (triggering clean replace), Client B delta gets scopeChanged=false & removedIds=[]!
+    const dynParent = normalizeWorkspaceKey("D:/dyn_parent");
+    const dynSub = normalizeWorkspaceKey("D:/dyn_parent/dyn_nested");
+    const tDynEarly = new Date(now - 10_000).toISOString();
+    const tDynLater = new Date(now + 10_000).toISOString();
+    db.prepare(`INSERT INTO jobs (job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES ('job-20261227-dp0100000001', 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(tDynEarly, tDynEarly, dynParent, dynParent);
+    const dynBoard = insertBoardItemTx(db, { title: "Sub note", content: "hi", to: "all", kind: "note", workspace: dynSub });
+    const dynArch = insertBoardItemTx(db, { title: "Sub archived note", content: "arch", to: "all", kind: "note", workspace: dynSub });
+    db.prepare(`UPDATE board_items SET archived_at = ? WHERE id = ?`).run(nowIso, dynArch.id);
+    // Client A loads BEFORE dynSub becomes a known repo
+    const clientAList = listMonitorBoardItems({ project_key: dynParent, include_archived: true });
+    assert.equal(clientAList.items.some((b) => b.id === dynBoard.id), true);
+    assert.equal(clientAList.items.some((b) => b.id === dynArch.id), true);
+    assert.ok(typeof clientAList.scopeSignature === "string" && clientAList.scopeSignature.length > 0);
+    // Now dynSub becomes an independent nested repo (NO new board_events -> same watermark!)
+    db.prepare(`INSERT INTO jobs (job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES ('job-20261227-dn0100000001', 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(tDynLater, tDynLater, dynSub, dynSub);
+    // Client B loads AFTER dynSub is known -> sees 0 items, SAME watermark, NEW scopeSignature!
+    const clientBList = listMonitorBoardItems({ project_key: dynParent, include_archived: true });
+    assert.equal(clientBList.items.length, 0);
+    assert.equal(clientBList.watermark, clientAList.watermark);
+    assert.notEqual(clientBList.scopeSignature, clientAList.scopeSignature);
+    // Client A polls delta with OLD scopeSignature -> MUST get scopeChanged=true!
+    const clientADelta = listMonitorBoardItems({ project_key: dynParent, include_archived: true, after_seq: clientAList.watermark, scope_signature: clientAList.scopeSignature });
+    assert.equal(clientADelta.scopeChanged, true, "P1-5-01: Client A with old scopeSignature MUST get scopeChanged=true");
+    // Client B polls delta with CURRENT scopeSignature -> MUST get scopeChanged=false AND removedIds=[] (ZERO leaked IDs!)
+    const clientBDelta = listMonitorBoardItems({ project_key: dynParent, include_archived: true, after_seq: clientBList.watermark, scope_signature: clientBList.scopeSignature });
+    assert.equal(clientBDelta.scopeChanged, false, "P1-5-01: Client B with current scopeSignature MUST get scopeChanged=false");
+    assert.deepEqual(clientBDelta.removedIds, [], "P1-5-01: Client B MUST NOT receive never-shown child-repo IDs in removedIds");
+    // P1-6-01: A NEW item created in dynSub AFTER Client B's watermark MUST NOT appear in Client B's removedIds!
+    const dynNewChild = insertBoardItemTx(db, { title: "New child note", content: "c2", to: "all", kind: "note", workspace: dynSub });
+    const clientBDeltaAfterNewChild = listMonitorBoardItems({ project_key: dynParent, include_archived: true, after_seq: clientBList.watermark, scope_signature: clientBList.scopeSignature });
+    assert.equal(clientBDeltaAfterNewChild.items.length, 0);
+    assert.equal(clientBDeltaAfterNewChild.removedIds.includes(dynNewChild.id), false, "P1-6-01: Newly created child-repo item MUST NOT leak into parent removedIds");
+    assert.deepEqual(clientBDeltaAfterNewChild.removedIds, [], "P1-6-01: Parent removedIds MUST remain empty when only child repo had new items");
+
+    // P1-7-01: Linking an existing unbound parent Board item to an already-known child-repo job MUST rotate
+    // parent's scopeSignature -> scopeChanged=true on next delta, while child-repo linked items MUST NOT churn parent!
+    const parentUnbound = insertBoardItemTx(db, { title: "Parent unbound before re-link", content: "u", to: "all", kind: "task", workspace: dynParent });
+    const pBeforeLink = listMonitorBoardItems({ project_key: dynParent });
+    assert.equal(pBeforeLink.items.some((b) => b.id === parentUnbound.id), true);
+    // Child repo creates a new item linked to child job -> MUST NOT rotate parent's scopeSignature!
+    const childLinkedItem = insertBoardItemTx(db, { title: "Child linked", content: "cl", to: "all", kind: "task", workspace: dynSub, linkedJobId: "job-20261227-dn0100000001" });
+    const pAfterChildLinked = listMonitorBoardItems({ project_key: dynParent, after_seq: pBeforeLink.watermark, scope_signature: pBeforeLink.scopeSignature });
+    assert.equal(pAfterChildLinked.scopeChanged, false, "P1-7-01: Child-repo linked item MUST NOT churn parent scopeSignature");
+    assert.equal(pAfterChildLinked.removedIds.includes(childLinkedItem.id), false, "P1-7-01: Child-repo linked item MUST NOT leak into parent removedIds");
+    // Now link parentUnbound to the already-known child job (same nested repo set, new cross-project linkage!)
+    db.prepare(`UPDATE board_items SET linked_job_id = 'job-20261227-dn0100000001', revision = revision + 1, updated_at = ? WHERE id = ?`).run(tDynLater, parentUnbound.id);
+    db.prepare(`INSERT INTO board_events (item_id, item_revision, event_kind, actor, recipient, item_status, linked_job_id, created_at, historical) VALUES (?, 2, 'job_linked', 'antigravity', 'all', 'open', 'job-20261227-dn0100000001', ?, 0)`).run(parentUnbound.id, tDynLater);
+    const pDeltaAfterRelink = listMonitorBoardItems({ project_key: dynParent, after_seq: pBeforeLink.watermark, scope_signature: pBeforeLink.scopeSignature });
+    assert.equal(pDeltaAfterRelink.scopeChanged, true, "P1-7-01: Linking parent item to child-repo job MUST set scopeChanged=true");
+    assert.notEqual(pDeltaAfterRelink.scopeSignature, pBeforeLink.scopeSignature);
+    const pReplaceAfterRelink = listMonitorBoardItems({ project_key: dynParent });
+    assert.equal(pReplaceAfterRelink.items.some((b) => b.id === parentUnbound.id), false, "P1-7-01: Parent replace MUST exclude re-linked item");
+    const cListAfterRelink = listMonitorBoardItems({ project_key: dynSub });
+    assert.equal(cListAfterRelink.items.some((b) => b.id === parentUnbound.id), true, "P1-7-01: Child list MUST include re-linked item");
+
+    // P2-4-02: Same-project off-window ancestor (>60 jobs) MUST retain parentJobId & rootJobId without dangling resume edge!
+    const linSameProj = normalizeWorkspaceKey("D:/lin_same_window");
+    const jSameFirst = "job-20261227-sw0000000000";
+    const jSameLast = "job-20261227-sw0000000061";
+    db.exec("BEGIN");
+    const insSw = db.prepare(`INSERT INTO jobs (job_id, root_job_id, parent_job_id, resume_of, attempt, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES (?, ?, ?, ?, ?, 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`);
+    for (let i = 0; i < 62; i++) {
+      const id = `job-20261227-sw${String(i).padStart(10, "0")}`;
+      const ts = new Date(now - 200_000 + i * 1000).toISOString();
+      const isLast = i === 61;
+      insSw.run(id, isLast ? jSameFirst : id, isLast ? jSameFirst : null, isLast ? jSameFirst : null, isLast ? 2 : 1, ts, ts, linSameProj, linSameProj);
+    }
+    db.exec("COMMIT");
+    const grpSameWin = buildGraphTimeline({ project_key: linSameProj, window: "latest" });
+    const lastNode = grpSameWin.nodes.jobs.find((j) => j.jobId === jSameLast);
+    assert.equal(lastNode?.parentJobId, jSameFirst, "P2-4-02: Same-project off-window ancestor MUST keep parentJobId");
+    assert.equal(lastNode?.rootJobId, jSameFirst, "P2-4-02: Same-project off-window ancestor MUST keep rootJobId");
+    assert.equal(grpSameWin.edges.some((e) => e.from === jSameFirst && e.to === jSameLast), false, "P2-4-02: Off-window ancestor MUST NOT emit dangling resume edge");
+
+    // P1-4-04: 1,050 nested repos MUST NOT hit SQLite expression tree depth limit (1000) across ALL 4 queries!
+    const manyParent = normalizeWorkspaceKey("D:/many_nested_parent");
+    db.exec("BEGIN");
+    const insMany = db.prepare(`INSERT INTO jobs (job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES (?, 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`);
+    for (let i = 0; i < 1050; i++) {
+      const nk = normalizeWorkspaceKey(`D:/many_nested_parent/sub_${i}`);
+      insMany.run(`job-20261227-mn${String(i).padStart(10, "0")}`, nowIso, nowIso, nk, nk);
+    }
+    db.exec("COMMIT");
+    assert.doesNotThrow(() => buildProjectRecoverySnapshot({ project_key: manyParent }), "P1-4-04: 1050 nested repos MUST NOT fail Recovery");
+    assert.doesNotThrow(() => listMonitorBoardItems({ project_key: manyParent }), "P1-4-04: 1050 nested repos MUST NOT fail Board List");
+    assert.doesNotThrow(() => buildOverviewSnapshot({ project_key: manyParent }), "P1-4-04: 1050 nested repos MUST NOT fail Overview");
+    assert.doesNotThrow(() => buildGraphTimeline({ project_key: manyParent, window: "latest" }), "P1-4-04: 1050 nested repos MUST NOT fail Graph");
+
+    // P2-4-03: Board workspace length validation unified with project_key
+    assert.throws(
+      () => listMonitorBoardItems({ workspace: "D:/" + "z".repeat(4200) }),
+      (err) => err?.errorCode === "INVALID_ARGUMENTS",
+      "P2-4-03: Oversized board workspace MUST throw INVALID_ARGUMENTS"
+    );
+
+    // P1-R05: Cross-project lineage MUST NOT leak out-of-scope parentJobId/resume edge in Graph or out-of-scope chain count in Overview!
+    const linA = normalizeWorkspaceKey("D:/lin_a");
+    const linB = normalizeWorkspaceKey("D:/lin_b");
+    const jLinRoot = "job-20261227-la0100000001";
+    const jLinChild = "job-20261227-lb0100000001";
+    db.prepare(`INSERT INTO jobs (job_id, root_job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES (?, ?, 1, 0, 'codex_run', 'failed', 'antigravity', 0, '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(jLinRoot, jLinRoot, nowIso, nowIso, linA, linA);
+    db.prepare(`INSERT INTO jobs (job_id, root_job_id, parent_job_id, resume_of, attempt, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES (?, ?, ?, ?, 2, 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(jLinChild, jLinRoot, jLinRoot, jLinRoot, nowIso, nowIso, linB, linB);
+    const grpLinB = buildGraphTimeline({ project_key: linB, window: "latest" });
+    assert.equal(grpLinB.edges.some((e) => e.from === jLinRoot), false, "P1-R05: Graph MUST NOT emit edge referencing out-of-scope parent job");
+    assert.equal(grpLinB.nodes.jobs.find((j) => j.jobId === jLinChild)?.parentJobId, null, "P1-R05: Graph node MUST NOT expose out-of-scope parentJobId");
+    const ovLinB = buildOverviewSnapshot({ project_key: linB });
+    assert.equal(ovLinB.chains.find((c) => c.rootJobId === jLinRoot)?.jobCount, 1, "P1-R05: Scoped Overview chain MUST only count in-scope members");
+
+    // P2-N03: Unicode surrogate project key MUST match identically in SQLite substr() and JS!
+    const pEmoji = normalizeWorkspaceKey("D:/test-🚀");
+    const pEmojiSub = normalizeWorkspaceKey("D:/test-🚀/sub");
+    const jEmoji = "job-20261227-em0100000001";
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, revision, cancel_epoch, target, status, caller, depth,
+        params_summary_json, meta_json, progress_json, event_count,
+        events_file, result_file, result_state, total_chars,
+        created_at, started_at, finished_at, updated_at, workspace_key, repo_root_key
+      ) VALUES (?, 1, 0, 'codex_run', 'succeeded', 'antigravity', 0,
+        '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?, ?, '')
+    `).run(jEmoji, nowIso, nowIso, nowIso, nowIso, pEmojiSub);
+    const ovEmoji = buildOverviewSnapshot({ project_key: pEmoji });
+    assert.equal(ovEmoji.scopeSummary.total, 1, "P2-N03: Unicode emoji project_key MUST match child workspace in Overview");
+    const grpEmoji = buildGraphTimeline({ project_key: pEmoji, window: "latest" });
+    assert.equal(grpEmoji.nodes.jobs.some((j) => j.jobId === jEmoji), true, "P2-N03: Unicode emoji project_key MUST match child workspace in Graph");
+
+    // P2-N04: listKnownProjects() pkind MUST deterministically prefer 'repo' even when workspace-only row is newer!
+    const pDet = normalizeWorkspaceKey("D:/det_repo");
+    const tEarly = new Date(now - 20_000).toISOString();
+    const tLater = new Date(now + 5_000).toISOString();
+    db.prepare(`INSERT INTO jobs (job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES ('job-20261227-det000000001', 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(tEarly, tEarly, pDet, pDet);
+    db.prepare(`INSERT INTO jobs (job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES ('job-20261227-det000000002', 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, '')`).run(tLater, tLater, pDet);
+    const detProj = listKnownProjects(db).find((p) => p.key === pDet);
+    assert.equal(detProj?.kind, "repo", "P2-N04: listKnownProjects() MUST deterministically return kind='repo' when any repo_root_key exists");
+
+    // P2-N05: Standalone recovery contract MUST reject conflicting group_id + ungrouped!
+    assert.throws(
+      () => validateRecoveryArgs({ group_id: "grp-a", ungrouped: true }),
+      (err) => err?.errorCode === "INVALID_ARGUMENTS",
+      "P2-N05: validateRecoveryArgs MUST reject conflicting group_id + ungrouped"
+    );
+
+    // P2-N02: Missing child_identity MUST NOT attribute unverified child RSS to totalRssMB!
+    const jUnver = "job-20261227-unvr00000001";
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, revision, cancel_epoch, target, status, caller, depth,
+        worker_pid, child_pid, child_identity, params_summary_json, meta_json, progress_json,
+        event_count, events_file, result_file, result_state, total_chars,
+        created_at, started_at, updated_at
+      ) VALUES (?, 1, 0, 'codex_run', 'running', 'antigravity', 0,
+        ?, ?, NULL, '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?)
+    `).run(jUnver, process.pid, process.pid, nowIso, nowIso, nowIso);
+    const resSnap = await buildDetailedResourceSnapshot({ forceDiskRefresh: false });
+    const unverProc = resSnap.activeProcesses.find((p) => p.jobId === jUnver);
+    assert.equal(unverProc?.childRssMB, null, "P2-N02: Missing child_identity MUST NOT attribute childRssMB");
+    assert.equal(unverProc?.childIdentityVerified, false, "P2-N02: Missing child_identity MUST report childIdentityVerified=false");
+    assert.equal(resSnap.children.totalRssMB, 0, "P2-N02: Unverified child RSS MUST NOT be summed into children.totalRssMB");
+    db.prepare("DELETE FROM jobs WHERE job_id = ?").run(jUnver);
+
+    // P1-A06: 24 cancel_failed jobs MUST ALL appear in attention (never truncated by 20 cap)
+    for (let i = 0; i < 24; i++) {
+      db.prepare(`
+        INSERT INTO jobs (
+          job_id, group_id, revision, cancel_epoch, target, status, caller, depth,
+          params_summary_json, meta_json, progress_json, event_count,
+          events_file, result_file, result_state, total_chars,
+          created_at, started_at, updated_at
+        ) VALUES (?, 'grp-cf24', 1, 1, 'codex_run', 'cancel_failed', 'antigravity', 0,
+          '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?)
+      `).run(`job-20261227-cf2400${String(i).padStart(6, "0")}`, nowIso, nowIso, nowIso);
+    }
+    const ovCf24 = buildOverviewSnapshot({ group_id: "grp-cf24", limit: 10 });
+    assert.equal(
+      ovCf24.attention.filter((a) => a.kind === "cancel_failed").length,
+      24,
+      "P1-A06: All 24 cancel_failed alerts MUST be preserved in attention"
+    );
+
+    // P1-A09 & P1-A10 & P2-A06: >200 jobs in group sees newest job in Live window,
+    // equal-size replacement busts windowFingerprint, and group_id+ungrouped throws INVALID_ARGUMENTS!
+    assert.throws(
+      () => buildGraphTimeline({ group_id: "grp-205", ungrouped: true }),
+      (err) => err?.errorCode === "INVALID_ARGUMENTS",
+      "P2-A06: Conflicting group_id + ungrouped MUST throw INVALID_ARGUMENTS"
+    );
+    for (let i = 0; i < 205; i++) {
+      const ts = new Date(now - 500_000 + i * 1000).toISOString();
+      db.prepare(`
+        INSERT INTO jobs (
+          job_id, group_id, revision, cancel_epoch, target, status, caller, depth,
+          params_summary_json, meta_json, progress_json, event_count,
+          events_file, result_file, result_state, total_chars,
+          created_at, started_at, finished_at, updated_at
+        ) VALUES (?, 'grp-205', 1, 0, 'codex_run', 'succeeded', 'antigravity', 0,
+          '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+      `).run(`job-20261227-205000${String(i).padStart(6, "0")}`, ts, ts, ts, ts);
+    }
+    const g205 = buildGraphTimeline({ group_id: "grp-205", window: "latest", limit: 40 });
+    assert.ok(
+      g205.nodes.jobs.some((j) => j.jobId === "job-20261227-205000000204"),
+      "P1-A10: Live window='latest' on >200-job group MUST include newest job #205"
+    );
+    // Insert a mid-window job inside the newest 200 (evicting oldest of 200 -> equal totalEvents, same tail ID, DIFFERENT fingerprint!)
+    const midTs = new Date(now - 500_000 + 180_500).toISOString();
+    db.prepare(`
+      INSERT INTO jobs (
+        job_id, group_id, revision, cancel_epoch, target, status, caller, depth,
+        params_summary_json, meta_json, progress_json, event_count,
+        events_file, result_file, result_state, total_chars,
+        created_at, started_at, finished_at, updated_at
+      ) VALUES ('job-20261227-205mid000001', 'grp-205', 1, 0, 'dsh_run', 'succeeded', 'antigravity', 0,
+        '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(midTs, midTs, midTs, midTs);
+    const g205AfterMid = buildGraphTimeline({
+      group_id: "grp-205",
+      window: "latest",
+      limit: 40,
+      after_event_id: g205.page.latestEventId,
+      window_fingerprint: g205.page.windowFingerprint,
+      known_total: g205.page.totalEvents,
+    });
+    assert.equal(g205AfterMid.page.unchanged, false, "P1-A09: Equal-size mid-window insertion MUST NOT falsely report unchanged=true");
+    // P1-N02: Legacy poll without window_fingerprint MUST NOT falsely return unchanged=true!
+    const g205NoFp = buildGraphTimeline({
+      group_id: "grp-205",
+      window: "latest",
+      limit: 40,
+      after_event_id: g205.page.latestEventId,
+      known_total: g205.page.totalEvents,
+    });
+    assert.equal(g205NoFp.page.unchanged, false, "P1-N02: Poll without window_fingerprint MUST NOT falsely claim unchanged=true");
+
+    // P1-N05: Recovery CTE performance gate on 600 failed jobs (< 150ms!)
+    const perfProj = normalizeWorkspaceKey("D:/perf_rec_proj");
+    db.exec("BEGIN");
+    const insPerf = db.prepare(`INSERT INTO jobs (job_id, root_job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES (?, ?, 1, 0, 'codex_run', 'failed', 'antigravity', 0, '{}', '{"resumable":false}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`);
+    for (let i = 0; i < 600; i++) {
+      const pid = `job-20261227-pf0000${String(i).padStart(6, "0")}`;
+      insPerf.run(pid, pid, nowIso, nowIso, perfProj, perfProj);
+    }
+    db.exec("COMMIT");
+    const perfT0 = Date.now();
+    const perfRec = buildProjectRecoverySnapshot({ project_key: perfProj, limit: 1 });
+    const perfElapsed = Date.now() - perfT0;
+    assert.equal(perfRec.counts.resumableJobs, 0);
+    assert.ok(perfElapsed < 150, `P1-N05: Recovery over 600 failed jobs MUST run in <150ms via O(N) CTE (took ${perfElapsed}ms)`);
+
+    // P1-A13: Recovery authoritative totals before LIMIT & NOT EXISTS active-descendant guard!
+    const recProj = normalizeWorkspaceKey("D:/rec_proj");
+    const rFailOld = "job-20261227-rec000000001";
+    const rAct1 = "job-20261227-rec000000002";
+    const rAct2 = "job-20261227-rec000000003";
+    const tOld = new Date(now - 90_000).toISOString();
+    const tMid = new Date(now - 60_000).toISOString();
+    const tNew = new Date(now - 30_000).toISOString();
+    // rFailOld is failed ancestor of rAct2 (which is still running!)
+    db.prepare(`INSERT INTO jobs (job_id, root_job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES (?, ?, 1, 0, 'codex_run', 'failed', 'antigravity', 0, '{}', '{"sessionId":"s-rec","resumable":true}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(rFailOld, rFailOld, tOld, tOld, recProj, recProj);
+    db.prepare(`INSERT INTO jobs (job_id, root_job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES (?, ?, 1, 0, 'codex_run', 'running', 'antigravity', 0, '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(rAct1, rAct1, tNew, tNew, recProj, recProj);
+    db.prepare(`INSERT INTO jobs (job_id, root_job_id, parent_job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES (?, ?, ?, 1, 0, 'codex_run', 'running', 'antigravity', 0, '{}', '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(rAct2, rFailOld, rFailOld, tMid, tMid, recProj, recProj);
+    // 1 old blocked review buried behind 4 newer plain notes
+    db.prepare(`INSERT INTO board_items (id, revision, title, kind, status, sender, recipient, workspace, workspace_key, content, created_at, updated_at) VALUES ('msg-rec-blk', 1, 'Blocked rev', 'review', 'blocked', 'dsh', 'antigravity', ?, ?, 'blk', ?, ?)`).run(recProj, recProj, tOld, tOld);
+    for (let i = 0; i < 4; i++) {
+      const nts = new Date(now - 5_000 + i * 1000).toISOString();
+      db.prepare(`INSERT INTO board_items (id, revision, title, kind, status, sender, recipient, workspace, workspace_key, content, created_at, updated_at) VALUES (?, 1, 'Note', 'note', 'open', 'antigravity', 'all', ?, ?, 'n', ?, ?)`).run(`msg-rec-note-${i}`, recProj, recProj, nts, nts);
+    }
+    const recSnap = buildProjectRecoverySnapshot({ project_key: recProj, limit: 1 });
+    assert.equal(recSnap.counts.activeJobs, 2, "P1-A13: counts.activeJobs MUST reflect true SQL count before LIMIT");
+    assert.equal(recSnap.counts.resumableJobs, 0, "P1-A13: Failed ancestor with active descendant MUST NOT be recommended for resume even at limit=1");
+    assert.equal(recSnap.counts.blockedItems, 1, "P1-A13: Old blocked item MUST NOT be buried by newer notes");
+    assert.equal(recSnap.counts.pendingReviews, 1, "P1-A13: Old pending review MUST NOT be buried by newer notes");
+
+    // P1-R03: Recovery SQL COUNT(*), LIMIT, and JS session eligibility MUST match 100%!
+    const eligProj = normalizeWorkspaceKey("D:/elig_proj");
+    const wtCleanedPath = path.join(auditDir, "wt-cleaned-p1r03");
+    db.prepare(`INSERT INTO worktrees (path, branch, repo_root, repo_root_key, base_commit, owner_job_id, current_job_id, owner_caller, status, created_at, updated_at) VALUES (?, 'b-cln', ?, ?, 'ccc', 'job-20261227-el0000000004', 'job-20261227-el0000000004', 'antigravity', 'cleaned', ?, ?)`).run(wtCleanedPath, eligProj, eligProj, tNew, tNew);
+    // 1. resumable:true WITHOUT sessionId -> NOT resumable
+    db.prepare(`INSERT INTO jobs (job_id, root_job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES ('job-20261227-el0000000001', 'job-20261227-el0000000001', 1, 0, 'codex_run', 'failed', 'antigravity', 0, '{}', '{"resumable":true}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(tNew, tNew, eligProj, eligProj);
+    // 2. whitespace sessionId -> NOT resumable
+    db.prepare(`INSERT INTO jobs (job_id, root_job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES ('job-20261227-el0000000002', 'job-20261227-el0000000002', 1, 0, 'codex_run', 'failed', 'antigravity', 0, '{}', '{"sessionId":"   ","resumable":true}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(tNew, tNew, eligProj, eligProj);
+    // 3. sessionId:false + resumable:true -> NOT resumable
+    db.prepare(`INSERT INTO jobs (job_id, root_job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES ('job-20261227-el0000000003', 'job-20261227-el0000000003', 1, 0, 'codex_run', 'failed', 'antigravity', 0, '{}', '{"sessionId":false,"resumable":true}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(tNew, tNew, eligProj, eligProj);
+    // 4. newer job with cleaned worktree via params_summary_json.worktree_path (worktree_id=NULL) -> MUST NOT consume LIMIT slot!
+    db.prepare(`INSERT INTO jobs (job_id, root_job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES ('job-20261227-el0000000004', 'job-20261227-el0000000004', 1, 0, 'codex_run', 'failed', 'antigravity', 0, ?, '{"sessionId":"sid-cln","resumable":true}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(JSON.stringify({ worktree_path: wtCleanedPath }), tNew, tNew, eligProj, eligProj);
+    // 4b. P1-4-01: Tab/newline & full-width \u3000 whitespace sessionIds MUST be rejected in SQL!
+    db.prepare(`INSERT INTO jobs (job_id, root_job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES ('job-20261227-el0000000006', 'job-20261227-el0000000006', 1, 0, 'codex_run', 'failed', 'antigravity', 0, '{}', '{"sessionId":"\\t\\n"}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(tNew, tNew, eligProj, eligProj);
+    db.prepare(`INSERT INTO jobs (job_id, root_job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES ('job-20261227-el0000000007', 'job-20261227-el0000000007', 1, 0, 'codex_run', 'failed', 'antigravity', 0, '{}', ?, '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(JSON.stringify({ sessionId: "\u3000" }), tNew, tNew, eligProj, eligProj);
+    // 4c. P1-4-01: whitespace meta.sessionId + valid progress.sessionId MUST match cleanly in BOTH SQL and JS!
+    db.prepare(`INSERT INTO jobs (job_id, root_job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES ('job-20261227-el0000000008', 'job-20261227-el0000000008', 1, 0, 'codex_run', 'failed', 'antigravity', 0, '{}', '{"sessionId":"  "}', '{"sessionId":"valid-from-progress"}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(tMid, tMid, eligProj, eligProj);
+    // 5. older truly valid resumable job
+    db.prepare(`INSERT INTO jobs (job_id, root_job_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key) VALUES ('job-20261227-el0000000005', 'job-20261227-el0000000005', 1, 0, 'codex_run', 'failed', 'antigravity', 0, '{}', '{"sessionId":"sid-valid","resumable":true}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)`).run(tOld, tOld, eligProj, eligProj);
+    const eligSnap = buildProjectRecoverySnapshot({ project_key: eligProj, limit: 1 });
+    assert.equal(eligSnap.counts.resumableJobs, 2, "P1-R03/P1-4-01: Exactly 2 truly valid session jobs MUST be counted (el08 + el05)");
+    assert.equal(eligSnap.resumableJobs.length, 1, "P1-R03/P1-4-01: Invalid/cleaned jobs MUST NOT consume LIMIT=1 slot");
+    assert.equal(eligSnap.resumableJobs[0]?.jobId, "job-20261227-el0000000008");
+    assert.equal(eligSnap.resumableJobs[0]?.sessionId, "valid-from-progress");
+  } finally {
+    closeAllDbs();
+    if (prevDataDir === undefined) delete process.env.AGENT_BRIDGE_DATA_DIR;
+    else process.env.AGENT_BRIDGE_DATA_DIR = prevDataDir;
+    if (prevDbPath === undefined) delete process.env.AGENT_BRIDGE_DB_PATH;
+    else process.env.AGENT_BRIDGE_DB_PATH = prevDbPath;
+    if (prevCfgPath === undefined) delete process.env.AGENT_BRIDGE_CONFIG_PATH;
+    else process.env.AGENT_BRIDGE_CONFIG_PATH = prevCfgPath;
+    if (prevCaller === undefined) delete process.env.BRIDGE_CALLER;
+    else process.env.BRIDGE_CALLER = prevCaller;
+  }
+
+  console.log("   [v1.14 Audit Hardening] P0-A01..A04, P1-A01..A14 & P2-A01..A07 gates ALL PASSED.");
 }
 
 main().catch((err) => {

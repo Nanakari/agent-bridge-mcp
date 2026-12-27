@@ -85,9 +85,15 @@ export interface ReplayCoverage {
 
 export interface GraphTimelineRequest {
   group_id?: string;
+  ungrouped?: boolean;
+  project_key?: string;
   root_job_id?: string;
   job_id?: string;
   until?: string;
+  window?: "oldest" | "latest";
+  after_event_id?: string;
+  window_fingerprint?: string;
+  known_total?: number;
   offset?: number;
   limit?: number;
 }
@@ -95,6 +101,7 @@ export interface GraphTimelineRequest {
 export interface GraphTimelinePayload {
   scope: {
     groupId: string | null;
+    projectKey?: string | null;
     rootJobId: string | null;
     until: string | null;
   };
@@ -106,11 +113,18 @@ export interface GraphTimelinePayload {
   edges: GraphEdge[];
   events: ReplayEvent[];
   page: {
+    window?: "oldest" | "latest";
     offset: number;
     limit: number;
     totalEvents: number;
     hasMore: boolean;
+    hasEarlier?: boolean;
     nextOffset: number | null;
+    latestEventId?: string | null;
+    latestEventTs?: string | null;
+    windowFingerprint?: string | null;
+    incremental?: boolean;
+    unchanged?: boolean;
   };
   coverage: ReplayCoverage;
 }

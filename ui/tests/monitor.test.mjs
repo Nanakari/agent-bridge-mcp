@@ -19,6 +19,7 @@ import {
 } from "../src/graph/replayEngine.ts";
 import { nextFontScale, nextThemePreference, resolveEffectiveTheme } from "../src/visual/theme.ts";
 import { fmtDuration, fmtTokens, toSafeFileUri } from "../src/contracts/monitor.ts";
+import { buildJobQuoteText, resumeDraftSignature } from "../src/detail/quote.ts";
 import {
   McpAppTransport,
   redactSecretDeep,
@@ -356,7 +357,7 @@ test("board delta merge tracks unreadCount when unfollowed and graph freezes pos
   });
   state = monitorReducer(state, { type: "APPLY_GRAPH_TIMELINE", payload: mkGraph(3), scopeEpoch: state.scopeEpoch });
   assert.equal(state.graph.position, 3);
-  state = monitorReducer(state, { type: "SET_REPLAY_STATE", patch: { replayMode: "paused", position: 1, frozenTotal: 3 } });
+  state = monitorReducer(state, { type: "SET_REPLAY_STATE", scopeEpoch: state.scopeEpoch, patch: { replayMode: "paused", position: 1, frozenTotal: 3 } });
   state = monitorReducer(state, { type: "APPLY_GRAPH_TIMELINE", payload: mkGraph(5), scopeEpoch: state.scopeEpoch });
   assert.equal(state.graph.position, 1, "Paused replay position MUST NOT jump when new events arrive");
   assert.equal(state.graph.pendingNewCount, 2);
@@ -866,6 +867,881 @@ test("ReplayIndex rejects misleading non-status parenthetical labels and tracks 
 
   const f3 = idx.at(3);
   assert.equal(f3.broadcastCounts.get("antigravity"), 1);
+});
+
+test("v1.13: OpenFileSupport detection, -32601 caching, sendMessage isError, quote summary contract & resume signature", async () => {
+  // 1. Real Antigravity host handshake (`hostInfo.name = "Antigravity"`) -> supported
+  let reqCalls = 0;
+  const agyHostApp = {
+    onhostcontextchanged: null,
+    ontoolinput: null,
+    ontoolresult: null,
+    onerror: null,
+    async connect() {},
+    getHostContext() { return { theme: "light" }; },
+    getHostCapabilities() { return { updateModelContext: true, message: true }; },
+    getHostVersion() { return { name: "Antigravity", version: "1.0.0" }; },
+    async request() {
+      reqCalls++;
+      return { isError: false };
+    },
+    async sendMessage() {
+      return { isError: true };
+    },
+  };
+  const tAgy = new McpAppTransport("1.13.0", agyHostApp);
+  const capsAgy = await tAgy.connect();
+  assert.equal(capsAgy.canOpenFile, true);
+  assert.equal(capsAgy.openFileSupport, "supported");
+  const openOk = await tAgy.openFile("D:\\repo\\file.ts");
+  assert.equal(openOk.ok, true);
+  assert.equal(reqCalls, 1);
+  // P2-04: sendMessage returning { isError: true } MUST report false!
+  assert.equal(await tAgy.sendMessage("hello"), false, "sendMessage with isError=true MUST return false");
+  tAgy.dispose();
+
+  // 2. Host with generic hostVersion.name but ctx.hostName = "Google Antigravity" MUST NOT be masked by short-circuit
+  const ctxHostApp = {
+    onhostcontextchanged: null,
+    ontoolinput: null,
+    ontoolresult: null,
+    onerror: null,
+    async connect() {},
+    getHostContext() { return { theme: "dark", hostName: "Google Antigravity" }; },
+    getHostCapabilities() { return { updateModelContext: true, message: false }; },
+    getHostVersion() { return { name: "generic" }; },
+  };
+  const tCtx = new McpAppTransport("1.13.0", ctxHostApp);
+  const capsCtx = await tCtx.connect();
+  assert.equal(capsCtx.openFileSupport, "supported");
+  assert.equal(capsCtx.canOpenFile, true);
+  tCtx.dispose();
+
+  // 3. Lookalike host "not-antigravity" MUST NOT false-positive as supported; -32601 caches unsupported permanently
+  let unsupportedRpcCalls = 0;
+  const genericApp = {
+    onhostcontextchanged: null,
+    ontoolinput: null,
+    ontoolresult: null,
+    onerror: null,
+    async connect() {},
+    getHostContext() { return { theme: "dark" }; },
+    getHostCapabilities() { return { updateModelContext: false, message: false }; },
+    getHostVersion() { return { name: "not-antigravity" }; },
+    async request() {
+      unsupportedRpcCalls++;
+      const err = new Error("Method not found");
+      err.code = -32601;
+      throw err;
+    },
+  };
+  const tGeneric = new McpAppTransport("1.13.0", genericApp);
+  const capsGen = await tGeneric.connect();
+  assert.equal(capsGen.canOpenFile, false);
+  assert.equal(capsGen.openFileSupport, "unknown");
+  const firstTry = await tGeneric.openFile("D:\\repo\\file.ts");
+  assert.equal(firstTry.ok, false);
+  assert.equal(firstTry.unsupported, true);
+  assert.equal(unsupportedRpcCalls, 1);
+  // Second attempt uses cached unsupported state without sending another RPC
+  const secondTry = await tGeneric.openFile("D:\\repo\\file.ts");
+  assert.equal(secondTry.ok, false);
+  assert.equal(secondTry.unsupported, true);
+  assert.equal(unsupportedRpcCalls, 1, "Cached unsupported MUST NOT re-probe host");
+  tGeneric.dispose();
+
+  // 4. Global View returning { isError: true } reports surface/file unavailable without caching permanent unsupported
+  const globalViewApp = {
+    onhostcontextchanged: null,
+    ontoolinput: null,
+    ontoolresult: null,
+    onerror: null,
+    async connect() {},
+    getHostContext() { return { theme: "dark" }; },
+    getHostCapabilities() { return {}; },
+    getHostVersion() { return { name: "agy" }; },
+    async request() {
+      return { isError: true };
+    },
+  };
+  const tGlobal = new McpAppTransport("1.13.0", globalViewApp);
+  const capsGlobal = await tGlobal.connect();
+  assert.equal(capsGlobal.openFileSupport, "supported");
+  const gvRes = await tGlobal.openFile("D:\\repo\\file.ts");
+  assert.equal(gvRes.ok, false);
+  assert.equal(gvRes.unsupported, false);
+  assert.equal(gvRes.reason, "SURFACE_OR_FILE_UNAVAILABLE");
+  tGlobal.dispose();
+
+  // 5. P0-02 & P2-04: buildJobQuoteText real behavioral assertions (changedFiles=0, positive, error string, privacy toggle)
+  const failedJob = makeJob({
+    status: "failed",
+    displayTitle: "鉴权并发检查",
+    summary: { executionStatus: "failed", changedFiles: 0, verification: { status: "unknown", source: "none" }, delivery: { status: "none", worktreePath: null }, warnings: [], nextAction: "job_result" },
+    error: "HTTP 429 rate limited",
+    meta: { worktree: { branch: "bridge/wt-1", path: "C:\\secret\\local\\wt-1" } },
+  });
+  const sumHidden = buildJobQuoteText({ job: failedJob, mode: "summary", includeMetaIds: false, resultContent: "" });
+  assert.ok(sumHidden.includes("改动文件数：0"), "changedFiles=0 MUST be shown in summary mode");
+  assert.ok(sumHidden.includes("错误：HTTP 429 rate limited"), "job.error string MUST be shown in summary mode");
+  assert.ok(!sumHidden.includes(failedJob.jobId), "Job ID must be hidden when includeMetaIds=false");
+  assert.ok(!sumHidden.includes("C:\\secret\\local"), "Local absolute path must be hidden when includeMetaIds=false");
+  assert.ok(sumHidden.includes("Worktree 分支：bridge/wt-1"));
+
+  const sumWithMeta = buildJobQuoteText({ job: failedJob, mode: "summary", includeMetaIds: true, resultContent: "" });
+  assert.ok(sumWithMeta.includes(`Job ID: ${failedJob.jobId}`));
+  assert.ok(sumWithMeta.includes(`Session ID: ${failedJob.sessionId}`));
+  assert.ok(sumWithMeta.includes("C:\\secret\\local\\wt-1"));
+
+  const excerptErr = buildJobQuoteText({ job: failedJob, mode: "excerpt", includeMetaIds: false, resultContent: null, resultError: "网络断开" });
+  assert.ok(excerptErr.includes("产出正文加载失败：网络断开"));
+
+  const excerptOk = buildJobQuoteText({ job: makeJob({ status: "succeeded", error: null }), mode: "excerpt", includeMetaIds: false, resultContent: "最终结论：已定位 2 处竞态" });
+  assert.ok(excerptOk.includes("最终结论：已定位 2 处竞态"));
+
+  // 6. P2-05: resumeDraftSignature detects prompt/timeout edits vs verbatim retries
+  const sig1 = resumeDraftSignature("继续排查", 600);
+  const sig2 = resumeDraftSignature("继续排查", 600);
+  const sig3 = resumeDraftSignature("改查另一个文件", 600);
+  const sig4 = resumeDraftSignature("继续排查", 900);
+  assert.equal(sig1, sig2);
+  assert.notEqual(sig1, sig3);
+  assert.notEqual(sig1, sig4);
+
+  // 7. P2-06: Quote preview surfaces integrity/missing/expired errors instead of "暂无产出正文" or stale cached text!
+  const digestFailText = buildJobQuoteText({
+    job: makeJob({ status: "succeeded", resultState: "committed", error: null }),
+    mode: "excerpt",
+    includeMetaIds: false,
+    resultContent: "",
+    resultPayload: { ok: false, resultCommitted: true, digestMismatch: true, error: "SHA-256 mismatch" },
+  });
+  assert.ok(digestFailText.includes("SHA-256"), `P2-06: digestMismatch must surface explicitly, got: ${digestFailText}`);
+  assert.ok(!digestFailText.includes("暂无产出正文"));
+
+  const missingText = buildJobQuoteText({
+    job: makeJob({ status: "succeeded", resultState: "committed", error: null }),
+    mode: "excerpt",
+    includeMetaIds: false,
+    resultContent: "",
+    resultPayload: { ok: false, resultCommitted: true, resultMissing: true },
+  });
+  assert.ok(missingText.includes("磁盘上缺失"));
+
+  const expiredWithStaleText = buildJobQuoteText({
+    job: makeJob({ status: "succeeded", resultState: "expired", error: null }),
+    mode: "excerpt",
+    includeMetaIds: false,
+    resultContent: "OLD_STALE_CONTENT_AFTER_GC",
+  });
+  assert.ok(expiredWithStaleText.includes("已过期清理"));
+  assert.ok(!expiredWithStaleText.includes("OLD_STALE_CONTENT_AFTER_GC"), "P2-06: Expired job MUST NOT quote stale cached body");
+
+  // 8. P2-06 & P2-07: Scheduler does not reuse failed/expired result cache AND sends ungrouped=true on boardList & graphTimeline!
+  const storeP2 = new MonitorStore();
+  const capturedReqs = [];
+  let outputFetchCount = 0;
+  const mockTransportP2 = {
+    async connect() { return { canOpenFile: false, canAttachContext: false, canSendMessage: false }; },
+    subscribe() { return () => {}; },
+    dispose() {},
+    async request(op, input) {
+      capturedReqs.push({ op, input });
+      if (op === "jobDetail" && input.part === "output") {
+        outputFetchCount++;
+        return {
+          part: "output",
+          result: outputFetchCount === 1
+            ? { ok: false, resultCommitted: true, digestMismatch: true, content: "", totalChars: 0, hasMore: false, nextOffset: null }
+            : { ok: true, resultCommitted: true, content: "verified-body", totalChars: 13, hasMore: false, nextOffset: null },
+        };
+      }
+      if (op === "boardList") return { items: [], removedIds: [], nextCursor: null, hasMore: false, watermark: 1, totalMatched: 0 };
+      if (op === "graphTimeline") return { agents: [], jobs: [], boards: [], edges: [], events: [], coverage: { complete: true, eventsExpiredJobIds: [], overflowedJobIds: [], historicalBoardPartial: false, truncated: false, totalEvents: 0 }, page: { offset: 0, limit: 400, totalEvents: 0, hasMore: false } };
+      return {};
+    },
+  };
+  const schedP2 = new QueryScheduler(mockTransportP2, storeP2);
+  storeP2.dispatch({ type: "SELECT_JOB", jobId: "j-p2-06" });
+  await schedP2.fetchJobDetail("j-p2-06", "output");
+  // Second fetch MUST NOT be skipped because first payload had ok:false / digestMismatch!
+  await schedP2.fetchJobDetail("j-p2-06", "output");
+  assert.equal(outputFetchCount, 2, "P2-06: Failed integrity result MUST NOT be treated as valid cache");
+  // Now result is verified ok -> third fetch uses cache (stays 2)
+  await schedP2.fetchJobDetail("j-p2-06", "output");
+  assert.equal(outputFetchCount, 2);
+  // Once overview updates job to resultState='expired', cache MUST be invalidated (count -> 3)!
+  storeP2.dispatch({
+    type: "APPLY_OVERVIEW",
+    scopeEpoch: storeP2.getState().scopeEpoch,
+    snapshot: {
+      scope: { kind: "all" },
+      jobs: [makeJob({ jobId: "j-p2-06", status: "succeeded", resultState: "expired" })],
+      groups: [],
+      stats: { active: 0, queued: 0, succeeded: 1, failed: 0, total: 1 },
+      hasMore: false,
+      nextCursor: null,
+      generatedAt: new Date().toISOString(),
+    },
+  });
+  await schedP2.fetchJobDetail("j-p2-06", "output");
+  assert.equal(outputFetchCount, 3, "P2-06: GC-expired resultState MUST invalidate cached output");
+
+  // P2-07: Ungrouped scope sends ungrouped:true to boardList AND graphTimeline!
+  storeP2.dispatch({ type: "SET_SCOPE", scope: { kind: "ungrouped" } });
+  await schedP2.pollBoard({ mode: "replace" });
+  await schedP2.fetchGraphTimeline({ jobId: "j-old-target" });
+  const boardReq = capturedReqs.find((r) => r.op === "boardList");
+  const graphReq = capturedReqs.find((r) => r.op === "graphTimeline");
+  assert.equal(boardReq?.input?.ungrouped, true, "P2-07: Ungrouped scope must pass ungrouped=true to boardList");
+  assert.equal(graphReq?.input?.ungrouped, true, "P2-07: Ungrouped scope must pass ungrouped=true to graphTimeline");
+  assert.equal(graphReq?.input?.job_id, "j-old-target", "P2-07: Replay target job_id must be passed to graphTimeline");
+  schedP2.stop();
+});
+
+test("v1.14 Phase 1 (P0-02/03/05/06): activeJobs/globalSummary/scopeSummary separation & Graph Live incremental polling", async () => {
+  const store = new MonitorStore(createInitialState({ theme: "auto", fontScale: "normal", reduceMotion: false }));
+
+  // 1. P0-02/P0-03/P0-05: Active job stays pinned first, globalSummary & scopeSummary remain distinct
+  const activeOld = makeJob({ jobId: "job-old-cf", groupId: "grp-a", status: "cancel_failed", createdAt: "2026-12-20T00:00:00Z" });
+  const histNew = makeJob({ jobId: "job-new-ok", groupId: "grp-a", status: "succeeded", createdAt: "2026-12-26T12:00:00Z" });
+  store.dispatch({
+    type: "APPLY_OVERVIEW",
+    scopeEpoch: store.getState().scopeEpoch,
+    snapshot: makeSnapshot([activeOld, histNew], {
+      activeJobs: [activeOld],
+      globalSummary: {
+        storage: "sqlite-wal",
+        maxConcurrent: 8,
+        total: 50,
+        activeCount: 4,
+        counts: { running: 3, cancel_failed: 1, succeeded: 46 },
+      },
+      scopeSummary: {
+        total: 10,
+        activeCount: 1,
+        counts: { cancel_failed: 1, succeeded: 9 },
+      },
+      summary: {
+        storage: "sqlite-wal",
+        maxConcurrent: 8,
+        total: 50,
+        activeCount: 4,
+        counts: { running: 3, cancel_failed: 1, succeeded: 46 },
+      },
+    }),
+  });
+  assert.deepEqual(store.getState().activeJobIds, ["job-old-cf"]);
+  assert.equal(store.getState().scopeSummary.activeCount, 1);
+  assert.equal(store.getState().globalSummary.activeCount, 4);
+  assert.equal(store.getState().globalSummary.maxConcurrent, 8);
+
+  // Append page 2 of history MUST NOT clobber activeJobIds, scopeSummary, or globalSummary
+  const histOlder = makeJob({ jobId: "job-older-ok", groupId: "grp-a", status: "succeeded", createdAt: "2026-12-19T00:00:00Z" });
+  store.dispatch({
+    type: "APPLY_OVERVIEW",
+    scopeEpoch: store.getState().scopeEpoch,
+    append: true,
+    snapshot: makeSnapshot([histOlder], {
+      activeJobs: [],
+    }),
+  });
+  assert.deepEqual(store.getState().activeJobIds, ["job-old-cf"]);
+  assert.deepEqual(store.getState().jobOrder, ["job-old-cf", "job-new-ok", "job-older-ok"]);
+  assert.equal(store.getState().scopeSummary.activeCount, 1);
+  assert.equal(store.getState().globalSummary.activeCount, 4);
+
+  // 2. P0-06: Graph Live uses window="latest", sends after_event_id incrementally, tracks pendingNewCount past 400 events, and stops on tab leave
+  const graphCalls = [];
+  let totalNow = 450;
+  const mockGraphTransport = {
+    async connect() { return { canOpenFile: false, canAttachContext: false, canSendMessage: false }; },
+    subscribe() { return () => {}; },
+    dispose() {},
+    async request(op, input) {
+      if (op === "overview") return makeSnapshot([]);
+      if (op === "graphTimeline") {
+        graphCalls.push(input);
+        const allTail = [
+          { id: "e449", ts: "2026-12-26T10:09:59Z", source: "job", kind: "submitted", label: "e449", fidelity: "recorded" },
+          { id: "e450", ts: "2026-12-26T10:10:00Z", source: "job", kind: "started", label: "e450", fidelity: "recorded" },
+          { id: "e451", ts: "2026-12-26T10:10:01Z", source: "job", kind: "submitted", label: "e451", fidelity: "recorded" },
+          { id: "e452", ts: "2026-12-26T10:10:02Z", source: "job", kind: "started", label: "e452", fidelity: "recorded" },
+          { id: "e453", ts: "2026-12-26T10:10:03Z", source: "job", kind: "submitted", label: "e453", fidelity: "recorded" },
+          { id: "e454", ts: "2026-12-26T10:10:04Z", source: "job", kind: "started", label: "e454", fidelity: "recorded" },
+          { id: "e455", ts: "2026-12-26T10:10:05Z", source: "job", kind: "finished", label: "e455", fidelity: "recorded" },
+        ];
+        const visibleCount = totalNow - 448;
+        const currentWindow = allTail.slice(0, visibleCount);
+        const latestId = currentWindow[currentWindow.length - 1].id;
+        if (input.after_event_id) {
+          const idx = currentWindow.findIndex((e) => e.id === input.after_event_id);
+          if (idx === currentWindow.length - 1) {
+            return {
+              scope: { groupId: null, rootJobId: null, until: null },
+              nodes: { agents: [], jobs: [], boards: [] },
+              edges: [],
+              events: [],
+              page: { window: "latest", offset: totalNow - 400, limit: 400, totalEvents: totalNow, hasMore: false, hasEarlier: true, nextOffset: null, latestEventId: latestId, incremental: true, unchanged: true },
+              coverage: { complete: false, eventsExpiredJobIds: [], overflowedJobIds: [], historicalBoardPartial: false, truncated: true, totalEvents: totalNow },
+            };
+          }
+          if (idx >= 0) {
+            return {
+              scope: { groupId: null, rootJobId: null, until: null },
+              nodes: { agents: [], jobs: [], boards: [] },
+              edges: [],
+              events: currentWindow.slice(idx + 1),
+              page: { window: "latest", offset: totalNow - 400, limit: 400, totalEvents: totalNow, hasMore: false, hasEarlier: true, nextOffset: null, latestEventId: latestId, incremental: true, unchanged: false },
+              coverage: { complete: false, eventsExpiredJobIds: [], overflowedJobIds: [], historicalBoardPartial: false, truncated: true, totalEvents: totalNow },
+            };
+          }
+        }
+        return {
+          scope: { groupId: null, rootJobId: null, until: null },
+          nodes: { agents: [], jobs: [], boards: [] },
+          edges: [],
+          events: currentWindow,
+          page: { window: "latest", offset: totalNow - 400, limit: 400, totalEvents: totalNow, hasMore: false, hasEarlier: true, nextOffset: null, latestEventId: latestId, incremental: false, unchanged: false },
+          coverage: { complete: false, eventsExpiredJobIds: [], overflowedJobIds: [], historicalBoardPartial: false, truncated: true, totalEvents: totalNow },
+        };
+      }
+      return {};
+    },
+  };
+
+  const sched = new QueryScheduler(mockGraphTransport, store, {
+    activeOverviewMs: 60_000,
+    idleOverviewMs: 60_000,
+    activeGraphMs: 25,
+  });
+  try {
+    store.dispatch({ type: "SET_TAB", tab: "graph" });
+    sched.start();
+    await sched.fetchGraphTimeline();
+    assert.equal(graphCalls[0].window, "latest");
+    assert.equal(store.getState().graph.payload?.events.length, 2);
+
+    // Advance live total to 452 and wait for automatic Live poll timer to fire!
+    totalNow = 452;
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(graphCalls.length >= 2, "P0-06: Graph tab MUST auto-poll in Live mode");
+    assert.ok(graphCalls.some((c) => c.after_event_id === "e450"), "P0-06: Live poll MUST send after_event_id cursor");
+    assert.equal(store.getState().graph.payload?.events.map((e) => e.id).join(","), "e449,e450,e451,e452");
+    assert.equal(store.getState().graph.position, 4);
+
+    // Pause replay and advance total to 455 -> position stays frozen, pendingNewCount accurately becomes 3 (even past 400 totalEvents!)
+    store.dispatch({ type: "SET_REPLAY_STATE", scopeEpoch: store.getState().scopeEpoch, patch: { replayMode: "paused", position: 2, frozenTotal: 4 } });
+    totalNow = 455;
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(store.getState().graph.position, 2, "Paused replay position MUST remain frozen");
+    assert.equal(store.getState().graph.pendingNewCount, 3, "P0-06: pendingNewCount MUST use totalEvents even when > 400");
+
+    // Leaving graph tab MUST immediately stop graph polling
+    store.dispatch({ type: "SET_TAB", tab: "overview" });
+    sched.onTabChanged("overview");
+    const countAfterLeave = graphCalls.length;
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(graphCalls.length, countAfterLeave, "P0-06: Switching off graph tab MUST stop graph polling");
+  } finally {
+    sched.stop();
+  }
+});
+
+test("v1.14 Phase 2 (P0-08/11/12/13/14/15): project_key filter, on-demand resources (zero auto-poll), recovery state & unverified delivery copy", async () => {
+  const store = new MonitorStore(createInitialState({ theme: "auto", fontScale: "normal", reduceMotion: false }));
+  const reqs = [];
+  const mockTransport = {
+    async connect() { return { canOpenFile: false, canAttachContext: false, canSendMessage: false }; },
+    subscribe() { return () => {}; },
+    dispose() {},
+    async request(op, input) {
+      reqs.push({ op, input });
+      if (op === "overview") {
+        return makeSnapshot([
+          makeJob({
+            jobId: "job-p2-act",
+            status: "running",
+            activity: {
+              phase: "editing",
+              label: "正在修改 lib/jobs.mjs",
+              heartbeatState: "healthy",
+              heartbeatAgeMs: 4000,
+              lastBusinessEventAt: "2026-12-27T10:00:00Z",
+              businessEventAgeMs: 2000,
+              stale: false,
+              tone: "active",
+            },
+          }),
+        ], {
+          resources: {
+            serverPid: 1234,
+            serverRssMB: 88.5,
+            concurrency: { active: 1, max: 8 },
+            workers: { activeCount: 1, reportedCount: 1, totalRssMB: 24.2, totalCpuTimeMs: 510 },
+            disk: null,
+            sampledAt: "2026-12-27T10:00:05Z",
+          },
+          projects: [
+            { key: "d:\\repo-a", kind: "repo", path: "D:\\repo-a", label: "repo-a", activeJobs: 1, totalJobs: 3, pendingDeliveries: 1, blockedItems: 0, latestAt: "2026-12-27T10:00:05Z" },
+          ],
+          recovery: {
+            workspace: "D:\\repo-a",
+            projectKey: "d:\\repo-a",
+            projectLabel: "repo-a",
+            matchedBy: "project_key",
+            generatedAt: "2026-12-27T10:00:05Z",
+            counts: { completedJobs: 2, activeJobs: 1, resumableJobs: 1, pendingDeliveries: 1, blockedItems: 0, pendingReviews: 0, recentHandoffs: 0 },
+            activeJobs: [],
+            resumableJobs: [],
+            pendingDeliveries: [],
+            blockedItems: [],
+            pendingReviews: [],
+            recentHandoffs: [],
+            recommendedActions: [],
+          },
+        });
+      }
+      if (op === "resources") {
+        return {
+          serverPid: 1234,
+          serverRssMB: 88.5,
+          concurrency: { active: 1, max: 8 },
+          workers: { activeCount: 1, reportedCount: 1, totalRssMB: 24.2, totalCpuTimeMs: 510 },
+          children: { sampledCount: 1, totalRssMB: 145.0 },
+          activeProcesses: [
+            { jobId: "job-p2-act", target: "codex_run", title: "Task", status: "running", workerPid: 2001, workerRssMB: 24.2, workerCpuTimeMs: 510, childPid: 2002, childRssMB: 145.0 },
+          ],
+          disk: { dataDir: "D:\\data", sqliteMB: 1.2, jobsMB: 3.4, logsMB: 0.5, worktreesMB: 10.0, totalMB: 15.1, truncated: false, sampledAt: "2026-12-27T10:00:06Z", cached: false },
+          sampledAt: "2026-12-27T10:00:06Z",
+        };
+      }
+      return {};
+    },
+  };
+
+  const sched = new QueryScheduler(mockTransport, store, { activeOverviewMs: 60_000, idleOverviewMs: 60_000 });
+  try {
+    // 1. P0-12: Setting projectKey passes project_key on overview poll & populates resources/projects/recovery
+    store.dispatch({ type: "SET_SCOPE", scope: { kind: "recent", groupId: null, projectKey: "d:\\repo-a" } });
+    await sched.pollOverview({ interactive: true });
+    assert.equal(reqs.length, 1);
+    assert.equal(reqs[0].op, "overview");
+    assert.equal(reqs[0].input.project_key, "d:\\repo-a");
+    assert.equal(store.getState().resources?.serverRssMB, 88.5);
+    assert.equal(store.getState().projects.length, 1);
+    assert.equal(store.getState().recovery?.counts.pendingDeliveries, 1);
+    // P0-11: Overview polling MUST NEVER trigger mode="resources" automatically!
+    assert.equal(reqs.some((r) => r.op === "resources"), false);
+
+    // 2. P0-11: Explicit on-demand fetchDetailedResources calls mode="resources" once
+    await sched.fetchDetailedResources(true);
+    const resCall = reqs.find((r) => r.op === "resources");
+    assert.ok(resCall && resCall.input.mode === "resources" && resCall.input.force_disk_refresh === true);
+    assert.equal(store.getState().detailedResources?.children.totalRssMB, 145.0);
+    assert.equal(store.getState().detailedResources?.disk.totalMB, 15.1);
+
+    // 3. P0-15: Built HTML MUST NOT contain misleading "策略：验证后可应用" and MUST warn "未经 Bridge 自动验证"
+    const html = fs.readFileSync(path.join(uiDir, "dist", "monitor.html"), "utf8");
+    const hasStr = (zh) => {
+      const esc = [...zh]
+        .map((ch) => {
+          const cp = ch.codePointAt(0);
+          return cp > 127 ? `\\u${cp.toString(16).padStart(4, "0")}` : ch;
+        })
+        .join("");
+      return html.includes(zh) || html.toLowerCase().includes(esc.toLowerCase());
+    };
+    assert.equal(hasStr("策略：验证后可应用"), false, "P0-15: Misleading '策略：验证后可应用' copy MUST be removed");
+    assert.ok(hasStr("未经 Bridge 自动验证"), "P0-15: Unverified delivery warning MUST be present in bundle");
+    assert.ok(hasStr("正在工作的 Agent"), "P0-08: Active Agents workbench section MUST be present");
+    assert.ok(hasStr("继续上次工作"), "P0-13: Cross-session recovery section MUST be present");
+  } finally {
+    sched.stop();
+  }
+});
+
+test("v1.14 Audit Hardening (P0-A03 / P1-A04 / P1-A05 / P1-A11 / P1-A14): full-tab project_key, scope clear, pagination cap, preservedTail & epoch-safe replay", async () => {
+  const store = new MonitorStore(createInitialState({ theme: "auto", fontScale: "normal", reduceMotion: false }));
+
+  // 1. P1-A14: Healthy snapshot with diagnostic: null MUST clear stale diagnostic
+  store.dispatch({
+    type: "APPLY_OVERVIEW",
+    scopeEpoch: store.getState().scopeEpoch,
+    snapshot: makeSnapshot([
+      makeJob({
+        jobId: "j-diag",
+        status: "running",
+        diagnostic: {
+          category: "heartbeat_stale",
+          headline: "stale",
+          summary: "stale",
+          facts: { cliStatus: "unknown", serviceStatus: "unknown", outputProduced: false, sessionPreserved: false, codeChanges: "not_tracked" },
+          actions: [],
+          rawError: null,
+        },
+      }),
+    ]),
+  });
+  assert.equal(store.getState().jobsById.get("j-diag")?.diagnostic?.category, "heartbeat_stale");
+  store.dispatch({
+    type: "APPLY_OVERVIEW",
+    scopeEpoch: store.getState().scopeEpoch,
+    snapshot: makeSnapshot([makeJob({ jobId: "j-diag", status: "running", diagnostic: null })]),
+  });
+  assert.equal(store.getState().jobsById.get("j-diag")?.diagnostic, null, "P1-A14: diagnostic: null MUST clear stale diagnostic");
+
+  // 2. P0-A03 / P0-N04: SET_SCOPE immediately clears members, attention, recovery, drawer, delivery.counts, board caches
+  //    AND APPLY_HOST_SNAPSHOT rejects late host snapshots after scope switch!
+  store.dispatch({ type: "OPEN_DRAWER", jobId: "j-diag" });
+  store.dispatch({
+    type: "APPLY_DELIVERY_LIST",
+    scopeEpoch: store.getState().scopeEpoch,
+    items: [],
+    counts: { reviewPending: 7, active: 1, applied: 0, cleanupRequired: 0, cleaned: 0, total: 8 },
+    policy: store.getState().policy,
+    nextCursor: null,
+    hasMore: false,
+  });
+  store.dispatch({ type: "TOGGLE_BOARD_EXPAND", id: "msg-old" });
+  store.dispatch({
+    type: "SET_SCOPE",
+    scope: { kind: "recent", groupId: null, projectKey: "d:\\proj-a" },
+  });
+  assert.equal(store.getState().navigation.drawerOpen, false, "P0-A03: SET_SCOPE MUST close stale drawer");
+  assert.equal(store.getState().members.length, 0);
+  assert.equal(store.getState().attention.length, 0);
+  assert.equal(store.getState().recovery, null);
+  assert.equal(store.getState().delivery.counts.total, 0, "P0-N04: SET_SCOPE MUST zero delivery.counts");
+  assert.equal(store.getState().delivery.counts.reviewPending, 0, "P0-N04: SET_SCOPE MUST zero delivery.counts.reviewPending");
+  assert.equal(store.getState().board.expandedIds.size, 0, "P0-N04: SET_SCOPE MUST clear board.expandedIds");
+  assert.equal(store.getState().board.detailsById.size, 0, "P0-N04: SET_SCOPE MUST clear board.detailsById");
+
+  // P0-N04: Late host initial snapshot for old scope MUST be dropped once scopeEpoch > 0!
+  store.dispatch({
+    type: "APPLY_HOST_SNAPSHOT",
+    snapshot: makeSnapshot([makeJob({ jobId: "j-late-host", status: "running" })]),
+  });
+  assert.equal(store.getState().jobOrder.includes("j-late-host"), false, "P0-N04: Late host snapshot MUST NOT pollute switched scope");
+
+  const tabReqs = [];
+  const tabTransport = {
+    async connect() { return { canOpenFile: false, canAttachContext: false, canSendMessage: false }; },
+    subscribe() { return () => {}; },
+    dispose() {},
+    async request(op, input) {
+      tabReqs.push({ op, input });
+      if (op === "boardList") return { items: [], removedIds: [], watermark: 1, nextCursor: null, hasMore: false, totalMatched: 0 };
+      if (op === "worktreeList") return { items: [], counts: { reviewPending: 0, active: 0, applied: 0, cleanupRequired: 0, cleaned: 0, total: 0 }, policy: store.getState().policy, nextCursor: null, hasMore: false };
+      if (op === "graphTimeline") {
+        return {
+          scope: { groupId: null, projectKey: input.project_key || null, rootJobId: null, until: null },
+          nodes: { agents: [], jobs: [], boards: [] },
+          edges: [],
+          events: [{ id: "e1", ts: "2026-12-27T10:00:00Z", source: "job", kind: "submitted", label: "e1", fidelity: "recorded" }],
+          page: { window: "latest", offset: 0, limit: 400, totalEvents: 1, hasMore: false, hasEarlier: false, nextOffset: null, latestEventId: "e1", windowFingerprint: "fp-1", incremental: false, unchanged: false },
+          coverage: { complete: true, eventsExpiredJobIds: [], overflowedJobIds: [], historicalBoardPartial: false, truncated: false, totalEvents: 1 },
+        };
+      }
+      return makeSnapshot([]);
+    },
+  };
+  const sched = new QueryScheduler(tabTransport, store, { activeOverviewMs: 60_000, idleOverviewMs: 60_000, activeGraphMs: 60_000 });
+  try {
+    await sched.pollBoard({ mode: "replace" });
+    await sched.fetchGraphTimeline();
+    await sched.pollDelivery();
+    assert.equal(tabReqs.find((r) => r.op === "boardList")?.input.project_key, "d:\\proj-a", "P0-A03: boardList MUST pass project_key");
+    assert.equal(tabReqs.find((r) => r.op === "graphTimeline")?.input.project_key, "d:\\proj-a", "P0-A03: graphTimeline MUST pass project_key");
+    assert.equal(tabReqs.find((r) => r.op === "worktreeList")?.input.project_key, "d:\\proj-a", "P0-A03: worktreeList MUST pass project_key");
+
+    // 3. P1-A11: Stale SET_REPLAY_STATE from old scopeEpoch MUST NOT overwrite new scope's paused replay!
+    const oldEpoch = store.getState().scopeEpoch;
+    store.dispatch({ type: "SET_SCOPE", scope: { kind: "recent", groupId: null, projectKey: "d:\\proj-b" } });
+    await sched.fetchGraphTimeline();
+    store.dispatch({ type: "SET_REPLAY_STATE", scopeEpoch: store.getState().scopeEpoch, patch: { replayMode: "paused", position: 0, frozenTotal: 1 } });
+    store.dispatch({ type: "SET_REPLAY_STATE", scopeEpoch: oldEpoch, patch: { replayMode: "live" } });
+    assert.equal(store.getState().graph.replayMode, "paused", "P1-A11: Stale scopeEpoch forceLive MUST be dropped");
+
+    // Equal-size rolling window replacement with changed windowFingerprint MUST bump pendingNewCount >= 1
+    store.dispatch({
+      type: "APPLY_GRAPH_TIMELINE",
+      scopeEpoch: store.getState().scopeEpoch,
+      payload: {
+        scope: { groupId: null, projectKey: "d:\\proj-b", rootJobId: null, until: null },
+        nodes: { agents: [], jobs: [], boards: [] },
+        edges: [],
+        events: [{ id: "e2", ts: "2026-12-27T10:00:05Z", source: "job", kind: "submitted", label: "e2", fidelity: "recorded" }],
+        page: { window: "latest", offset: 0, limit: 400, totalEvents: 1, hasMore: false, hasEarlier: false, nextOffset: null, latestEventId: "e2", windowFingerprint: "fp-2", incremental: false, unchanged: false },
+        coverage: { complete: true, eventsExpiredJobIds: [], overflowedJobIds: [], historicalBoardPartial: false, truncated: false, totalEvents: 1 },
+      },
+    });
+    assert.ok(store.getState().graph.pendingNewCount >= 1, "P1-A11: Changed windowFingerprint MUST signal pending new events even at equal totalEvents");
+  } finally {
+    sched.stop();
+  }
+
+  // 4. P1-A04 & P1-A05: preservedTail NEVER keeps formerly-active running job, and >250 append marks historyCapReached without advancing cursor!
+  const capStore = new MonitorStore(createInitialState({ theme: "auto", fontScale: "normal", reduceMotion: false }));
+  const ep = capStore.getState().scopeEpoch;
+  const oldRunning = makeJob({ jobId: "j-old-run", status: "running" });
+  const histBatch1 = Array.from({ length: 245 }, (_, i) => makeJob({ jobId: `j-h-${i}`, status: "succeeded" }));
+  capStore.dispatch({
+    type: "APPLY_OVERVIEW",
+    scopeEpoch: ep,
+    snapshot: makeSnapshot([oldRunning, ...histBatch1], { activeJobs: [oldRunning], page: { nextCursor: "c1", hasMore: true } }),
+  });
+  // Next head poll: oldRunning finished and fell outside head page -> MUST NOT stay in preservedTail as running!
+  capStore.dispatch({
+    type: "APPLY_OVERVIEW",
+    scopeEpoch: ep,
+    snapshot: makeSnapshot(histBatch1.slice(0, 30), { activeJobs: [], page: { nextCursor: "c-head", hasMore: true } }),
+  });
+  assert.equal(capStore.getState().jobOrder.includes("j-old-run"), false, "P1-A05: Formerly-active job MUST NOT stay stuck in preservedTail");
+
+  // Append 20 more terminal items (245 + 20 > 250 cap) -> historyCapReached=true & nextCursor=null!
+  const histBatch2 = Array.from({ length: 20 }, (_, i) => makeJob({ jobId: `j-h2-${i}`, status: "succeeded" }));
+  capStore.dispatch({
+    type: "APPLY_OVERVIEW",
+    scopeEpoch: ep,
+    append: true,
+    snapshot: makeSnapshot(histBatch2, { activeJobs: [], page: { nextCursor: "c2", hasMore: true } }),
+  });
+  assert.equal(capStore.getState().jobOrder.length, 250);
+  assert.equal(capStore.getState().page.historyCapReached, true, "P1-A04: Exceeding 250 cache MUST set historyCapReached");
+  assert.equal(capStore.getState().page.nextCursor, null, "P1-A04: Must NOT advance cursor past discarded items");
+
+  // 5. P1-N03: Exactly 250 terminal items loaded with hasMore=false; 251st arrives on head poll -> MUST set historyCapReached=true!
+  const exact250Store = new MonitorStore(createInitialState({ theme: "auto", fontScale: "normal", reduceMotion: false }));
+  const ep250 = exact250Store.getState().scopeEpoch;
+  const full250 = Array.from({ length: 250 }, (_, i) => makeJob({ jobId: `j-e-${i}`, status: "succeeded" }));
+  exact250Store.dispatch({
+    type: "APPLY_OVERVIEW",
+    scopeEpoch: ep250,
+    snapshot: makeSnapshot(full250, { activeJobs: [], page: { nextCursor: null, hasMore: false } }),
+  });
+  assert.equal(exact250Store.getState().jobOrder.length, 250);
+  assert.equal(Boolean(exact250Store.getState().page.historyCapReached), false);
+  const newest251 = makeJob({ jobId: "j-e-251", status: "succeeded" });
+  exact250Store.dispatch({
+    type: "APPLY_OVERVIEW",
+    scopeEpoch: ep250,
+    snapshot: makeSnapshot([newest251, ...full250.slice(0, 29)], { activeJobs: [], page: { nextCursor: "c-new", hasMore: true } }),
+  });
+  assert.equal(exact250Store.getState().jobOrder.length, 250);
+  assert.equal(exact250Store.getState().page.historyCapReached, true, "P1-N03: Head poll evicting 250th item MUST set historyCapReached=true");
+
+  // 6. P1-N02 / P1-R01: Out-of-order Graph R1/R2/R3 dedup-reuse race in SAME scopeEpoch MUST NOT regress 3 -> 2 nodes!
+  const raceStore = new MonitorStore(createInitialState({ theme: "auto", fontScale: "normal", reduceMotion: false }));
+  let resolveR1 = null;
+  let graphCalls = 0;
+  const raceTransport = {
+    async connect() { return { canOpenFile: false, canAttachContext: false, canSendMessage: false }; },
+    subscribe() { return () => {}; },
+    dispose() {},
+    async request(op, input) {
+      if (op !== "graphTimeline") return makeSnapshot([]);
+      graphCalls++;
+      if (graphCalls === 1) {
+        return {
+          scope: { groupId: null, projectKey: null, rootJobId: null, until: null },
+          nodes: { agents: [], jobs: [{ jobId: "jA", target: "codex_run", status: "succeeded" }], boards: [] },
+          edges: [],
+          events: [{ id: "eA", ts: "2026-12-27T10:00:00Z", source: "job", kind: "submitted", label: "A", fidelity: "recorded" }],
+          page: { window: "latest", offset: 0, limit: 400, totalEvents: 1, hasMore: false, hasEarlier: false, nextOffset: null, latestEventId: "eA", windowFingerprint: "fp-A", incremental: false, unchanged: false },
+          coverage: { complete: true, eventsExpiredJobIds: [], overflowedJobIds: [], historicalBoardPartial: false, truncated: false, totalEvents: 1 },
+        };
+      }
+      if (graphCalls === 2) {
+        // Delayed fallback full window R1 (2 jobs) shared by R3 via dedup!
+        return await new Promise((resolve) => {
+          resolveR1 = () =>
+            resolve({
+              scope: { groupId: null, projectKey: null, rootJobId: null, until: null },
+              nodes: { agents: [], jobs: [{ jobId: "jA", target: "codex_run", status: "succeeded" }, { jobId: "jB", target: "codex_run", status: "succeeded" }], boards: [] },
+              edges: [],
+              events: [
+                { id: "eA", ts: "2026-12-27T10:00:00Z", source: "job", kind: "submitted", label: "A", fidelity: "recorded" },
+                { id: "eB", ts: "2026-12-27T10:00:02Z", source: "job", kind: "submitted", label: "B", fidelity: "recorded" },
+              ],
+              page: { window: "latest", offset: 0, limit: 400, totalEvents: 2, hasMore: false, hasEarlier: false, nextOffset: null, latestEventId: "eB", windowFingerprint: "fp-AB", incremental: false, unchanged: false },
+              coverage: { complete: true, eventsExpiredJobIds: [], overflowedJobIds: [], historicalBoardPartial: false, truncated: false, totalEvents: 2 },
+            });
+        });
+      }
+      // Newer full forceLive R2 returning [A, M, B] with fp-AMB
+      return {
+        scope: { groupId: null, projectKey: null, rootJobId: null, until: null },
+        nodes: { agents: [], jobs: [{ jobId: "jA", target: "codex_run", status: "succeeded" }, { jobId: "jM", target: "dsh_run", status: "succeeded" }, { jobId: "jB", target: "codex_run", status: "succeeded" }], boards: [] },
+        edges: [],
+        events: [
+          { id: "eA", ts: "2026-12-27T10:00:00Z", source: "job", kind: "submitted", label: "A", fidelity: "recorded" },
+          { id: "eM", ts: "2026-12-27T10:00:01Z", source: "job", kind: "submitted", label: "M", fidelity: "recorded" },
+          { id: "eB", ts: "2026-12-27T10:00:02Z", source: "job", kind: "submitted", label: "B", fidelity: "recorded" },
+        ],
+        page: { window: "latest", offset: 0, limit: 400, totalEvents: 3, hasMore: false, hasEarlier: false, nextOffset: null, latestEventId: "eB", windowFingerprint: "fp-AMB", incremental: false, unchanged: false },
+        coverage: { complete: true, eventsExpiredJobIds: [], overflowedJobIds: [], historicalBoardPartial: false, truncated: false, totalEvents: 3 },
+      };
+    },
+  };
+  const raceSched = new QueryScheduler(raceTransport, raceStore, { activeOverviewMs: 60_000, idleOverviewMs: 60_000, activeGraphMs: 60_000, maxParallelReads: 4 });
+  try {
+    await raceSched.fetchGraphTimeline();
+    const pR1 = raceSched.fetchGraphTimeline();
+    const pR2 = raceSched.fetchGraphTimeline({ forceLive: true });
+    // R3 reuses R1's in-flight dedup Promise BEFORE R2 finishes -> MUST inherit R1's older requestSeq!
+    const pR3 = raceSched.fetchGraphTimeline();
+    await pR2;
+    assert.equal(raceStore.getState().graph.payload?.page?.windowFingerprint, "fp-AMB");
+    assert.equal(raceStore.getState().graph.payload?.nodes.jobs.length, 3);
+    resolveR1();
+    await Promise.all([pR1, pR3]);
+    assert.equal(raceStore.getState().graph.payload?.page?.windowFingerprint, "fp-AMB", "P1-R01: Dedup-reused R3 MUST inherit R1 seq and NOT overwrite R2");
+    assert.equal(raceStore.getState().graph.payload?.nodes.jobs.length, 3, "P1-R01: Nodes MUST NOT regress from 3 to 2");
+    assert.equal(raceStore.getState().graph.payload?.events.length, 3);
+  } finally {
+    raceSched.stop();
+  }
+
+  // 7. P2-R02: Same-scope late APPLY_HOST_SNAPSHOT at scopeEpoch=0 MUST NOT overwrite fresher APPLY_OVERVIEW!
+  const hostStore = new MonitorStore(createInitialState({ theme: "auto", fontScale: "normal", reduceMotion: false }));
+  hostStore.dispatch({
+    type: "APPLY_OVERVIEW",
+    scopeEpoch: 0,
+    snapshot: makeSnapshot([makeJob({ jobId: "j-fresh", status: "succeeded" })]),
+  });
+  hostStore.dispatch({
+    type: "APPLY_HOST_SNAPSHOT",
+    snapshot: makeSnapshot([makeJob({ jobId: "j-old-host", status: "running" })]),
+  });
+  assert.deepEqual(hostStore.getState().jobOrder, ["j-fresh"], "P2-R02: Late host snapshot MUST NOT overwrite fresher APPLY_OVERVIEW at epoch 0");
+
+  // 8. P1-4-02: Two concurrent callers sharing the SAME incremental Graph Promise MUST NOT trigger a spurious forceLive!
+  const dupStore = new MonitorStore(createInitialState({ theme: "auto", fontScale: "normal", reduceMotion: false }));
+  let dupGraphCalls = 0;
+  let resolveDupInc = null;
+  const dupTransport = {
+    async connect() { return { canOpenFile: false, canAttachContext: false, canSendMessage: false }; },
+    subscribe() { return () => {}; },
+    dispose() {},
+    async request(op) {
+      if (op !== "graphTimeline") return makeSnapshot([]);
+      dupGraphCalls++;
+      if (dupGraphCalls === 1) {
+        return {
+          scope: { groupId: null, projectKey: null, rootJobId: null, until: null },
+          nodes: { agents: [], jobs: [{ jobId: "j1", target: "codex_run", status: "succeeded" }], boards: [] },
+          edges: [],
+          events: [{ id: "e1", ts: "2026-12-27T10:00:00Z", source: "job", kind: "submitted", label: "1", fidelity: "recorded" }],
+          page: { window: "latest", offset: 0, limit: 400, totalEvents: 1, hasMore: false, hasEarlier: false, nextOffset: null, latestEventId: "e1", windowFingerprint: "fp-1", incremental: false, unchanged: false },
+          coverage: { complete: true, eventsExpiredJobIds: [], overflowedJobIds: [], historicalBoardPartial: false, truncated: false, totalEvents: 1 },
+        };
+      }
+      return await new Promise((resolve) => {
+        resolveDupInc = () =>
+          resolve({
+            scope: { groupId: null, projectKey: null, rootJobId: null, until: null },
+            nodes: { agents: [], jobs: [{ jobId: "j1", target: "codex_run", status: "succeeded" }, { jobId: "j2", target: "dsh_run", status: "succeeded" }], boards: [] },
+            edges: [],
+            events: [{ id: "e2", ts: "2026-12-27T10:00:02Z", source: "job", kind: "submitted", label: "2", fidelity: "recorded" }],
+            page: { window: "latest", offset: 0, limit: 400, totalEvents: 2, hasMore: false, hasEarlier: false, nextOffset: null, latestEventId: "e2", windowFingerprint: "fp-2", incremental: true, unchanged: false },
+            coverage: { complete: true, eventsExpiredJobIds: [], overflowedJobIds: [], historicalBoardPartial: false, truncated: false, totalEvents: 2 },
+          });
+      });
+    },
+  };
+  const dupSched = new QueryScheduler(dupTransport, dupStore, { activeOverviewMs: 60_000, idleOverviewMs: 60_000, activeGraphMs: 60_000, maxParallelReads: 4 });
+  try {
+    await dupSched.fetchGraphTimeline();
+    const c1 = dupSched.fetchGraphTimeline();
+    const c2 = dupSched.fetchGraphTimeline();
+    resolveDupInc();
+    await Promise.all([c1, c2]);
+    assert.equal(dupGraphCalls, 2, "P1-4-02: Shared incremental Promise MUST NOT trigger an extra spurious forceLive call");
+    assert.equal(dupStore.getState().graph.payload?.events.length, 2);
+  } finally {
+    dupSched.stop();
+  }
+
+  // 9. P1-5-01: Board delta poll receiving scopeChanged=true automatically triggers scoped replace and clears exited items!
+  const sigStore = new MonitorStore(createInitialState({ theme: "auto", fontScale: "normal", reduceMotion: false }));
+  sigStore.dispatch({ type: "SET_SCOPE", scope: { kind: "recent", groupId: null, projectKey: "d:\\dyn_parent" } });
+  const sigCalls = [];
+  const sigTransport = {
+    async connect() { return { canOpenFile: false, canAttachContext: false, canSendMessage: false }; },
+    subscribe() { return () => {}; },
+    dispose() {},
+    async request(op, input) {
+      if (op !== "boardList") return makeSnapshot([]);
+      sigCalls.push(input);
+      if (sigCalls.length === 1) {
+        return {
+          items: [{ id: "msg-sub", revision: 1, firstSeq: 1, latestSeq: 1, historicalOnly: false, title: "sub", kind: "note", status: "open", from: "antigravity", to: "all", workspace: "d:\\dyn_parent\\sub", tags: [], commentCount: 0, preview: "p", linkedGroups: [], createdAt: "2026-12-27T00:00:00Z", updatedAt: "2026-12-27T00:00:00Z" }],
+          removedIds: [],
+          watermark: 1,
+          scopeSignature: "sig-v1",
+          scopeChanged: false,
+          nextCursor: null,
+          hasMore: false,
+          totalMatched: 1,
+        };
+      }
+      if (sigCalls.length === 2) {
+        // Delta sees scopeChanged=true!
+        return {
+          items: [],
+          removedIds: [],
+          watermark: 1,
+          scopeSignature: "sig-v2",
+          scopeChanged: true,
+          nextCursor: null,
+          hasMore: false,
+          totalMatched: 0,
+        };
+      }
+      // Automatic replace returns authoritative empty list with sig-v2
+      return {
+        items: [],
+        removedIds: [],
+        watermark: 1,
+        scopeSignature: "sig-v2",
+        scopeChanged: false,
+        nextCursor: null,
+        hasMore: false,
+        totalMatched: 0,
+      };
+    },
+  };
+  const sigSched = new QueryScheduler(sigTransport, sigStore, { activeOverviewMs: 60_000, idleOverviewMs: 60_000 });
+  try {
+    await sigSched.pollBoard({ mode: "replace" });
+    assert.equal(sigStore.getState().board.items.length, 1);
+    assert.equal(sigStore.getState().board.scopeSignature, "sig-v1");
+    // P2-6-01: Expand & cache detail for msg-sub BEFORE scopeChanged replace -> replace MUST prune both!
+    sigStore.dispatch({ type: "TOGGLE_BOARD_EXPAND", id: "msg-sub" });
+    sigStore.dispatch({
+      type: "APPLY_BOARD_DETAIL",
+      scopeEpoch: sigStore.getState().scopeEpoch,
+      filterEpoch: sigStore.getState().boardFilterEpoch,
+      mutationEpoch: sigStore.getState().board.listMutationEpoch,
+      detail: {
+        item: { id: "msg-sub", revision: 1, firstSeq: 1, latestSeq: 1, historicalOnly: false, title: "sub", kind: "note", status: "open", from: "antigravity", to: "all", workspace: "d:\\dyn_parent\\sub", tags: [], content: "body", comments: [], createdAt: "2026-12-27T00:00:00Z", updatedAt: "2026-12-27T00:00:00Z" },
+        events: [],
+        linkedJobs: [],
+      },
+    });
+    assert.equal(sigStore.getState().board.expandedIds.size, 1);
+    assert.equal(sigStore.getState().board.detailsById.size, 1);
+    await sigSched.pollBoard({ mode: "delta" });
+    assert.equal(sigCalls[1].scope_signature, "sig-v1", "P1-5-01: Delta MUST send stored scope_signature");
+    assert.equal(sigCalls.length, 3, "P1-5-01: scopeChanged=true MUST trigger automatic scoped replace");
+    assert.equal(sigStore.getState().board.items.length, 0, "P1-5-01: Exited item MUST be removed after replace");
+    assert.equal(sigStore.getState().board.expandedIds.size, 0, "P2-6-01: Exited item MUST be pruned from expandedIds on replace");
+    assert.equal(sigStore.getState().board.detailsById.size, 0, "P2-6-01: Exited item MUST be pruned from detailsById on replace");
+    assert.equal(sigStore.getState().board.scopeSignature, "sig-v2");
+  } finally {
+    sigSched.stop();
+  }
 });
 
 test("G36: Committed ui/dist/monitor.html matches fresh in-memory esbuild output byte-for-byte", async () => {

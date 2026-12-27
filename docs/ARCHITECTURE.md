@@ -1,6 +1,6 @@
 # Agent Bridge MCP 系统架构文档（Architecture）
 
-- **对应基线**：`v1.12.1`（SQLite Schema v14）
+- **对应基线**：`v1.13.0`（SQLite Schema v14，配置 Schema `1.13`）
 - **配套文档**：[PRD.md](./PRD.md) · [THREAT_MODEL.md](./THREAT_MODEL.md) · [ROADMAP.md](./ROADMAP.md) · [REFERENCE.md](./REFERENCE.md)
 
 ---

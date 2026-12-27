@@ -12,6 +12,8 @@ import {
   type HostBridge,
   type HostTheme,
   type MonitorOperations,
+  type OpenFileResult,
+  type OpenFileSupport,
   type Transport,
   type TransportCapabilities,
   type TransportEvent,
@@ -21,6 +23,7 @@ const TOGGLE_AUX_PANE_SCHEMA = z.object({ isError: z.boolean().optional() }).pas
 
 const OP_TO_TOOL: Record<keyof MonitorOperations, string> = {
   overview: "app_monitor_snapshot",
+  resources: "app_monitor_snapshot",
   groups: "app_group_list",
   jobDetail: "app_job_detail",
   cancelJob: "app_job_cancel",
@@ -86,12 +89,13 @@ export class McpAppTransport implements Transport, HostBridge {
   private currentTheme: HostTheme = { theme: "dark" };
   private capabilities: TransportCapabilities = {
     canOpenFile: false,
+    openFileSupport: "unknown",
     canAttachContext: false,
     canSendMessage: false,
   };
   private disposed = false;
 
-  constructor(version = "1.12.1", appInstance?: App) {
+  constructor(version = "1.13.0", appInstance?: App) {
     this.app = appInstance || new App({ name: "Agent Bridge Monitor", version }, {});
   }
 
@@ -151,8 +155,35 @@ export class McpAppTransport implements Transport, HostBridge {
     const ctx = this.app.getHostContext() as Record<string, unknown> | undefined;
     this.handleHostContext(ctx);
     const caps = (this.app.getHostCapabilities() || {}) as Record<string, unknown>;
+    const hostVersion =
+      typeof (this.app as unknown as { getHostVersion?: () => { name?: string } | undefined }).getHostVersion ===
+      "function"
+        ? (this.app as unknown as { getHostVersion: () => { name?: string } | undefined }).getHostVersion()
+        : undefined;
+    // P1-10: Check BOTH hostVersion.name and ctx.hostName without short-circuit masking;
+    // treat brand detection as a hint ("supported" vs "unknown"), and dynamically cache "unsupported" on -32601.
+    const candidateNames = [hostVersion?.name, ctx?.hostName]
+      .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+      .map((s) => s.trim().toLowerCase());
+    const exts = (caps.extensions && typeof caps.extensions === "object" ? caps.extensions : {}) as Record<
+      string,
+      unknown
+    >;
+    const exp = (caps.experimental && typeof caps.experimental === "object" ? caps.experimental : {}) as Record<
+      string,
+      unknown
+    >;
+    const isAntigravityBrand = (n: string) =>
+      n === "antigravity" || n === "google antigravity" || n === "agy" || n.startsWith("antigravity ");
+    const hasAgyHint =
+      candidateNames.some(isAntigravityBrand) ||
+      Object.keys(exts).some((k) => k.toLowerCase().startsWith("com.google.antigravity/")) ||
+      Object.keys(exp).some((k) => k.toLowerCase().startsWith("com.google.antigravity/")) ||
+      Boolean(ctx && Object.keys(ctx).some((k) => k.toLowerCase().startsWith("com.google.antigravity/")));
+    const openFileSupport: OpenFileSupport = hasAgyHint ? "supported" : "unknown";
     this.capabilities = {
-      canOpenFile: true,
+      canOpenFile: openFileSupport === "supported",
+      openFileSupport,
       canAttachContext: Boolean(caps.updateModelContext),
       canSendMessage: Boolean(caps.message),
     };
@@ -236,7 +267,10 @@ export class McpAppTransport implements Transport, HostBridge {
     return () => this.themeListeners.delete(listener);
   }
 
-  async openFile(absPath: string): Promise<boolean> {
+  async openFile(absPath: string): Promise<OpenFileResult> {
+    if (this.capabilities.openFileSupport === "unsupported") {
+      return { ok: false, unsupported: true, reason: "METHOD_NOT_SUPPORTED" };
+    }
     try {
       const uri = toSafeFileUri(absPath);
       const res = await this.app.request(
@@ -246,16 +280,29 @@ export class McpAppTransport implements Transport, HostBridge {
         } as unknown as Parameters<App["request"]>[0],
         TOGGLE_AUX_PANE_SCHEMA
       );
-      return !res?.isError;
-    } catch {
-      return false;
+      if (res?.isError) {
+        return { ok: false, unsupported: false, reason: "SURFACE_OR_FILE_UNAVAILABLE" };
+      }
+      this.capabilities = { ...this.capabilities, canOpenFile: true, openFileSupport: "supported" };
+      return { ok: true };
+    } catch (err) {
+      const errObj = err as { code?: number; message?: string };
+      const isMethodNotFound =
+        errObj?.code === -32601 ||
+        String(errObj?.message || "").includes("-32601") ||
+        /method not found/i.test(String(errObj?.message || ""));
+      if (isMethodNotFound) {
+        this.capabilities = { ...this.capabilities, canOpenFile: false, openFileSupport: "unsupported" };
+        return { ok: false, unsupported: true, reason: "METHOD_NOT_SUPPORTED" };
+      }
+      return { ok: false, unsupported: false, reason: "REQUEST_FAILED" };
     }
   }
 
   async attachContext(text: string, label: string, description: string): Promise<boolean> {
     if (!this.capabilities.canAttachContext) return false;
     try {
-      await this.app.updateModelContext({
+      const res = (await this.app.updateModelContext({
         content: [
           {
             type: "text",
@@ -265,8 +312,8 @@ export class McpAppTransport implements Transport, HostBridge {
             },
           },
         ],
-      });
-      return true;
+      })) as { isError?: boolean } | undefined;
+      return !res?.isError;
     } catch {
       return false;
     }
@@ -275,8 +322,11 @@ export class McpAppTransport implements Transport, HostBridge {
   async sendMessage(text: string): Promise<boolean> {
     if (!this.capabilities.canSendMessage) return false;
     try {
-      await this.app.sendMessage({ role: "user", content: [{ type: "text", text }] });
-      return true;
+      // P2-04: Respect `{ isError: true }` returned by MCP App host!
+      const res = (await this.app.sendMessage({ role: "user", content: [{ type: "text", text }] })) as
+        | { isError?: boolean }
+        | undefined;
+      return !res?.isError;
     } catch {
       return false;
     }

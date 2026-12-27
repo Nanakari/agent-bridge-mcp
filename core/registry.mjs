@@ -4,12 +4,15 @@
  * tracks plugin load errors, and supports sync/async probe functions.
  */
 
+import path from "node:path";
+
 const VALID_KINDS = new Set(["native-cli-agent", "desktop-harness", "model-provider"]);
 const VALID_TOOL_NAME_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 
 const CORE_RESERVED_LIST = Object.freeze([
   "bridge_status",
   "agent_list",
+  "model_list",
   "job_submit",
   "job_resume",
   "job_wait",
@@ -246,7 +249,7 @@ export class AdapterRegistry {
     return [...this.loadErrors];
   }
 
-  register(adapter, { enabled = true } = {}) {
+  register(adapter, { enabled = true, pluginEntry = null } = {}) {
     // P1-R08: Snapshot once, reject dynamic getters, validate, check collisions, and register from the EXACT same frozen snapshot!
     const check = snapshotAndValidateAdapter(adapter);
     if (!check.valid || !check.snapshot) {
@@ -270,6 +273,7 @@ export class AdapterRegistry {
       adapter,
       tools: frozenTools,
       enabled: Boolean(enabled),
+      pluginEntry: pluginEntry ? path.resolve(pluginEntry) : null,
     };
     this.adapters.set(id, record);
     if (record.enabled) {
@@ -297,6 +301,11 @@ export class AdapterRegistry {
 
   getAdapter(adapterId) {
     return this.adapters.get(adapterId)?.adapter || null;
+  }
+
+  getAdapterRecord(adapterId) {
+    const rec = this.adapters.get(adapterId);
+    return rec ? { ...rec } : null;
   }
 
   listAdapters({ includeDisabled = true } = {}) {
@@ -369,22 +378,38 @@ export class AdapterRegistry {
     return await entry.tool.run(args, runtimeOpts);
   }
 
-  probeAll(configResolver = () => ({})) {
+  probeAll(
+    configResolver = () => ({}),
+    { corruptConfig = false, isEnabled = null, forceProbe = false } = {}
+  ) {
     const results = [];
-    for (const { adapter, enabled } of this.adapters.values()) {
+    for (const { adapter, enabled, pluginEntry } of this.adapters.values()) {
+      const adapterCfg = corruptConfig ? {} : configResolver(adapter.id);
+      // P1-R01 + P2-02: Never invoke `adapter.probe()` on disabled adapters or corrupt config,
+      // EXCEPT when `init --reprobe` explicitly passes `forceProbe: true` on a healthy config!
+      const liveEnabled =
+        Boolean(enabled) &&
+        !corruptConfig &&
+        adapterCfg?.enabled !== false &&
+        (typeof isEnabled === "function" ? Boolean(isEnabled(adapter.id, { pluginEntry })) : true);
+      const shouldProbe = !corruptConfig && (liveEnabled || Boolean(forceProbe));
       let probe;
-      try {
-        probe = adapter.probe(configResolver(adapter.id));
-      } catch (err) {
-        probe = { ok: false, code: "PROBE_ERROR", error: err?.message || String(err) };
+      if (!shouldProbe) {
+        probe = { ok: false, code: corruptConfig ? "CORRUPT_CONFIG" : "DISABLED" };
+      } else {
+        try {
+          probe = adapter.probe(adapterCfg);
+        } catch (err) {
+          probe = { ok: false, code: "PROBE_ERROR", error: err?.message || String(err) };
+        }
       }
       results.push({
         id: adapter.id,
         agentName: adapter.agentName,
         displayName: adapter.displayName,
         kind: adapter.kind,
-        version: adapter.version || "1.6.3",
-        enabled,
+        version: adapter.version || "1.13.0",
+        enabled: liveEnabled,
         capabilities: adapter.capabilities,
         tools: adapter.tools.map((t) => t.name),
         probe,

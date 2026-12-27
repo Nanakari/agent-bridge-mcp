@@ -20,8 +20,8 @@
 | **路径穿越与符号链接 / Junction 逃逸** | **重点防护** | 统一 `authorizeManagedWorktree` 鉴权（含 Monitor Diff 路径）；`lstatSync` + `realpathSync.native` + `COPYFILE_EXCL` + `path.relative` 根目录收敛校验 |
 | **重复请求或客户端断连重放导致重复执行** | **限定范围防护** | `request_key` / `idempotency_key` 对同一 `(caller, target, key)` 下活动态与 `succeeded` 作业去重，参数指纹冲突返回 `IDEMPOTENCY_CONFLICT` |
 | **配置文件损坏导致静默提权** | **重点防护** | `loadBridgeConfig` 严格 Schema 校验；损坏时自动 Fail-Closed 锁死 `maxSandbox="read-only"`、`allowDangerous=false` 并拒绝执行型工具 |
-| **敏感凭据意外写入日志或错误返回** | **尽力缓解** | 默认 `logMode="metadata-only"` 字段白名单；`redactSecrets` / `redactDeep` 脱敏且超深返回 `[REDACTED_MAX_DEPTH]`；禁止把自定义 `base_url` 的凭据发往异源地址 |
-| **恶意外部插件劫持核心工具名** | **命名防护（非沙箱）** | `CORE_RESERVED_TOOL_NAMES` 锁定 37 个核心/UI 工具名、`FORBIDDEN_PLUGIN_TOOL_NAMES` 永久封禁 `app_worktree_approve` 并强制契约校验；**但插件进程与 Server 同权限，属于可信代码** |
+| **敏感凭据意外写入日志、状态或错误返回** | **尽力缓解** | 默认 `logMode="metadata-only"` 字段白名单；`redactSecrets` / `redactDeep` 脱敏且超深返回 `[REDACTED_MAX_DEPTH]`；禁止把自定义 `base_url` 的凭据发往异源地址；`agent_list` / `bridge_status` / `model_list` 仅输出脱敏 Origin（禁止返回带 userinfo/query 的完整 URL 或原始 HTTP/CLI 报错正文）；`job_title` 统一脱敏并剥离控制符与 Bidi 字符 |
+| **恶意外部插件劫持核心工具名** | **命名防护（非沙箱）** | `CORE_RESERVED_TOOL_NAMES` 锁定 38 个核心/UI 工具名、`FORBIDDEN_PLUGIN_TOOL_NAMES` 永久封禁 `app_worktree_approve` 并强制契约校验；**但插件进程与 Server 同权限，属于可信代码** |
 | **Agent 遭遇间接提示注入（Prompt Injection）** | **纵深缓解（非免疫）** | 通过最小沙箱、只读默认、`allowedRoots`、预算护栏（v1.9）限制爆炸半径；无法保证大模型本身免疫提示注入 |
 | **本机同权限用户或管理员主动篡改 SQLite / 绕过 MCP** | **明确不防** | 超出单机可信开发环境模型 |
 | **操作系统级强安全隔离 / 恶意代码执行隔离** | **明确不防** | 不替代 Docker、VM、gVisor 等 OS 级容器沙箱 |
@@ -52,7 +52,7 @@
 ### 3.2 `init` 自动批准边界 vs 运行时默认策略
 必须准确区分两者的不同层级：
 - **运行时默认策略**（`core/config.mjs`）：`policy.maxSandbox` 默认为 `"workspace-write"`、`allowDangerous` 默认为 `false`（允许在显式传入 `sandbox="workspace-write"` 时执行写任务；各 CLI 工具入参默认 `sandbox="read-only"`）。
-- **客户端自动批准列表**（`bin/agent-bridge.mjs`）：源码定义 10 个只读白名单工具（`READ_ONLY_AUTO_APPROVE_TOOLS`：`bridge_status`、`agent_list`、`job_status`、`job_events`、`job_result`、`job_list`、`worktree_list`、`worktree_inspect`、`board_list`、`board_read`）；注：当前 `init --write-clients` 写入 Codex TOML 的默认候选列表实际只包含其中 **8 项**（暂未纳入 `worktree_list` 与 `worktree_inspect`）。即使显式传入 `--approve-exec`，4 个高副作用工具（`job_cancel`、`board_archive`、`worktree_apply`、`worktree_cleanup`）仍被明确排除在自动批准之外。
+- **客户端自动批准列表**（`bin/agent-bridge.mjs`）：源码定义 **11** 个只读白名单工具（`READ_ONLY_AUTO_APPROVE_TOOLS`：`bridge_status`、`agent_list`、`job_status`、`job_wait`、`job_events`、`job_result`、`job_list`、`worktree_list`、`worktree_inspect`、`board_list`、`board_read`）；注：当前 `init --write-clients` 写入 Codex TOML 的默认候选列表实际包含其中 **9 项**（暂未纳入 `worktree_list` 与 `worktree_inspect`）。即使显式传入 `--approve-exec`，**5 个**高副作用工具（`job_cancel`、`board_archive`、`worktree_integrate`、`worktree_apply`、`worktree_cleanup`）仍被明确排除在自动批准之外。
 
 ### 3.3 策略分级合入、Monitor 交付台与代码基线安全约定（`Implemented`, v1.9.0–v1.12.1）
 - **合入控制权分级**：通过 `policy.applyApproval`（`"auto_after_verify"` 默认 / `"require_human"`）及环境变量 `AGENT_BRIDGE_APPLY_APPROVAL` 取最严格交集（非法值 Fail-Closed 拒绝执行）。默认允许主控 Agent 在**验证通过后执行 `worktree_apply`**；切换为 `"require_human"` 后，`dry_run=true` 仍放行预检，正式 `worktree_apply(dry_run=false)` 必须提交由本机人类 CLI（`agent-bridge worktree approve`，拒绝在 `AGENT_BRIDGE_CALL_DEPTH > 0` 的委派子进程中签发）生成的快照绑定一次性令牌（绑定源快照、目标 `HEAD` 及目标分支 `target_ref` / `target_detached`），绝不信任模型入参自签；任一源快照、目标 `HEAD` 或目标分支漂移立即作废令牌并返回 `APPROVAL_STALE`。
@@ -62,6 +62,7 @@
   - 安全清理在 UI 层严格传递 `force=false`：干净已合并工作区走非强制 `git worktree remove`；已交付但含已交付工作区/未跟踪文件需底层 `--force` 移除时，会在移除前紧贴复核快照一致性（如遇外部非 Bridge 进程在毫秒窗口内新增未提交修改则中止并标记 `cleanup_required`；注意单机文件系统的非 Bridge 外部进程并发写入无法在无 OS 快照前提下绝对零窗口消除）；
   - 文件预览按钮逐文件执行 `realpath` 与常规文件校验（前端严格要求 `openable === true`）；`require_human` 下的 CLI 审批令牌仅在临时独立 DOM 输入框中短暂存在并在提交/切换/关闭时立即清空，且在服务端结构化错误、前端 `TransportError.code`/嵌套对象键值、宿主 `onerror` 通道与 Store 入口多层深度脱敏，严禁进入 Store、`localStorage`、URL、日志或可见错误消息。
 - **基线干净隔离**：派生 Worktree 默认严格基于干净 `HEAD` 并返回主仓库脏态警告，不默认隐式拷贝主仓库未提交文件，防止将本地临时调试配置或敏感草稿误带入子 Agent 工作区。
+- **模型发现与静态预设边界（`v1.13.0`）**：`model_list` 默认 `refresh=false` 仅读本地配置与缓存；损坏配置或禁用适配器下严禁触发外部 HTTP/CLI 探测；`refresh=true` 异步非阻塞执行、不占控制面保留槽位、拒绝 userinfo 与非本地明文 HTTP Bearer 认证、限制单 Provider 与总输出规模；`presets` 仅允许静态白名单字段并按目标工具 Schema 二次校验，严禁注入 `sandbox` / `base_url` / `allowedRoots` / `approval_token` 或嵌套 `@alias`。
 
 ---
 

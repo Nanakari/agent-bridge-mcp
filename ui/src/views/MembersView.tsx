@@ -93,11 +93,15 @@ export function MembersView({ state, effectiveTheme, onOpenJob, onCancelJob }: M
                         {inst.worktreeBranch ? <span class="mono">分支：{inst.worktreeBranch}</span> : null}
                       </div>
 
-                      {inst.lastEventTitle ? (
-                        <div class={`member-inst-activity ${freshRunning ? "shimmer-text" : ""}`}>
-                          {stalled ? "⚠ 心跳延迟 · " : ""}
-                          {inst.lastEventTitle}
+                      {inst.activity?.label || inst.lastEventTitle ? (
+                        <div class={`member-inst-activity ${freshRunning && !inst.activity?.stale ? "shimmer-text" : ""}`}>
+                          {stalled && !inst.activity?.label ? "⚠ 心跳延迟 · " : ""}
+                          {inst.activity?.label || inst.lastEventTitle}
+                          {inst.activity?.recentAction ? `（最近：${inst.activity.recentAction}）` : ""}
                         </div>
+                      ) : null}
+                      {inst.diagnostic?.headline ? (
+                        <div class="member-inst-activity text-danger">诊断：{inst.diagnostic.headline}</div>
                       ) : null}
                     </div>
 

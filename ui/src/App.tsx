@@ -57,11 +57,14 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
         setCaps(ev.capabilities);
         scheduler.start();
       } else if (ev.type === "initial_snapshot") {
-        store.dispatch({ type: "APPLY_OVERVIEW", snapshot: ev.snapshot, scopeEpoch: store.getState().scopeEpoch });
+        // P0-N04: Guarded via APPLY_HOST_SNAPSHOT (drops late snapshots after scope switch or scope mismatch)
+        store.dispatch({ type: "APPLY_HOST_SNAPSHOT", snapshot: ev.snapshot });
       } else if (ev.type === "focus_job") {
-        store.dispatch({ type: "OPEN_DRAWER", jobId: ev.jobId, drawerTab: "timeline" });
-        void scheduler.fetchJobDetail(ev.jobId, "summary");
-        void scheduler.fetchJobDetail(ev.jobId, "timeline");
+        if (store.getState().scopeEpoch === 0) {
+          store.dispatch({ type: "OPEN_DRAWER", jobId: ev.jobId, drawerTab: "timeline" });
+          void scheduler.fetchJobDetail(ev.jobId, "summary");
+          void scheduler.fetchJobDetail(ev.jobId, "timeline");
+        }
       } else if (ev.type === "disconnected") {
         store.dispatch({
           type: "SET_CONNECTION",
@@ -116,6 +119,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
 
   const handleSelectTab = (tab: MainTab) => {
     store.dispatch({ type: "SET_TAB", tab });
+    scheduler.onTabChanged(tab);
     if (tab === "board") {
       void scheduler.pollBoard({ mode: "replace" });
     } else if (tab === "graph") {
@@ -158,34 +162,50 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
 
   const handleJumpBoardItem = (itemId: string) => {
     store.dispatch({ type: "SET_TAB", tab: "board" });
+    scheduler.onTabChanged("board");
     store.dispatch({ type: "FOCUS_BOARD_ITEM", id: itemId });
     void scheduler.pollBoard({ mode: "replace" });
     void scheduler.fetchBoardDetail(itemId);
   };
 
   const handleReplayBoardItem = async (itemId: string) => {
+    const reqEpoch = store.getState().scopeEpoch;
     store.dispatch({ type: "SET_TAB", tab: "graph" });
+    scheduler.onTabChanged("graph");
     await scheduler.fetchGraphTimeline({ forceLive: true });
+    if (store.getState().scopeEpoch !== reqEpoch) return;
     const payload = store.getState().graph.payload;
     const idx = findEventIndexForBoardItem(payload, itemId);
     if (idx !== null && payload) {
       store.dispatch({
         type: "SET_REPLAY_STATE",
+        scopeEpoch: reqEpoch,
         patch: { replayMode: "paused", position: idx, frozenTotal: payload.events.length },
       });
     }
   };
 
   const handleReplayJob = async (jobId: string) => {
+    const reqEpoch = store.getState().scopeEpoch;
+    const job = store.getState().jobsById.get(jobId) || null;
     store.dispatch({ type: "SET_TAB", tab: "graph" });
-    await scheduler.fetchGraphTimeline({ forceLive: true });
+    scheduler.onTabChanged("graph");
+    await scheduler.fetchGraphTimeline({
+      jobId,
+      ...(job?.rootJobId ? { rootJobId: job.rootJobId } : {}),
+      forceLive: true,
+    });
+    if (store.getState().scopeEpoch !== reqEpoch) return;
     const payload = store.getState().graph.payload;
     const idx = findEventIndexForJob(payload, jobId);
     if (idx !== null && payload) {
       store.dispatch({
         type: "SET_REPLAY_STATE",
+        scopeEpoch: reqEpoch,
         patch: { replayMode: "paused", position: idx, frozenTotal: payload.events.length },
       });
+    } else {
+      showToast("未在当前时间线窗口内定位到该任务事件");
     }
   };
 
@@ -198,6 +218,8 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
     requestKey: string;
   }): Promise<boolean> => {
     if (store.getState().busyAction) return false;
+    const reqEpoch = store.getState().scopeEpoch;
+    const activeProjectKey = store.getState().navigation.scope.projectKey || null;
     store.dispatch({ type: "SET_BUSY", busy: true });
     try {
       const res = await transport.request("boardPost", {
@@ -205,11 +227,14 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
         content: input.content,
         to: input.to,
         kind: input.kind,
+        ...(activeProjectKey ? { workspace: activeProjectKey } : {}),
         ...(input.jobId ? { job_id: input.jobId } : {}),
         request_key: input.requestKey,
       });
       showToast(res.deduplicated ? `已复用幂等发帖：${res.item.id}` : `已发布事项：${res.item.id}`);
-      await scheduler.pollBoard({ mode: "replace" });
+      if (store.getState().scopeEpoch === reqEpoch) {
+        await scheduler.pollBoard({ mode: "replace" });
+      }
       return true;
     } catch (err) {
       showToast(`发帖失败：${err instanceof TransportError ? err.message : String(err)}`);
@@ -228,6 +253,8 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
     releaseClaim?: boolean;
   }): Promise<boolean> => {
     if (store.getState().busyAction) return false;
+    // P0-R03: Capture scopeEpoch BEFORE await so switching project while updating NEVER pollutes the new scope!
+    const reqEpoch = store.getState().scopeEpoch;
     store.dispatch({ type: "SET_BUSY", busy: true });
     try {
       await transport.request("boardUpdate", {
@@ -239,13 +266,19 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
         ...(input.releaseClaim ? { release_claim: true } : {}),
       });
       showToast("协同板已更新");
-      await scheduler.fetchBoardDetail(input.id);
-      await scheduler.pollBoard({ mode: "delta" });
+      if (store.getState().scopeEpoch === reqEpoch) {
+        await scheduler.fetchBoardDetail(input.id);
+        if (store.getState().scopeEpoch === reqEpoch) {
+          await scheduler.pollBoard({ mode: "delta" });
+        }
+      }
       return true;
     } catch (err) {
       if (err instanceof TransportError && err.code === "REVISION_CONFLICT") {
         showToast("事项版本已变化（已保留本地草稿并刷新最新内容，请确认后重试）");
-        await scheduler.fetchBoardDetail(input.id);
+        if (store.getState().scopeEpoch === reqEpoch) {
+          await scheduler.fetchBoardDetail(input.id);
+        }
       } else {
         showToast(`更新失败：${err instanceof TransportError ? err.message : String(err)}`);
       }
@@ -257,12 +290,17 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
 
   const handleCancelJob = async (jobId: string) => {
     if (store.getState().busyAction) return;
+    const reqEpoch = store.getState().scopeEpoch;
     store.dispatch({ type: "SET_BUSY", busy: true });
     try {
       const res = await transport.request("cancelJob", { job_id: jobId });
       showToast(`取消结果：${statusLabel(res?.status || "cancelled")}`);
-      await scheduler.pollOverview();
-      await scheduler.fetchJobDetail(jobId, "summary");
+      if (store.getState().scopeEpoch === reqEpoch) {
+        await scheduler.pollOverview();
+        if (store.getState().scopeEpoch === reqEpoch) {
+          await scheduler.fetchJobDetail(jobId, "summary");
+        }
+      }
     } catch (err) {
       showToast(`取消失败：${err instanceof TransportError ? err.message : String(err)}`);
     } finally {
@@ -270,44 +308,77 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
     }
   };
 
-  const handleResumeJob = async (jobId: string, prompt: string, timeoutSec: number) => {
-    if (store.getState().busyAction) return;
+  const handleResumeJob = async (
+    jobId: string,
+    prompt: string,
+    timeoutSec: number,
+    requestKey?: string
+  ): Promise<boolean> => {
+    if (store.getState().busyAction) return false;
+    // P0-R03: Capture scopeEpoch BEFORE await so switching project while resuming NEVER opens old project's drawer!
+    const reqEpoch = store.getState().scopeEpoch;
     store.dispatch({ type: "SET_BUSY", busy: true });
     try {
       const res = await transport.request("resumeJob", {
         job_id: jobId,
         prompt: prompt || undefined,
         timeout_sec: Math.max(5, Math.min(1800, Math.floor(timeoutSec || 600))),
+        ...(requestKey ? { request_key: requestKey } : {}),
       });
       if (res?.jobId) {
         showToast(`已提交续聊任务：${res.jobId}`);
-        handleOpenJob(res.jobId, "timeline");
+        if (store.getState().scopeEpoch === reqEpoch) {
+          handleOpenJob(res.jobId, "timeline");
+        }
       } else {
         showToast("已提交续聊任务");
       }
-      await scheduler.pollOverview();
+      if (store.getState().scopeEpoch === reqEpoch) {
+        await scheduler.pollOverview();
+      }
+      return true;
     } catch (err) {
       showToast(`续聊失败：${err instanceof TransportError ? err.message : String(err)}`);
+      return false;
     } finally {
       store.dispatch({ type: "SET_BUSY", busy: false });
     }
   };
 
   const handleOpenFile = async (absPath: string) => {
-    const ok = hostBridge.openFile ? await hostBridge.openFile(absPath) : false;
-    if (!ok) showToast("当前宿主视图不支持直接打开文件预览");
-  };
-
-  const handleSendToChat = async (text: string, job: MonitorJob) => {
-    if (hostBridge.attachContext && caps.canAttachContext) {
-      const ok = await hostBridge.attachContext(text, `Bridge: ${job.target} (${job.status})`, job.jobId);
-      showToast(ok ? "已附加到对话上下文" : "附加失败");
+    if (!hostBridge.openFile || caps.openFileSupport === "unsupported") {
+      showToast("当前宿主不支持直接打开文件预览");
       return;
     }
+    const rawRes = await hostBridge.openFile(absPath);
+    const res = typeof rawRes === "boolean" ? { ok: rawRes, unsupported: false } : rawRes;
+    if (res.ok) return;
+    if (res.unsupported) {
+      setCaps((prev) => ({ ...prev, canOpenFile: false, openFileSupport: "unsupported" }));
+      showToast("当前宿主不支持直接打开文件预览");
+    } else {
+      showToast("当前视图无法打开该文件预览（可手动复制路径）");
+    }
+  };
+
+  const handleAttachToChat = async (text: string, job: MonitorJob): Promise<boolean> => {
+    if (hostBridge.attachContext && caps.canAttachContext) {
+      const ok = await hostBridge.attachContext(text, `Bridge: ${job.target} (${job.status})`, job.jobId);
+      showToast(ok ? "已附加到对话上下文" : "附加失败，请重试或复制内容");
+      return ok;
+    }
+    showToast("当前宿主不支持附加受控上下文");
+    return false;
+  };
+
+  const handleSendToChat = async (text: string): Promise<boolean> => {
     if (hostBridge.sendMessage && caps.canSendMessage) {
       const ok = await hostBridge.sendMessage(text);
-      showToast(ok ? "已发送到当前对话" : "发送失败");
+      showToast(ok ? "已作为消息发送到当前对话" : "发送失败，请重试或复制内容");
+      return ok;
     }
+    showToast("当前宿主不支持直接发送消息");
+    return false;
   };
 
   return (
@@ -317,6 +388,11 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
         onSelectTab={handleSelectTab}
         onSelectScope={handleSelectScope}
         onOpenGroupDropdown={() => void scheduler.fetchGroupDirectory()}
+        onToggleResources={() => {
+          const nextOpen = !state.resourcesOpen;
+          store.dispatch({ type: "SET_RESOURCES_OPEN", open: nextOpen });
+          if (nextOpen) void scheduler.fetchDetailedResources(false);
+        }}
         onRefresh={handleRefresh}
         onCycleTheme={(theme: ThemePreference) => store.dispatch({ type: "SET_PREFERENCES", patch: { theme } })}
         onCycleFontScale={(fontScale: FontScale) => store.dispatch({ type: "SET_PREFERENCES", patch: { fontScale } })}
@@ -329,13 +405,21 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
               state={state}
               effectiveTheme={effectiveTheme}
               onOpenJob={handleOpenJob}
-              onFocusGroup={(groupId) => handleSelectScope({ kind: "group", groupId })}
+              onFocusGroup={(groupId) =>
+                handleSelectScope({ kind: "group", groupId, projectKey: state.navigation.scope.projectKey || null })
+              }
               onToggleChain={(rootJobId) => store.dispatch({ type: "TOGGLE_CHAIN", rootJobId })}
               onGoDelivery={() => handleSelectTab("delivery")}
+              onGoBoard={(itemId) => {
+                if (itemId) handleJumpBoardItem(itemId);
+                else handleSelectTab("board");
+              }}
               onLoadMore={() => {
                 if (state.page.nextCursor) void scheduler.pollOverview({ append: true, cursor: state.page.nextCursor });
               }}
               onRetryCancel={(jobId) => void handleCancelJob(jobId)}
+              onRefreshResources={(forceDisk) => void scheduler.fetchDetailedResources(forceDisk)}
+              onCloseResources={() => store.dispatch({ type: "SET_RESOURCES_OPEN", open: false })}
             />
           ) : null}
 
@@ -350,6 +434,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
 
           {state.navigation.tab === "board" ? (
             <BoardView
+              key={state.scopeEpoch}
               state={state}
               effectiveTheme={effectiveTheme}
               onChangeFilters={handleChangeBoardFilters}
@@ -373,7 +458,9 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
               effectiveTheme={effectiveTheme}
               onChangeMode={(viewMode) => store.dispatch({ type: "SET_GRAPH_MODE", viewMode })}
               onChangeEdgeFilter={(edgeFilter) => store.dispatch({ type: "SET_GRAPH_EDGE_FILTER", edgeFilter })}
-              onUpdateReplay={(patch) => store.dispatch({ type: "SET_REPLAY_STATE", patch })}
+              onUpdateReplay={(patch) =>
+                store.dispatch({ type: "SET_REPLAY_STATE", scopeEpoch: store.getState().scopeEpoch, patch })
+              }
               onReturnLive={() => void scheduler.fetchGraphTimeline({ forceLive: true })}
               onOpenJob={handleOpenJob}
               onJumpBoardItem={handleJumpBoardItem}
@@ -408,17 +495,19 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
         <JobDrawer
           state={state}
           effectiveTheme={effectiveTheme}
-          canSendToChat={caps.canAttachContext || caps.canSendMessage}
+          canAttachContext={caps.canAttachContext}
+          canSendMessage={caps.canSendMessage}
           onClose={() => store.dispatch({ type: "CLOSE_DRAWER" })}
           onSelectTab={handleSelectDrawerTab}
-          onRefreshPart={(jobId, part, force) => void scheduler.fetchJobDetail(jobId, part, { force })}
+          onRefreshPart={(jobId, part, force) => scheduler.fetchJobDetail(jobId, part, { force })}
           onLoadMoreOutput={(jobId, nextOffset) =>
             void scheduler.fetchJobDetail(jobId, "output", { offset: nextOffset, appendOutput: true })
           }
           onCancelJob={(jobId) => void handleCancelJob(jobId)}
           onResumeJob={handleResumeJob}
           onOpenFile={(p) => void handleOpenFile(p)}
-          onSendToChat={handleSendToChat}
+          onAttachToChat={handleAttachToChat}
+          onSendToChat={(text) => handleSendToChat(text)}
           onReplayJob={(jobId) => void handleReplayJob(jobId)}
           onJumpBoardItem={handleJumpBoardItem}
           onShowToast={showToast}

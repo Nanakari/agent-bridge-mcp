@@ -66,6 +66,7 @@ export interface WorktreeListCounts {
 export interface WorktreeListRequest {
   group_id?: string;
   ungrouped?: boolean;
+  project_key?: string;
   status?: Exclude<DeliveryStatusFilter, "">;
   cursor?: string;
   limit?: number;

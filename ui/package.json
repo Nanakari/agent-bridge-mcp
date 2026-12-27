@@ -1,12 +1,12 @@
 {
   "name": "agent-bridge-monitor-ui",
-  "version": "1.12.1",
+  "version": "1.14.0",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/*.test.mjs"
+    "test": "npm run typecheck && node --test tests/*.test.mjs"
   },
   "devDependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",

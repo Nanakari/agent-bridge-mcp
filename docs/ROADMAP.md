@@ -1,7 +1,7 @@
-# Agent Bridge MCP 演进路线图（Roadmap: v1.8 → v1.9 → v1.12 → v2.0）
+# Agent Bridge MCP 演进路线图（Roadmap: v1.8 → v1.9 → v1.13 → v1.14 → v2.0）
 
-- **当前基线**：`v1.12.1`（SQLite Schema v14，22 套后端离线测试 + 20 项前端单测与静态/字节一致性门禁，覆盖 G01–G36），在 `v1.9.0` 并行协作与安全交付闭环之上，已完整交付并加固三期 **Monitor v2（5-Tab Swarm/Agent-Flow 融合工作台：`v1.10` 监看底座 → `v1.11` 协同板与关系图回放 → `v1.12.x` 交付台、统一快照指纹 `review_id` 与事务化打回闭环）**。
-- **后续演进重心**：按需扩展 `HttpSidecarTransport` 复用同一套前端作为常驻 Sidecar UI 插件、显式 opt-in 未提交基线带入与隐私增强，并基于真实使用数据决定 `v2.0` 接口收敛。
+- **当前基线**：`v1.14.0`（SQLite Schema v15，配置 Schema `1.13`，27 套后端离线测试 + 23 项前端类型检查/行为单测与 G36 字节一致性门禁；维持 27 非 UI / 44 UI 零工具数膨胀），已完成 `v1.14` 全部三阶段（性能与正确性修复、Monitor 协作工作台与跨会话恢复、自然语言默认协作与 Skill 套件）。
+- **下一阶段重点（`v1.15`）**：Worker 受限权限与最小工具集、完整 Verification Gate 与 Tool Profile；按需扩展 `HttpSidecarTransport` 复用同一套前端作为常驻 Sidecar UI 插件。
 
 ---
 
@@ -115,27 +115,82 @@
 
 ---
 
-## 3. v1.10–v1.12：Monitor v2 协作可视化与人机处置闭环（全部 `Implemented`）
+## 3. v1.10–v1.13：Monitor v2 协作可视化与统一模型目录（全部 `Implemented`）
 
 - **Phase 1 (`v1.10`，Suite 19)**：Preact + TypeScript + `esbuild` 单文件打包、`Transport` / `HostBridge` 抽象、`QueryScheduler`、`app_monitor_snapshot(mode="overview")` 零 Git 投影、`app_group_list`、`app_job_detail`、64 KiB 分块事件扫描、三态主题（跟随宿主 + 手动浅/深色）、原创 16×16 像素徽章，上线 **概览 / 成员 / 全局单任务抽屉**。
 - **Phase 2 (`v1.11`，Suite 20，Schema v13)**：新增 `board_events`（持久化单调 `#seq` 与历史快照回填）与 `app_idempotency`，新增 `app_board_list / read / post / update` 与 `app_graph_timeline`，上线 **协同板**（搜索/筛选/Follow/乐观锁批注/发帖/验收）与 **关系图三模式（成员连线动态脉冲光点 / 任务分组 / 任务流程）+ 检查点本地回放播放器**。
 - **Phase 3 (`v1.12`，Suite 21)**：新增跨请求 `review_id` 快照绑定（交付锁内复检防漂移）与 `app_worktree_list / inspect / apply / integrate / return / cleanup`，上线 **交付台**完整闭环（显式 Diff 审阅、`require_human` 临时 DOM 审批输入、事务化附批注打回、有序多 Worktree 集成预演与组装、严格 `force=false` 安全清理与废弃风险指引）。
-
-## 4. v1.x 后续可选演进
-
-### 已确认后续演进项
-- **Sidecar UI 插件载体（`HttpSidecarTransport`）**：复用 `ui/src/` 同一套核心组件，按需封装为 Antigravity 辅助侧栏常驻插件。
-- **显式 opt-in 未提交基线带入**：允许主控显式传参将指定的未提交改动快照带入新 Worktree。
-- **生态与隐私增强**：插件兼容性验证工具、单任务彻底擦除、思考过程最小化留存配置。
-
-### Backlog / 暂缓观察项（`Deferred` — v1.9 明确不做，按真实使用痛点再定）
-- **跨会话现场恢复聚合视图**（当前通过现有只读组合查询即可覆盖）。
-- **`job_list` 多维过滤**（按仓库 / 调用者 / 时间范围）。
-- **可选工具 Profile**（`minimal` / `developer` / `orchestrator` / `full`；保持克制，反对过早重构成 `bridge(action, payload)` 万能工具）。
+- **v1.13 (`v1.13.0`，Suite 22–23，Schema v14)**：统一模型目录 `model_list`、DSH 缩进栈解析与模型身份冻结、静态 `@preset` 别名与二次校验、`/bmodels` `/dsh` `/xreview` 三个薄 Skill 及 Monitor 引用/预览/续聊加固。
 
 ---
 
-## 4. v2.0 展望与明确克制清单
+## 4. v1.14：`协作体验与轻量化`（全部三阶段 `Implemented`，Suite 25–27 + 23 项 UI 单测）
+
+> 三轮评审已收口，冻结为三阶段推进，**每阶段独立测试验收**。不引入常驻 Worker Pool、动态资源准入调度器、持久化等待队列、通用 DAG、自研 OS 沙箱、独立长期记忆库或大规模拆分 `server.mjs`。
+
+### 4.1 Phase 1：性能与正确性修复（优先实施，独立验收）
+
+| 编号 | 内容 | 关键约束与目标 |
+|---|---|---|
+| **P0-01** | **Windows PID 探测快慢路径分离** | 常规 `job_events` / 健康心跳读路径不触发 PowerShell 完整探测；保留 `isPidAlive()` 零开销快筛，但不允许快路径单独判定任务终态；心跳超时、超过 `deadline_ms`、`cancelling`/`cancel_failed`、取消、孤儿回收及危险资源释放继续走实时完整身份核验；多任务核验批量化。目标：空事件增量读取 ≤ 30ms，普通活跃状态查询 ≤ 100ms，常规监看 PowerShell 子进程接近 0 |
+| **P0-02** | **活动任务与历史分页彻底分离** | 首页 `overview` 快照始终返回当前范围全部活跃任务（含 `queued` / `running` / `cancelling` / `cancel_failed`），历史终态任务独立分页；活跃任务及 `cancel_failed` 绝不被历史分页挤出首页、`members` 或 `attention` |
+| **P0-03** | **全局统计与当前范围统计分离** | 明确拆分 `globalSummary`（全局并发槽位与全库统计）、`scopeSummary`（当前任务组/范围统计）、`activeJobs` 与分页历史 `jobs`；前端轮询频率与展示严格区分全局与当前范围 |
+| **P0-04** | **修复 `corruptConfig` 字段错误** | 修正 `lib/monitor/queries.mjs` 读取 `cfg._meta.corruptConfig`（原误读 `cfg._meta.corrupt`），确保 Fail-Closed 配置异常在 Monitor 正确告警 |
+| **P0-05** | **修复 `OverviewSnapshot.summary` 类型契约** | 对齐 `ui/src/contracts/monitor.ts` 与后端 `getJobsSummary()` 实际结构（`{ storage, maxConcurrent, total, counts }`），向后兼容保留 `summary` 并新增类型安全的 `globalSummary` / `scopeSummary` |
+| **P0-06** | **关系图 Live 增量刷新与最新事件窗口** | 后端 `app_graph_timeline` 支持 Live 尾部最新事件窗口（`window="latest"`）与稳定增量检测；前端在关系图页激活时开启受控 Live 轮询、切走/隐藏即停、暂停回放保留当前位置并准确提示 `pendingNewCount` |
+| **P0-07** | **性能回归与状态一致性测试** | 补齐后端离线测试与前端单测/构建一致性检查，覆盖快慢路径不触发多余外部探测、>pageLimit 活跃/cancel_failed 不漏报、`corruptConfig` 告警、全局/范围统计分离及关系图 Live 尾部窗口与增量刷新 |
+
+### 4.2 Phase 2：Monitor 用户体验与跨会话恢复升级
+
+| 编号 | 内容 | 关键约束与目标 |
+|---|---|---|
+| **P0-08** | **首页优先展示全部活动 Agent** | 首页聚焦活跃协作、需介入事项与最近完成，技术元数据收敛至详情抽屉 |
+| **P0-09** | **Worker 记录真实业务动作及时间戳** | 在 `job_worker.mjs` 落盘 `progress_json` 扩展 `activityPhase`、`activityLabel`、`lastBusinessEventAt`、`activitySource`，严守 `overview` 零 JSONL 读取不变量 |
+| **P0-10** | **区分心跳正常、等待输出、疑似失联** | 增加状态过期展示（心跳正常但业务事件停滞时显示“等待新输出 + 最近操作 + 心跳新鲜度”），严禁基于文本正则猜测试通过/失败 |
+| **P0-11** | **轻量资源摘要与按需资源详情** | 首页仅放零开销指标（并发槽位、当前服务内存 `process.memoryUsage().rss`、Worker 心跳附带上报自身 RSS/CPU）；子 Harness 内存与磁盘占用仅按需批量采样或独立低频缓存，严禁进入 1.5s 首页热路径 |
+| **P0-12** | **统一项目归属与工作区筛选** | SQLite Schema v15 为 `jobs` 增加规范化 `workspace_key`、`repo_root_key` 并尽力回填历史记录（无法确认保持未知），拉齐 Job / Board / Worktree 归属规则 |
+| **P0-13** | **跨会话现场恢复聚合查询** | 新增共享内部模块 `lib/monitor/recovery.mjs`，统一聚合 `activeJobs`、`resumableJobs`、`pendingDeliveries`、`blockedItems`、`pendingReviews`、`recentHandoffs`、`recommendedActions`，供 Monitor、`/recover` 与主控共用 |
+| **P0-14** | **错误诊断与可执行恢复动作** | 区分本地 CLI 启动失败、模型网关超时、认证/配置错误、预算超限等根因，明确反馈代码变更与会话保留状态及下一步可用动作 |
+| **P0-15** | **修正未经验证的交付提示** | 修正 `auto_after_verify` 误导性文案，在顶栏与交付台醒目标注“尚未经 Bridge 验证” |
+
+### 4.3 Phase 3：自然语言协作体验与 Skill 套件
+
+| 编号 | 内容 | 关键约束与目标 |
+|---|---|---|
+| **P0-16** | **并行任务默认建组与可读标题** | 更新 `agent-bridge-collab` 与工具描述：单任务默认带可读 `job_title`，2+ 相关任务由主控按语义自动创建共享 `group_id`；重试复用原 `group_id`/`job_title` 避免幂等冲突 |
+| **P0-17** | **主控侧结构化交接协议** | 通过现有 Board 落地统一结构化 Handoff 约定（目标、已完成、变更文件、验证状态、剩余事项、建议下一执行者），不耦合 Worker 权限改造 |
+| **P0-18** | **`/parallel` Skill** | 一键多 Agent 并行分工、统一建组、汇聚等待与分歧保留 |
+| **P0-19** | **`/handoff` Skill** | 将当前工作成果与未完事项结构化移交给另一 Agent |
+| **P0-20** | **`/recover` Skill** | 基于共享 `recovery.mjs` 一键恢复当前项目跨会话协作现场 |
+| **P0-21** | **强化 `/xreview` 异常处理与汇总** | 单方超时/失败时保留另一方完整评审、显式报告覆盖缺口与恢复建议 |
+
+### 4.4 v1.14 关键验收场景
+
+- 打开 Monitor 后 5 秒内看懂谁在工作、谁需要人工处理。
+- 后台任务运行半小时无高频 PowerShell 探测与明显额外 CPU/续航损耗。
+- 100 条历史任务中有 1 条仍在运行或 `cancel_failed`，始终在首页与成员页可见。
+- 多项目并行时各项目任务与全局并发槽位清晰分离。
+- 自然语言派发并行评审自动分组、命名、并行执行与汇总；模型服务超时时给出明确归因与恢复操作。
+- IDE 重启后一次查询即可恢复项目协作现场；代码改动清楚区分执行成功、未经验证与已交付。
+- 打开关系图持续观察能实时看到超过 400 条后的真实新增协作事件。
+
+---
+
+## 5. v1.15 与后续可选演进
+
+### v1.15 候选重心
+- **Worker 受限权限与最小工具集**：三档角色（`orchestrator` / `worker` / `human`），Worker 仅按需获得受限 Board/Status 读写能力，禁止递归派发与正式交付。
+- **完整 Verification Gate**：项目级可信验证命令、验证快照绑定、联合集成验证与变更后自动失效。
+- **Tool Profile 与上下文优化**：按需收敛暴露工具面（反对过早重构成 `bridge(action, payload)` 万能工具）。
+
+### 已确认后续可选演进项
+- **Sidecar UI 插件载体（`HttpSidecarTransport`）**：复用 `ui/src/` 同一套核心组件，按需封装为 Antigravity 辅助侧栏常驻插件。
+- **显式 opt-in 未提交基线带入**：允许主控显式传参将指定的未提交改动快照带入新 Worktree。
+- **生态与隐私增强**：Adapter 契约兼容性测试工具、单任务彻底擦除、思考过程最小化留存配置。
+
+---
+
+## 6. v2.0 展望与明确克制清单
 
 ### v2.0 候选项（基于真实使用数据决定，不提前空想重构）
 - 基于实测工具选错率与 Schema Token 开销，决定是否收敛部分重叠工具与参数命名（如统一 `request_key` / `idempotency_key`）。
@@ -144,6 +199,7 @@
 
 ### 明确克制不做（保持产品锋利）
 - 分布式多机调度与云端控制平面
-- 多租户 RBAC 与自建容器沙箱
-- 通用 DAG Workflow DSL 与自建 Agent Planning System
+- 多租户 RBAC、常驻 Worker Pool、动态资源准入与持久化等待队列
+- 通用 DAG Workflow DSL 与自研 OS 沙箱
+- 独立项目长期记忆库（与现有 Harness 记忆体系重叠）
 - 跨厂商商业计费与实时美元结算平台

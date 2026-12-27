@@ -53,6 +53,8 @@ export interface BoardFullItem extends Omit<BoardListItem, "commentCount" | "pre
 
 export interface BoardListRequest {
   group_id?: string;
+  ungrouped?: boolean;
+  project_key?: string;
   from?: string;
   to?: string;
   status?: BoardStatus;
@@ -62,6 +64,7 @@ export interface BoardListRequest {
   include_archived?: boolean;
   after_seq?: number;
   through_seq?: number;
+  scope_signature?: string;
   cursor?: string;
   limit?: number;
 }
@@ -73,6 +76,8 @@ export interface BoardListResult {
   hasMore: boolean;
   watermark: number;
   totalMatched: number;
+  scopeSignature?: string;
+  scopeChanged?: boolean;
 }
 
 export interface BoardReadResult {

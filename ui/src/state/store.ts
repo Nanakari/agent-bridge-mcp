@@ -10,22 +10,30 @@ import type {
   WorktreeListCounts,
 } from "../contracts/delivery.ts";
 import {
+  ACTIVE_STATUSES,
   TERMINAL_STATUSES,
   type AttentionItem,
   type BudgetUsage,
   type ChainStats,
   type DeliverySummary,
+  type DetailedResourceSnapshot,
   type DetailTab,
+  type GlobalJobsSummary,
   type GroupListResult,
   type GroupStats,
   type JobEventItem,
   type JobResultPayload,
+  type JobsStatusCounts,
+  type LightweightResourceSummary,
   type MainTab,
   type MemberSummary,
   type MonitorJob,
   type MonitorPolicy,
   type MonitorScope,
   type OverviewSnapshot,
+  type ProjectRecoverySnapshot,
+  type ProjectSummaryItem,
+  type ScopeJobsSummary,
   type UserPreferences,
   type WorktreeDiffPayload,
 } from "../contracts/monitor.ts";
@@ -43,7 +51,60 @@ export const MAX_CACHED_BOARD_ITEMS = 500;
 export const MAX_CACHED_DIFFS = 5;
 export const MAX_CACHED_BOARD_DETAILS = 30;
 export const MAX_EVENTS_PER_JOB = 1000;
+export const MAX_GRAPH_LIVE_EVENTS = 500;
 const PREFS_KEY = "agent-bridge-monitor-prefs-v2";
+
+function computeActiveCount(counts: JobsStatusCounts | undefined): number {
+  if (!counts) return 0;
+  return (
+    Number(counts.queued || 0) +
+    Number(counts.running || 0) +
+    Number(counts.cancelling || 0) +
+    Number(counts.cancel_failed || 0)
+  );
+}
+
+function normalizeGlobalSummary(raw: unknown, fallback: GlobalJobsSummary): GlobalJobsSummary {
+  if (!raw || typeof raw !== "object") return fallback;
+  const obj = raw as Record<string, unknown>;
+  if (!obj.counts || typeof obj.counts !== "object") return fallback;
+  const counts = obj.counts as JobsStatusCounts;
+  const activeCount =
+    typeof obj.activeCount === "number" ? obj.activeCount : computeActiveCount(counts);
+  const total = typeof obj.total === "number" ? obj.total : fallback.total;
+  return {
+    storage: typeof obj.storage === "string" ? obj.storage : fallback.storage,
+    maxConcurrent: typeof obj.maxConcurrent === "number" ? obj.maxConcurrent : fallback.maxConcurrent,
+    total,
+    activeCount,
+    counts,
+  };
+}
+
+function normalizeScopeSummary(
+  raw: unknown,
+  fallbackJobs: MonitorJob[]
+): ScopeJobsSummary {
+  if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    if (obj.counts && typeof obj.counts === "object") {
+      const counts = obj.counts as JobsStatusCounts;
+      return {
+        total: typeof obj.total === "number" ? obj.total : fallbackJobs.length,
+        activeCount:
+          typeof obj.activeCount === "number" ? obj.activeCount : computeActiveCount(counts),
+        counts,
+      };
+    }
+  }
+  const counts: JobsStatusCounts = {};
+  let activeCount = 0;
+  for (const j of fallbackJobs) {
+    counts[j.status] = Number(counts[j.status] || 0) + 1;
+    if (ACTIVE_STATUSES.has(j.status)) activeCount++;
+  }
+  return { total: fallbackJobs.length, activeCount, counts };
+}
 
 function sanitizeStoreError(msg: string | null | undefined): string | null {
   if (msg == null) return null;
@@ -63,6 +124,7 @@ export interface BoardState {
   items: BoardListItem[];
   detailsById: Map<string, BoardReadResult>;
   watermark: number;
+  scopeSignature: string | null;
   listMutationEpoch: number;
   removedWatermarks: Map<string, number>;
   nextCursor: string | null;
@@ -84,7 +146,9 @@ export interface GraphReplayState {
   position: number;
   speed: number;
   frozenTotal: number | null;
+  frozenTotalEvents: number | null;
   pendingNewCount: number;
+  lastAppliedRequestSeq: number;
   error: string | null;
 }
 
@@ -141,6 +205,7 @@ export interface MonitorState {
   selectionEpoch: number;
   boardFilterEpoch: number;
   deliveryFilterEpoch: number;
+  hasReceivedOverview: boolean;
   navigation: {
     tab: MainTab;
     scope: MonitorScope;
@@ -148,15 +213,24 @@ export interface MonitorState {
     drawerTab: DetailTab;
     drawerOpen: boolean;
   };
+  activeJobIds: string[];
   jobOrder: string[];
   jobsById: Map<string, MonitorJob>;
   groupsById: Map<string, GroupStats>;
   chainsByRootId: Map<string, ChainStats>;
-  page: { nextCursor: string | null; hasMore: boolean };
+  page: { nextCursor: string | null; hasMore: boolean; historyCapReached?: boolean };
   groupDirectory: GroupListResult | null;
   members: MemberSummary[];
   attention: AttentionItem[];
   deliverySummary: DeliverySummary;
+  globalSummary: GlobalJobsSummary;
+  scopeSummary: ScopeJobsSummary;
+  resources: LightweightResourceSummary | null;
+  detailedResources: DetailedResourceSnapshot | null;
+  resourcesOpen: boolean;
+  resourcesLoading: boolean;
+  projects: ProjectSummaryItem[];
+  recovery: ProjectRecoverySnapshot | null;
   policy: MonitorPolicy;
   capabilities: { board: boolean; replay: boolean; delivery: boolean };
   summaryDetailByJob: Map<string, JobSummaryDetail>;
@@ -227,10 +301,11 @@ export function mergeJobNonRegressing(prev: MonitorJob | undefined, incoming: Mo
   ) {
     return prev;
   }
-  // Keep richer detail fields if incoming omits them
+  // Keep richer detail fields if incoming omits them, while ALWAYS clearing stale diagnostics when incoming sets null (P1-A14)
   return {
     ...prev,
     ...incoming,
+    diagnostic: "diagnostic" in incoming ? incoming.diagnostic : prev.diagnostic,
     displayTitle: incoming.displayTitle || prev.displayTitle,
     agentId: incoming.agentId || prev.agentId,
     agentDisplayName: incoming.agentDisplayName || prev.agentDisplayName,
@@ -239,11 +314,12 @@ export function mergeJobNonRegressing(prev: MonitorJob | undefined, incoming: Mo
 
 export function createInitialState(prefs?: UserPreferences): MonitorState {
   return {
-    server: { name: "agent-bridge", version: "1.12.1" },
+    server: { name: "agent-bridge", version: "1.14.0" },
     scopeEpoch: 0,
     selectionEpoch: 0,
     boardFilterEpoch: 0,
     deliveryFilterEpoch: 0,
+    hasReceivedOverview: false,
     navigation: {
       tab: "overview",
       scope: { kind: "recent", groupId: null },
@@ -251,6 +327,7 @@ export function createInitialState(prefs?: UserPreferences): MonitorState {
       drawerTab: "timeline",
       drawerOpen: false,
     },
+    activeJobIds: [],
     jobOrder: [],
     jobsById: new Map(),
     groupsById: new Map(),
@@ -260,6 +337,14 @@ export function createInitialState(prefs?: UserPreferences): MonitorState {
     members: [],
     attention: [],
     deliverySummary: { reviewPending: 0, active: 0, applied: 0, cleanupRequired: 0, cleaned: 0, total: 0 },
+    globalSummary: { storage: "sqlite-wal", maxConcurrent: 8, total: 0, activeCount: 0, counts: {} },
+    scopeSummary: { total: 0, activeCount: 0, counts: {} },
+    resources: null,
+    detailedResources: null,
+    resourcesOpen: false,
+    resourcesLoading: false,
+    projects: [],
+    recovery: null,
     policy: { applyApproval: "auto_after_verify", maxSandbox: "workspace-write", corruptConfig: false, invalidApplyApproval: false },
     capabilities: { board: false, replay: false, delivery: false },
     summaryDetailByJob: new Map(),
@@ -271,6 +356,7 @@ export function createInitialState(prefs?: UserPreferences): MonitorState {
       items: [],
       detailsById: new Map(),
       watermark: 0,
+      scopeSignature: null,
       listMutationEpoch: 0,
       removedWatermarks: new Map(),
       nextCursor: null,
@@ -291,7 +377,9 @@ export function createInitialState(prefs?: UserPreferences): MonitorState {
       position: 0,
       speed: 1,
       frozenTotal: null,
+      frozenTotalEvents: null,
       pendingNewCount: 0,
+      lastAppliedRequestSeq: 0,
       error: null,
     },
     delivery: {
@@ -324,6 +412,7 @@ export type MonitorAction =
   | { type: "SET_DRAWER_TAB"; drawerTab: DetailTab }
   | { type: "TOGGLE_CHAIN"; rootJobId: string }
   | { type: "APPLY_OVERVIEW"; snapshot: OverviewSnapshot; scopeEpoch: number; append?: boolean; now?: number }
+  | { type: "APPLY_HOST_SNAPSHOT"; snapshot: OverviewSnapshot; now?: number }
   | { type: "APPLY_GROUP_DIRECTORY"; directory: GroupListResult }
   | {
       type: "APPLY_JOB_SUMMARY";
@@ -358,6 +447,7 @@ export type MonitorAction =
       items: BoardListItem[];
       removedIds?: string[];
       watermark: number;
+      scopeSignature?: string | null;
       nextCursor: string | null;
       hasMore: boolean;
       totalMatched: number;
@@ -372,12 +462,22 @@ export type MonitorAction =
   | { type: "SET_BOARD_FOLLOW"; follow: boolean }
   | { type: "TOGGLE_BOARD_EXPAND"; id: string }
   | { type: "FOCUS_BOARD_ITEM"; id: string | null }
-  | { type: "SET_BOARD_ERROR"; error: string | null }
-  | { type: "APPLY_GRAPH_TIMELINE"; payload: GraphTimelinePayload; scopeEpoch: number }
+  | { type: "SET_BOARD_ERROR"; error: string | null; scopeEpoch?: number }
+  | {
+      type: "APPLY_GRAPH_TIMELINE";
+      payload: GraphTimelinePayload;
+      scopeEpoch: number;
+      requestSeq?: number;
+      expectedBaseFingerprint?: string | null;
+    }
   | { type: "SET_GRAPH_MODE"; viewMode: GraphViewMode }
   | { type: "SET_GRAPH_EDGE_FILTER"; edgeFilter: GraphEdgeFilter }
-  | { type: "SET_REPLAY_STATE"; patch: Partial<Pick<GraphReplayState, "replayMode" | "position" | "speed" | "frozenTotal" | "pendingNewCount">> }
-  | { type: "SET_GRAPH_ERROR"; error: string | null }
+  | {
+      type: "SET_REPLAY_STATE";
+      scopeEpoch: number;
+      patch: Partial<Pick<GraphReplayState, "replayMode" | "position" | "speed" | "frozenTotal" | "frozenTotalEvents" | "pendingNewCount">>;
+    }
+  | { type: "SET_GRAPH_ERROR"; error: string | null; scopeEpoch: number }
   | {
       type: "APPLY_DELIVERY_LIST";
       items: DeliveryWorktreeItem[];
@@ -390,7 +490,10 @@ export type MonitorAction =
       filterEpoch?: number;
     }
   | { type: "SET_DELIVERY_FILTER"; statusFilter: DeliveryStatusFilter }
-  | { type: "SET_DELIVERY_ERROR"; error: string | null };
+  | { type: "SET_DELIVERY_ERROR"; error: string | null }
+  | { type: "SET_RESOURCES_OPEN"; open: boolean }
+  | { type: "SET_RESOURCES_LOADING"; loading: boolean }
+  | { type: "APPLY_DETAILED_RESOURCES"; payload: DetailedResourceSnapshot };
 
 export function monitorReducer(state: MonitorState, action: MonitorAction): MonitorState {
   switch (action.type) {
@@ -398,23 +501,49 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
       return { ...state, navigation: { ...state.navigation, tab: action.tab } };
 
     case "SET_SCOPE":
+      // P0-A03: Immediately clear ALL scope-dependent state & close stale drawer so actions never fire against previous project!
       return {
         ...state,
         scopeEpoch: state.scopeEpoch + 1,
+        selectionEpoch: state.selectionEpoch + 1,
         boardFilterEpoch: state.boardFilterEpoch + 1,
         deliveryFilterEpoch: state.deliveryFilterEpoch + 1,
-        navigation: { ...state.navigation, scope: action.scope },
+        navigation: {
+          ...state.navigation,
+          scope: action.scope,
+          selectedJobId: null,
+          drawerOpen: false,
+        },
+        activeJobIds: [],
         jobOrder: [],
-        page: { nextCursor: null, hasMore: false },
+        jobsById: new Map(),
+        groupsById: new Map(),
+        chainsByRootId: new Map(),
+        summaryDetailByJob: new Map(),
+        eventsByJob: new Map(),
+        resultsByJob: new Map(),
+        diffsByJob: new Map(),
+        expandedChains: new Set(),
+        members: [],
+        attention: [],
+        recovery: null,
+        deliverySummary: { reviewPending: 0, active: 0, applied: 0, cleanupRequired: 0, cleaned: 0, total: 0 },
+        scopeSummary: { total: 0, activeCount: 0, counts: {} },
+        page: { nextCursor: null, hasMore: false, historyCapReached: false },
         board: {
           ...state.board,
           items: [],
+          detailsById: new Map(),
           watermark: 0,
+          scopeSignature: null,
           listMutationEpoch: state.board.listMutationEpoch + 1,
           removedWatermarks: new Map(),
           nextCursor: null,
           hasMore: false,
+          totalMatched: 0,
           unreadCount: 0,
+          expandedIds: new Set(),
+          focusedItemId: null,
           error: null,
         },
         graph: {
@@ -423,12 +552,15 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
           replayMode: "live",
           position: 0,
           frozenTotal: null,
+          frozenTotalEvents: null,
           pendingNewCount: 0,
+          lastAppliedRequestSeq: 0,
           error: null,
         },
         delivery: {
           ...state.delivery,
           items: [],
+          counts: { reviewPending: 0, active: 0, applied: 0, cleanupRequired: 0, cleaned: 0, total: 0 },
           loadedPages: 1,
           nextCursor: null,
           hasMore: false,
@@ -463,25 +595,91 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
       return { ...state, expandedChains: next };
     }
 
+    case "APPLY_HOST_SNAPSHOT": {
+      // P0-N04 / P2-R02: Reject late host initial snapshots once the user has switched scope (scopeEpoch > 0),
+      // once a fresher APPLY_OVERVIEW has already been applied, OR when snapshot scope disagrees with current scope!
+      if (state.scopeEpoch > 0 || state.hasReceivedOverview) return state;
+      const cur = state.navigation.scope;
+      const snapScope = action.snapshot.scope;
+      if (
+        !snapScope ||
+        snapScope.kind !== cur.kind ||
+        (snapScope.groupId || null) !== (cur.groupId || null) ||
+        (snapScope.projectKey || null) !== (cur.projectKey || null)
+      ) {
+        return state;
+      }
+      return monitorReducer(state, {
+        type: "APPLY_OVERVIEW",
+        snapshot: action.snapshot,
+        scopeEpoch: state.scopeEpoch,
+        now: action.now,
+      });
+    }
+
     case "APPLY_OVERVIEW": {
       // Drop stale responses from a previous scopeEpoch!
       if (action.scopeEpoch !== state.scopeEpoch) return state;
       const snap = action.snapshot;
       const jobsById = new Map(state.jobsById);
       const incomingIds: string[] = [];
+      const incomingSeen = new Set<string>();
+
+      const explicitActiveJobs = Array.isArray(snap.activeJobs) ? snap.activeJobs : null;
+      if (!action.append && explicitActiveJobs) {
+        for (const j of explicitActiveJobs) {
+          jobsById.set(j.jobId, mergeJobNonRegressing(jobsById.get(j.jobId), j));
+          if (!incomingSeen.has(j.jobId)) {
+            incomingSeen.add(j.jobId);
+            incomingIds.push(j.jobId);
+          }
+        }
+      }
       for (const j of snap.jobs) {
         jobsById.set(j.jobId, mergeJobNonRegressing(jobsById.get(j.jobId), j));
-        incomingIds.push(j.jobId);
+        if (!incomingSeen.has(j.jobId)) {
+          incomingSeen.add(j.jobId);
+          incomingIds.push(j.jobId);
+        }
       }
+
+      const activeJobIds = action.append
+        ? state.activeJobIds
+        : explicitActiveJobs
+          ? explicitActiveJobs.map((j) => j.jobId)
+          : incomingIds.filter((id) => {
+              const job = jobsById.get(id);
+              return Boolean(job && ACTIVE_STATUSES.has(job.status));
+            });
+
       let jobOrder: string[];
-      let page = snap.page || { nextCursor: null, hasMore: false };
+      let page: { nextCursor: string | null; hasMore: boolean; historyCapReached?: boolean } =
+        snap.page || { nextCursor: null, hasMore: false };
       if (action.append) {
-        jobOrder = [...state.jobOrder, ...incomingIds.filter((id) => !state.jobOrder.includes(id))];
+        const additions = incomingIds.filter((id) => !state.jobOrder.includes(id));
+        const availableSlots = Math.max(0, MAX_CACHED_JOBS_INDEX - state.jobOrder.length);
+        if (additions.length > availableSlots) {
+          // P1-A04: Never discard newly fetched history while advancing nextCursor past unseen items!
+          jobOrder = [...state.jobOrder, ...additions.slice(0, availableSlots)];
+          page = { nextCursor: null, hasMore: false, historyCapReached: true };
+        } else {
+          jobOrder = [...state.jobOrder, ...additions];
+          const reachedCap = jobOrder.length >= MAX_CACHED_JOBS_INDEX && Boolean(page.hasMore);
+          page = reachedCap
+            ? { nextCursor: null, hasMore: false, historyCapReached: true }
+            : { ...page, historyCapReached: false };
+        }
       } else {
         const incomingSet = new Set(incomingIds);
+        // P1-A05: preservedTail MUST ONLY preserve confirmed terminal history items!
+        // Never retain a formerly-active job stuck in running/queued/cancelling after it left activeJobs!
         const preservedTail =
           state.jobOrder.length > incomingIds.length
-            ? state.jobOrder.filter((id) => !incomingSet.has(id) && jobsById.has(id))
+            ? state.jobOrder.filter((id) => {
+                if (incomingSet.has(id)) return false;
+                const j = jobsById.get(id);
+                return Boolean(j && TERMINAL_STATUSES.has(j.status));
+              })
             : [];
         jobOrder = preservedTail.length > 0 ? [...incomingIds, ...preservedTail] : incomingIds;
         if (preservedTail.length > 0) {
@@ -489,12 +687,14 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
         }
       }
 
-      // P2-N17 / P2-R05: Keep BOTH jobOrder and jobsById strictly bounded within MAX_CACHED_JOBS_INDEX
+      // P2-N17 / P2-R05 / P0-02 / P1-A04 / P1-N03: Keep BOTH jobOrder and jobsById strictly bounded within MAX_CACHED_JOBS_INDEX
+      // while NEVER evicting active jobs, and ALWAYS set historyCapReached=true whenever any history item is truncated!
       if (jobOrder.length > MAX_CACHED_JOBS_INDEX) {
         jobOrder = jobOrder.slice(0, MAX_CACHED_JOBS_INDEX);
+        page = { nextCursor: null, hasMore: false, historyCapReached: true };
       }
       if (jobsById.size > MAX_CACHED_JOBS_INDEX) {
-        const keep = new Set(jobOrder);
+        const keep = new Set([...activeJobIds, ...jobOrder]);
         if (state.navigation.selectedJobId && keep.size < MAX_CACHED_JOBS_INDEX) {
           keep.add(state.navigation.selectedJobId);
         }
@@ -511,14 +711,23 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
       for (const c of snap.chains || []) chainsByRootId.set(c.rootJobId, c);
 
       let nav = state.navigation;
-      if (snap.selectedJobId && !nav.selectedJobId) {
+      if (snap.selectedJobId && !nav.selectedJobId && !snap.scope?.scopeConflict && jobsById.has(snap.selectedJobId)) {
         nav = { ...nav, selectedJobId: snap.selectedJobId, drawerOpen: true };
       }
 
+      const globalSummary = action.append
+        ? state.globalSummary
+        : normalizeGlobalSummary(snap.globalSummary ?? snap.summary, state.globalSummary);
+      const scopeSummary = action.append
+        ? state.scopeSummary
+        : normalizeScopeSummary(snap.scopeSummary, snap.jobs);
+
       return {
         ...state,
+        hasReceivedOverview: true,
         server: snap.server || state.server,
         navigation: nav,
+        activeJobIds,
         jobOrder,
         jobsById,
         groupsById,
@@ -527,6 +736,11 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
         members: action.append ? state.members : (snap.members || []),
         attention: action.append ? state.attention : (snap.attention || []),
         deliverySummary: snap.deliverySummary || state.deliverySummary,
+        globalSummary,
+        scopeSummary,
+        resources: snap.resources ?? state.resources,
+        projects: !action.append && Array.isArray(snap.projects) ? snap.projects : state.projects,
+        recovery: !action.append && snap.recovery !== undefined ? snap.recovery : state.recovery,
         policy: snap.policy || state.policy,
         capabilities: snap.capabilities || state.capabilities,
         connection: {
@@ -690,12 +904,30 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
 
       let nextCursor = action.mode === "delta" ? state.board.nextCursor : action.nextCursor;
       let hasMore = action.mode === "delta" ? state.board.hasMore : action.hasMore;
+      let expandedIds = state.board.expandedIds;
 
       if (action.mode === "replace") {
         items = action.items;
         unreadCount = 0;
         removedWatermarks = new Map();
         listMutationEpoch += 1;
+        // P2-6-01: Prune cached details & expandedIds for items no longer present in the replaced list
+        // (e.g., after scopeChanged automatic replace when items exit into a newly discovered nested repo)!
+        const presentIds = new Set(items.map((x) => x.id));
+        if (detailsById.size > 0) {
+          const prunedDetails = new Map<string, BoardReadResult>();
+          for (const [id, detail] of detailsById.entries()) {
+            if (presentIds.has(id)) prunedDetails.set(id, detail);
+          }
+          detailsById = prunedDetails;
+        }
+        if (expandedIds.size > 0) {
+          const prunedExpanded = new Set<string>();
+          for (const id of expandedIds) {
+            if (presentIds.has(id)) prunedExpanded.add(id);
+          }
+          expandedIds = prunedExpanded;
+        }
       } else if (action.mode === "append") {
         const seen = new Set(state.board.items.map((x) => x.id));
         const safeAdditions = action.items.filter((x) => {
@@ -756,7 +988,14 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
           ...state.board,
           items,
           detailsById,
+          expandedIds,
           watermark: nextWatermark,
+          scopeSignature:
+            action.mode === "append"
+              ? state.board.scopeSignature
+              : action.scopeSignature !== undefined
+                ? action.scopeSignature
+                : state.board.scopeSignature,
           listMutationEpoch,
           removedWatermarks,
           nextCursor,
@@ -845,33 +1084,90 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
     }
 
     case "SET_BOARD_ERROR":
+      if (action.scopeEpoch !== undefined && action.scopeEpoch !== state.scopeEpoch) return state;
       return { ...state, board: { ...state.board, error: sanitizeStoreError(action.error) } };
 
     case "APPLY_GRAPH_TIMELINE": {
       if (action.scopeEpoch !== state.scopeEpoch) return state;
-      const incomingLen = action.payload.events.length;
+      // P1-N02: Drop out-of-order older responses within the same scopeEpoch!
+      if (action.requestSeq !== undefined && action.requestSeq < state.graph.lastAppliedRequestSeq) {
+        return state;
+      }
+      const nextReqSeq =
+        action.requestSeq !== undefined
+          ? Math.max(state.graph.lastAppliedRequestSeq, action.requestSeq)
+          : state.graph.lastAppliedRequestSeq;
+      const incomingPayload = action.payload;
+      const incomingTotal = incomingPayload.page?.totalEvents ?? incomingPayload.events.length;
       if (state.graph.replayMode !== "live" && state.graph.payload) {
-        // Freeze historical replay position; report new incoming events without disturbing scrubber!
+        // Freeze historical replay position; report new incoming events accurately even past 400-event window
+        // or under equal-size rolling-window replacement (P1-A09 / P1-A11)!
         const frozen = state.graph.frozenTotal ?? state.graph.payload.events.length;
-        const pending = Math.max(0, incomingLen - frozen);
+        const frozenTotalEvents =
+          state.graph.frozenTotalEvents ??
+          state.graph.payload.page?.totalEvents ??
+          state.graph.payload.events.length;
+        const prevFp = state.graph.payload.page?.windowFingerprint || null;
+        const nextFp = incomingPayload.page?.windowFingerprint || null;
+        const countDelta = Math.max(0, incomingTotal - frozenTotalEvents);
+        const fpChanged = Boolean(prevFp && nextFp && prevFp !== nextFp);
+        const pending =
+          countDelta > 0
+            ? countDelta
+            : fpChanged
+              ? Math.max(1, state.graph.pendingNewCount, incomingPayload.page?.incremental ? incomingPayload.events.length : 1)
+              : state.graph.pendingNewCount;
         return {
           ...state,
           graph: {
             ...state.graph,
             frozenTotal: frozen,
+            frozenTotalEvents,
             pendingNewCount: pending,
+            lastAppliedRequestSeq: nextReqSeq,
             error: null,
           },
         };
       }
+
+      let nextPayload = incomingPayload;
+      if (incomingPayload.page?.incremental && state.graph.payload) {
+        // P1-N02: Verify baseline windowFingerprint matches current store payload before merging incremental delta!
+        const currentFp = state.graph.payload.page?.windowFingerprint || null;
+        if (
+          action.expectedBaseFingerprint !== undefined &&
+          action.expectedBaseFingerprint !== currentFp
+        ) {
+          return state;
+        }
+        const existingEvents = state.graph.payload.events || [];
+        let mergedEvents = existingEvents;
+        if (incomingPayload.events.length > 0) {
+          const seen = new Set(existingEvents.map((e) => e.id));
+          const appended = incomingPayload.events.filter((e) => !seen.has(e.id));
+          if (appended.length > 0) {
+            mergedEvents = [...existingEvents, ...appended];
+            if (mergedEvents.length > MAX_GRAPH_LIVE_EVENTS) {
+              mergedEvents = mergedEvents.slice(mergedEvents.length - MAX_GRAPH_LIVE_EVENTS);
+            }
+          }
+        }
+        nextPayload = {
+          ...incomingPayload,
+          events: mergedEvents,
+        };
+      }
+
       return {
         ...state,
         graph: {
           ...state.graph,
-          payload: action.payload,
-          position: incomingLen,
+          payload: nextPayload,
+          position: nextPayload.events.length,
           frozenTotal: null,
+          frozenTotalEvents: null,
           pendingNewCount: 0,
+          lastAppliedRequestSeq: nextReqSeq,
           error: null,
         },
       };
@@ -883,10 +1179,28 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
     case "SET_GRAPH_EDGE_FILTER":
       return { ...state, graph: { ...state.graph, edgeFilter: action.edgeFilter } };
 
-    case "SET_REPLAY_STATE":
-      return { ...state, graph: { ...state.graph, ...action.patch } };
+    case "SET_REPLAY_STATE": {
+      // P1-A11: Strictly require matching scopeEpoch; drop stale replay updates!
+      if (action.scopeEpoch !== state.scopeEpoch) return state;
+      const nextPatch = { ...action.patch };
+      if (
+        nextPatch.replayMode &&
+        nextPatch.replayMode !== "live" &&
+        state.graph.frozenTotalEvents === null &&
+        nextPatch.frozenTotalEvents === undefined &&
+        state.graph.payload
+      ) {
+        nextPatch.frozenTotalEvents =
+          state.graph.payload.page?.totalEvents ?? state.graph.payload.events.length;
+      }
+      if (nextPatch.replayMode === "live" && nextPatch.frozenTotalEvents === undefined) {
+        nextPatch.frozenTotalEvents = null;
+      }
+      return { ...state, graph: { ...state.graph, ...nextPatch } };
+    }
 
     case "SET_GRAPH_ERROR":
+      if (action.scopeEpoch !== state.scopeEpoch) return state;
       return { ...state, graph: { ...state.graph, error: sanitizeStoreError(action.error) } };
 
     case "APPLY_DELIVERY_LIST": {
@@ -952,6 +1266,20 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
 
     case "SET_DELIVERY_ERROR":
       return { ...state, delivery: { ...state.delivery, error: sanitizeStoreError(action.error) } };
+
+    case "SET_RESOURCES_OPEN":
+      return { ...state, resourcesOpen: action.open };
+
+    case "SET_RESOURCES_LOADING":
+      return { ...state, resourcesLoading: action.loading };
+
+    case "APPLY_DETAILED_RESOURCES":
+      return {
+        ...state,
+        detailedResources: action.payload,
+        resources: action.payload,
+        resourcesLoading: false,
+      };
 
     default:
       return state;

@@ -6,7 +6,7 @@ import { McpAppTransport } from "./transport/McpAppTransport.ts";
 
 const root = document.getElementById("root");
 if (root) {
-  const transport = new McpAppTransport("1.12.1");
+  const transport = new McpAppTransport("1.13.0");
   const store = new MonitorStore();
   const scheduler = new QueryScheduler(transport, store);
   render(<App store={store} scheduler={scheduler} transport={transport} hostBridge={transport} />, root);

@@ -184,6 +184,128 @@ html, body {
   border-radius: 6px;
   white-space: nowrap;
 }
+.policy-chip.danger {
+  color: var(--bridge-danger);
+  border: 1px solid var(--bridge-danger);
+  font-weight: 600;
+}
+.resource-chip-btn {
+  border: 1px solid var(--bridge-border);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.8em;
+}
+.resource-chip-btn:hover,
+.resource-chip-btn.active {
+  border-color: var(--bridge-accent);
+  color: var(--bridge-fg);
+}
+.project-select-wrap {
+  max-width: 220px;
+}
+.active-agent-list,
+.recovery-actions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.active-agent-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--bridge-border);
+  background: var(--bridge-fill);
+}
+.active-agent-row.tone-warn {
+  border-color: var(--bridge-warn);
+}
+.active-agent-row.tone-danger {
+  border-color: var(--bridge-danger);
+}
+.active-agent-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+}
+.active-agent-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.active-agent-status {
+  font-size: 0.92em;
+  font-weight: 500;
+}
+.active-agent-sub,
+.active-agent-metrics {
+  font-size: 0.8em;
+}
+.active-agent-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.resource-proc-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bridge-fill);
+  font-size: 0.85em;
+}
+.diagnostic-card {
+  border: 1px solid var(--bridge-danger);
+  border-radius: 8px;
+  padding: 10px 12px;
+  background: var(--bridge-fill);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.diagnostic-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.diagnostic-summary {
+  margin: 0;
+  font-size: 0.88em;
+  color: var(--bridge-muted);
+}
+.diagnostic-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 12px;
+  font-size: 0.84em;
+}
+.diagnostic-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.diagnostic-raw summary {
+  cursor: pointer;
+  font-size: 0.82em;
+  color: var(--bridge-muted);
+}
 
 /* Buttons */
 button { font: inherit; color: inherit; cursor: pointer; }

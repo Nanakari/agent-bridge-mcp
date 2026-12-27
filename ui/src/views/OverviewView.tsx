@@ -19,8 +19,11 @@ export interface OverviewViewProps {
   onFocusGroup: (groupId: string) => void;
   onToggleChain: (rootJobId: string) => void;
   onGoDelivery: () => void;
+  onGoBoard: (itemId?: string) => void;
   onLoadMore: () => void;
   onRetryCancel: (jobId: string) => void;
+  onRefreshResources: (forceDisk: boolean) => void;
+  onCloseResources: () => void;
 }
 
 interface LineageGroup {
@@ -101,27 +104,63 @@ export function OverviewView({
   onFocusGroup,
   onToggleChain,
   onGoDelivery,
+  onGoBoard,
   onLoadMore,
   onRetryCancel,
+  onRefreshResources,
+  onCloseResources,
 }: OverviewViewProps) {
   const jobs = state.jobOrder.map((id) => state.jobsById.get(id)).filter((j): j is MonitorJob => Boolean(j));
+  const activeAgents = state.activeJobIds
+    .map((id) => state.jobsById.get(id))
+    .filter((j): j is MonitorJob => Boolean(j && ACTIVE_STATUSES.has(j.status)));
+  const rec = state.recovery;
+  const hasRecoveryItems = Boolean(
+    rec &&
+      (rec.counts.resumableJobs > 0 ||
+        rec.counts.pendingDeliveries > 0 ||
+        rec.counts.blockedItems > 0 ||
+        rec.counts.pendingReviews > 0)
+  );
   const scopedGroup =
     state.navigation.scope.kind === "group" && state.navigation.scope.groupId
       ? state.groupsById.get(state.navigation.scope.groupId) || null
       : null;
 
-  // Aggregate execution progress for current view
-  const totalCount = scopedGroup ? scopedGroup.jobCount : jobs.length;
-  const succeededCount = scopedGroup
-    ? scopedGroup.statusCounts.succeeded || 0
-    : jobs.filter((j) => j.status === "succeeded").length;
-  const activeCount = scopedGroup
-    ? scopedGroup.activeCount
-    : jobs.filter((j) => ACTIVE_STATUSES.has(j.status)).length;
-  const failCount = scopedGroup
-    ? scopedGroup.failureCount
-    : jobs.filter((j) => ["failed", "timed_out", "interrupted"].includes(j.status)).length;
-  const completedCount = scopedGroup ? scopedGroup.completedCount : jobs.length - activeCount;
+  // Aggregate execution progress for current scope (P1-A07: always prefer authoritative scopeSummary
+  // when filtering by projectKey or general scope so project+group intersection never contradicts full-group totals!)
+  const hasProjectFilter = Boolean(state.navigation.scope.projectKey);
+  const useScopedGroupTotals = Boolean(scopedGroup && !hasProjectFilter);
+  const useScopeSummary = !useScopedGroupTotals && (state.scopeSummary.total > 0 || hasProjectFilter || jobs.length === 0);
+  const scopeCounts = state.scopeSummary.counts || {};
+  const totalCount = useScopedGroupTotals
+    ? scopedGroup!.jobCount
+    : useScopeSummary
+      ? state.scopeSummary.total
+      : jobs.length;
+  const succeededCount = useScopedGroupTotals
+    ? scopedGroup!.statusCounts.succeeded || 0
+    : useScopeSummary
+      ? Number(scopeCounts.succeeded || 0)
+      : jobs.filter((j) => j.status === "succeeded").length;
+  const activeCount = useScopedGroupTotals
+    ? scopedGroup!.activeCount
+    : useScopeSummary
+      ? state.scopeSummary.activeCount
+      : jobs.filter((j) => ACTIVE_STATUSES.has(j.status)).length;
+  const cancelFailedCount = useScopedGroupTotals
+    ? scopedGroup!.statusCounts.cancel_failed || 0
+    : useScopeSummary
+      ? Number(scopeCounts.cancel_failed || 0)
+      : jobs.filter((j) => j.status === "cancel_failed").length;
+  const failCount = useScopedGroupTotals
+    ? scopedGroup!.failureCount
+    : useScopeSummary
+      ? Number(scopeCounts.failed || 0) + Number(scopeCounts.timed_out || 0) + Number(scopeCounts.interrupted || 0)
+      : jobs.filter((j) => ["failed", "timed_out", "interrupted"].includes(j.status)).length;
+  const completedCount = useScopedGroupTotals ? scopedGroup!.completedCount : Math.max(0, totalCount - activeCount);
+  const globalActiveCount = state.globalSummary.activeCount;
+  const maxConcurrent = state.globalSummary.maxConcurrent ?? 8;
 
   const succPct = totalCount > 0 ? Math.round((succeededCount / totalCount) * 100) : 0;
   const actPct = totalCount > 0 ? Math.round((activeCount / totalCount) * 100) : 0;
@@ -155,6 +194,203 @@ export function OverviewView({
     <div class="view-stack">
       {state.navigation.scope.scopeConflict ? (
         <div class="banner warn">当前聚焦的任务不在所选任务组内，已保留当前组范围。</div>
+      ) : null}
+
+      {/* On-demand Resource Details Panel (P0-11: zero hot-path overhead, sampled only when opened!) */}
+      {state.resourcesOpen ? (
+        <section class="panel-card resource-panel">
+          <div class="section-head">
+            <h2>资源详情（按需采样）</h2>
+            <div class="inline-form-btns">
+              <button
+                type="button"
+                class="btn sm"
+                disabled={state.resourcesLoading}
+                onClick={() => onRefreshResources(true)}
+              >
+                {state.resourcesLoading ? "采样中…" : "刷新进程与磁盘"}
+              </button>
+              <button type="button" class="btn sm" onClick={onCloseResources}>
+                收起
+              </button>
+            </div>
+          </div>
+          {state.detailedResources ? (
+            <>
+              <div class="delivery-strip">
+                <div class="delivery-kpi">
+                  <strong>
+                    {state.detailedResources.concurrency.active}/{state.detailedResources.concurrency.max}
+                  </strong>
+                  <span>全局并发槽位</span>
+                </div>
+                <div class="delivery-kpi">
+                  <strong>{state.detailedResources.serverRssMB} MiB</strong>
+                  <span>当前服务内存 (PID {state.detailedResources.serverPid})</span>
+                </div>
+                <div class="delivery-kpi">
+                  <strong>
+                    {(
+                      state.detailedResources.workers.totalRssMB +
+                      state.detailedResources.children.totalRssMB
+                    ).toFixed(1)}{" "}
+                    MiB
+                  </strong>
+                  <span>
+                    Worker {state.detailedResources.workers.totalRssMB} + 子进程{" "}
+                    {state.detailedResources.children.totalRssMB}
+                  </span>
+                </div>
+                <div class="delivery-kpi">
+                  <strong>{state.detailedResources.disk.totalMB} MiB</strong>
+                  <span>
+                    数据目录{state.detailedResources.disk.cached ? " (缓存)" : ""}
+                  </span>
+                </div>
+              </div>
+              <div class="member-inst-meta">
+                <span>SQLite: {state.detailedResources.disk.sqliteMB} MiB</span>
+                <span>Jobs: {state.detailedResources.disk.jobsMB} MiB</span>
+                <span>Worktrees: {state.detailedResources.disk.worktreesMB} MiB</span>
+                <span>Logs: {state.detailedResources.disk.logsMB} MiB</span>
+              </div>
+              {state.detailedResources.activeProcesses.length > 0 ? (
+                <div class="task-list">
+                  {state.detailedResources.activeProcesses.map((p) => (
+                    <div key={p.jobId} class="resource-proc-row">
+                      <span class="truncate">{p.title}</span>
+                      <span class="mono muted">
+                        Worker {p.workerRssMB != null ? `${p.workerRssMB} MiB` : "-"} · 子进程{" "}
+                        {p.childRssMB != null ? `${p.childRssMB} MiB` : "-"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </>
+          ) : (
+            <div class="muted">正在执行一次按需资源采样…</div>
+          )}
+        </section>
+      ) : null}
+
+      {/* P0-08 + P0-10: Active Agents Workbench (Always shown first!) */}
+      {activeAgents.length > 0 ? (
+        <section class="panel-card active-agents-card">
+          <div class="section-head">
+            <h2>正在工作的 Agent</h2>
+            <span class="count-pill active">{activeAgents.length} 活跃</span>
+          </div>
+          <div class="active-agent-list">
+            {activeAgents.map((j) => {
+              const act = j.activity;
+              const isStale = Boolean(act?.stale);
+              const tone = act?.tone || "active";
+              const freshActive = j.status === "running" && !isStale;
+              return (
+                <div key={j.jobId} class={`active-agent-row tone-${tone}`}>
+                  <button type="button" class="active-agent-main" onClick={() => onOpenJob(j.jobId, "timeline")}>
+                    <PixelBadge
+                      agentId={j.agentId || j.target}
+                      active={j.status === "running" || j.status === "cancelling"}
+                      status={j.status}
+                      size={32}
+                      theme={effectiveTheme}
+                      reduceMotion={state.preferences.reduceMotion}
+                    />
+                    <span class="active-agent-body">
+                      <span class="task-row-title-line">
+                        <strong>{j.agentDisplayName || j.target}</strong>
+                        <span class="truncate muted">{j.displayTitle}</span>
+                        {j.groupId ? <span class="mini-tag">{j.groupId}</span> : null}
+                      </span>
+                      <span class={`active-agent-status ${freshActive ? "shimmer-text" : ""}`}>
+                        {act?.label || j.progress?.lastEventTitle || statusLabel(j.status)}
+                      </span>
+                      {act?.recentAction || act?.detail ? (
+                        <span class="active-agent-sub muted">
+                          {act.recentAction ? `最近操作：${act.recentAction}` : ""}
+                          {act.recentAction && act.detail ? " · " : ""}
+                          {act.detail || ""}
+                        </span>
+                      ) : null}
+                      <span class="active-agent-metrics mono muted">
+                        运行 {fmtDuration(j.elapsedMs)}
+                        {j.summary?.changedFiles != null ? ` · 修改 ${j.summary.changedFiles} 文件` : ""}
+                        {j.heartbeatAgeMs != null ? ` · 心跳 ${Math.round(j.heartbeatAgeMs / 1000)}s 前` : ""}
+                      </span>
+                    </span>
+                  </button>
+                  <div class="active-agent-actions">
+                    {j.hasWorktree ? (
+                      <button type="button" class="btn sm" onClick={() => onOpenJob(j.jobId, "diff")}>
+                        改动
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      class={`btn sm ${j.status === "cancel_failed" ? "btn-danger" : ""}`}
+                      onClick={() =>
+                        j.status === "cancel_failed" ? onRetryCancel(j.jobId) : onOpenJob(j.jobId, "summary")
+                      }
+                    >
+                      {j.status === "cancel_failed" ? "重试取消" : "详情"}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      ) : null}
+
+      {/* P0-13: Cross-Session Project Recovery Card */}
+      {hasRecoveryItems && rec ? (
+        <section class="panel-card recovery-card">
+          <div class="section-head">
+            <h2>继续上次工作 · {rec.projectLabel}</h2>
+            <span class="mono muted">✓ {rec.counts.completedJobs} 已完成</span>
+          </div>
+          <div class="stat-pills">
+            {rec.counts.activeJobs > 0 ? <span class="stat-pill">● 运行中 {rec.counts.activeJobs}</span> : null}
+            {rec.counts.resumableJobs > 0 ? (
+              <span class="stat-pill warn">⚠ 可续聊恢复 {rec.counts.resumableJobs}</span>
+            ) : null}
+            {rec.counts.pendingDeliveries > 0 ? (
+              <span class="stat-pill">○ 待交付 Worktree {rec.counts.pendingDeliveries}</span>
+            ) : null}
+            {rec.counts.blockedItems > 0 ? (
+              <span class="stat-pill danger">○ 受阻事项 {rec.counts.blockedItems}</span>
+            ) : null}
+            {rec.counts.pendingReviews > 0 ? (
+              <span class="stat-pill">○ 待处理评审 {rec.counts.pendingReviews}</span>
+            ) : null}
+          </div>
+          {rec.recommendedActions.length > 0 ? (
+            <div class="recovery-actions-list">
+              {rec.recommendedActions.slice(0, 4).map((act, idx) => (
+                <button
+                  key={`${act.kind}-${idx}`}
+                  type="button"
+                  class={`attention-row sev-${act.priority}`}
+                  onClick={() => {
+                    if (act.action === "retry_cancel" && act.jobId) onRetryCancel(act.jobId);
+                    else if (act.action === "open_delivery") onGoDelivery();
+                    else if (act.action === "open_board") onGoBoard(act.boardItemId);
+                    else if (act.jobId) onOpenJob(act.jobId, "summary");
+                  }}
+                >
+                  <span class={`sev-dot sev-${act.priority}`} />
+                  <span class="attention-body">
+                    <strong>{act.title}</strong>
+                    <small>{act.detail}</small>
+                  </span>
+                  <span class="row-arrow">→</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </section>
       ) : null}
 
       {/* A. 需要关注 */}
@@ -201,8 +437,10 @@ export function OverviewView({
 
         <div class="stat-pills">
           <span class="stat-pill">活跃 {activeCount}</span>
+          {cancelFailedCount > 0 ? <span class="stat-pill danger">取消未确认 {cancelFailedCount}</span> : null}
           <span class="stat-pill success">成功 {succeededCount}</span>
           <span class="stat-pill danger">异常 {failCount}</span>
+          <span class="stat-pill">全局并发 {globalActiveCount}/{maxConcurrent}</span>
           {scopedGroup ? (
             <>
               <span class="stat-pill">续聊 {scopedGroup.resumeCount}</span>
@@ -306,9 +544,10 @@ export function OverviewView({
                           <span class="mini-tag muted-tag">{p.groupId || "未分组"}</span>
                         </span>
                         <span class={`task-row-sub ${freshRunning ? "shimmer-text" : ""}`}>
-                          {p.progress?.lastEventTitle ||
+                          {p.activity?.label ||
+                            p.progress?.lastEventTitle ||
                             (p.status === "succeeded"
-                              ? `输出 ${Number(p.totalChars || 0).toLocaleString()} 字符 · 验证未知`
+                              ? `输出 ${Number(p.totalChars || 0).toLocaleString()} 字符 · 尚未经 Bridge 自动验证`
                               : statusLabel(p.status))}
                         </span>
                       </span>
@@ -355,6 +594,10 @@ export function OverviewView({
             <button type="button" class="btn" onClick={onLoadMore}>
               加载更多任务
             </button>
+          </div>
+        ) : state.page.historyCapReached ? (
+          <div class="load-more-wrap muted">
+            已达当前视图 250 条历史展示上限，请通过顶栏项目或任务组筛选查看更多记录。
           </div>
         ) : null}
       </section>

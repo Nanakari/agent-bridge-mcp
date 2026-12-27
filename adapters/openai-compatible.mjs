@@ -1,5 +1,6 @@
 import { redactSecrets } from "../lib/paths.mjs";
-import { loadBridgeConfig } from "../core/config.mjs";
+import { loadBridgeConfig, shouldAllowGlobalLlmKeyFallback } from "../core/config.mjs";
+import { validateProviderHttpPolicy, resolveProviderApiKey } from "../core/schema.mjs";
 import {
   DEFAULT_SYNC_TIMEOUT_SEC,
   assertCallGuard,
@@ -26,9 +27,15 @@ function resolveProviderConfig(providerName, baseUrlOverride) {
   const cfg = loadBridgeConfig();
   const providers = cfg.providers || {};
   const chosenName = providerName || process.env.AGENT_BRIDGE_LLM_PROVIDER || "ollama";
-  const prov = providers[chosenName] || null;
+  const hasDeclaredProvider = Object.prototype.hasOwnProperty.call(providers, chosenName);
+  const prov = hasDeclaredProvider ? providers[chosenName] : null;
 
-  const configuredBaseUrl = (prov?.baseUrl || process.env.AGENT_BRIDGE_LLM_BASE_URL || "")
+  // P0-02: A declared named provider MUST NOT fall back to global `AGENT_BRIDGE_LLM_BASE_URL`,
+  // which would silently send that provider's dedicated `apiKeyEnv` to a foreign global endpoint!
+  // Only undeclared env-only providers may read `AGENT_BRIDGE_LLM_BASE_URL` (paired only with global creds).
+  const configuredBaseUrl = (
+    hasDeclaredProvider ? prov?.baseUrl || "" : process.env.AGENT_BRIDGE_LLM_BASE_URL || ""
+  )
     .trim()
     .replace(/\/+$/, "");
 
@@ -56,18 +63,23 @@ function resolveProviderConfig(providerName, baseUrlOverride) {
   const configuredOrigin = configuredBaseUrl ? parseOriginSafe(configuredBaseUrl) : null;
   const originMatchesConfigured = Boolean(configuredOrigin && targetOrigin === configuredOrigin);
 
-  const apiKeyEnv = prov?.apiKeyEnv || process.env.AGENT_BRIDGE_LLM_API_KEY_ENV || "";
-  const rawApiKey = apiKeyEnv
-    ? process.env[apiKeyEnv] || ""
-    : process.env.AGENT_BRIDGE_LLM_API_KEY || "";
+  const { apiKeyEnv, apiKey: rawApiKey } = resolveProviderApiKey(prov, {
+    allowGlobalFallback: shouldAllowGlobalLlmKeyFallback(chosenName),
+  });
 
   // Strictly bind credentials to the authorized Origin (never leak Bearer token to foreign base_url!)
   const apiKey = !customUrlUsed || originMatchesConfigured ? rawApiKey : "";
 
+  // P1-R05: Enforce unified URL userinfo & non-local plaintext HTTP Bearer policy across discovery AND execution!
+  const policyCheck = validateProviderHttpPolicy({ baseUrl: effectiveBaseUrl, apiKey });
+  if (!policyCheck.ok) {
+    throw new Error(`${policyCheck.errorCode}: ${policyCheck.message}`);
+  }
+
   return {
     providerName: chosenName,
-    baseUrl: effectiveBaseUrl,
-    origin: targetOrigin,
+    baseUrl: policyCheck.cleanBase,
+    origin: policyCheck.origin,
     customUrlUsed,
     originMatchesConfigured,
     apiKeyEnv,
@@ -115,20 +127,31 @@ async function readBoundedResponseText(resp, maxBytes) {
   return Buffer.concat(chunks, totalBytes).toString("utf8");
 }
 
-export function probeOpenAiCompatible() {
-  const cfg = loadBridgeConfig();
+export function probeOpenAiCompatible(adapterCfg = null) {
+  const cfg = loadBridgeConfig(adapterCfg?._configPath || null);
   const providers = cfg.providers || {};
   const configured = Object.entries(providers).map(([name, p]) => {
-    const baseUrl = p?.baseUrl || null;
-    const validUrl = Boolean(baseUrl && parseOriginSafe(baseUrl));
-    const credentialsReady = p?.apiKeyEnv ? Boolean(process.env[p.apiKeyEnv]) : true;
+    const rawUrl = p?.baseUrl || null;
+    const { apiKeyEnv, apiKey: rawApiKey, hasCredentials: credentialsReady } = resolveProviderApiKey(p, {
+      allowGlobalFallback: shouldAllowGlobalLlmKeyFallback(name),
+    });
+    const policy = rawUrl ? validateProviderHttpPolicy({ baseUrl: rawUrl, apiKey: rawApiKey }) : { ok: false, errorCode: "INVALID_PROVIDER_URL" };
+    const validUrl = Boolean(policy.ok);
+    const healthStatus = !validUrl
+      ? "invalid_config"
+      : !credentialsReady
+        ? "missing_credentials"
+        : "configured_unprobed";
     return {
       name,
       configured: validUrl,
       credentialsReady,
-      baseUrl,
+      healthStatus,
+      // P0-01: Expose sanitized origin only (never raw URL with userinfo/query tokens!)
+      origin: policy.ok ? policy.origin : null,
+      ...(!policy.ok && policy.errorCode ? { policyError: policy.errorCode } : {}),
       defaultModel: p?.defaultModel || null,
-      apiKeyEnv: p?.apiKeyEnv || null,
+      apiKeyEnv,
     };
   });
   return {
@@ -158,8 +181,17 @@ export async function runOpenAiCompatibleLlm(
     throw new Error("`prompt` is required and must be a non-empty string.");
   }
 
-  const resolved = resolveProviderConfig(provider, base_url);
-  const effectiveModel = model || resolved.defaultModel;
+  // P1-R06: Consume frozen provider/model from submit-time modelIdentity so edits to
+  // bridge.config.json defaultModel before worker dispatch never cause silent model drift.
+  const frozenRoute =
+    runtimeOpts?.frozenModelIdentity?.resolvedRoute?.target === "llm_run"
+      ? runtimeOpts.frozenModelIdentity.resolvedRoute
+      : null;
+  const effectiveProvider = frozenRoute?.provider ?? provider;
+  const resolved = resolveProviderConfig(effectiveProvider, base_url);
+  const effectiveModel = frozenRoute
+    ? frozenRoute.model
+    : model || resolved.defaultModel;
   if (!effectiveModel) {
     throw new Error(
       `No model specified and no defaultModel configured for provider "${resolved.providerName}".`
@@ -234,7 +266,7 @@ export async function runOpenAiCompatibleLlm(
           : resp.status === 429
             ? "RATE_LIMITED"
             : "PROVIDER_UNAVAILABLE";
-      errorDetail = `${errorCode} (HTTP ${resp.status}): ${rawText.slice(0, 800)}`;
+      errorDetail = `${errorCode} (HTTP ${resp.status}): ${redactSecrets(rawText.slice(0, 400))}`;
     } else {
       let data;
       try {

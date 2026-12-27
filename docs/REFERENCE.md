@@ -1,18 +1,19 @@
-# Agent Bridge MCP 技术参考手册（Reference, v1.12.1）
+# Agent Bridge MCP 技术参考手册（Reference, v1.13.0）
 
-> 本文档严格对应 `v1.12.1`（SQLite Schema v14）代码契约，提供工具清单、推荐调用路径、Adapter 能力矩阵、默认配置、错误码与 CLI 速查。
+> 本文档严格对应 `v1.13.0`（SQLite Schema v14，配置 Schema `1.13`）代码契约，提供工具清单、推荐调用路径、Adapter 能力矩阵、默认配置、错误码与 CLI 速查。
 
 ---
 
 ## 1. MCP 工具面总览
 
-全部内置 Adapter 启用时，Server 暴露 **26 个基础工具**（20 个核心协调工具 + 6 个内置 Adapter 工具）；当客户端在 `initialize` 握手阶段声明支持 MCP Apps 扩展（`capabilities.extensions["io.modelcontextprotocol/ui"]`）时，额外暴露 **17 个 UI 工具**（1 个模型可见 `bridge_monitor` + 16 个 `visibility: ["app"]` 内部工具，总计 43 个）与资源 `ui://agent-bridge/monitor.html`。
+全部内置 Adapter 启用时，Server 暴露 **27 个基础工具**（21 个核心协调工具 + 6 个内置 Adapter 工具）；当客户端在 `initialize` 握手阶段声明支持 MCP Apps 扩展（`capabilities.extensions["io.modelcontextprotocol/ui"]`）时，额外暴露 **17 个 UI 工具**（1 个模型可见 `bridge_monitor` + 16 个 `visibility: ["app"]` 内部工具，总计 44 个）与资源 `ui://agent-bridge/monitor.html`。
 
 ### 1.1 按意图推荐的调用路径
 
 | 使用意图 | 推荐工具 | 说明 |
 |---|---|---|
-| 探索可用执行器与策略上限 | `agent_list` / `bridge_status` | 只读，配置损坏时仍可用 |
+| 发现可用协作模型、第三方订阅与 `@preset` 别名 | `model_list` | 默认 `refresh=false` 零网络延迟；按当前调用者标注可用性与能力；`refresh=true` 走普通池异步刷新 |
+| 探索可用执行器与策略上限 | `agent_list` / `bridge_status` | 只读，配置损坏时仍可用；仅返回脱敏 Origin，不暴露原始 URL/凭据 |
 | 普通单任务委派（支持自动升后台） | `codex_run` / `codex_review` / `dsh_run` / `agy_run` / `claude_run` / `llm_run` | 默认前台等 `110s`，超期无缝转后台返回 `jobId`；支持 `request_key` 幂等 |
 | 明确并行、长任务、绑定看板 | `job_submit({ target: "codex_run", params: { ... } })` | 立即返回 `jobId` 不阻塞；支持 `idempotency_key`、`board_item_id`、`on_success/on_failure` |
 | 续聊超时或已完成的任务 | `job_resume({ job_id, prompt })` | 自动恢复原 Adapter、Worktree、`sandbox`、`model` 与谱系，超时自动阶梯加时 |
@@ -23,10 +24,10 @@
 | 多 Agent 共享看板接力 | `board_post` / `board_list` / `board_read` / `board_update` / `board_archive` | 支持 `expected_revision` 乐观锁与 `claim=true` / `release_claim` 原子认领 |
 | 人类可视化实时监看与受控交付（Antigravity） | `bridge_monitor` | 5-Tab Monitor v2（概览/协同板/成员/关系图/交付台 + 详情抽屉），内部使用 16 个 `app_*` 工具，零额外模型 Token 轮询 |
 
-### 1.2 保留核心工具名（`CORE_RESERVED_TOOL_NAMES`，37 个）
+### 1.2 保留核心工具名（`CORE_RESERVED_TOOL_NAMES`，38 个）
 
 以下名称受 `core/registry.mjs` 保护，外部插件不可注册同名工具：
-- 诊断：`bridge_status`、`agent_list`
+- 诊断与模型目录：`bridge_status`、`agent_list`、`model_list`
 - 作业：`job_submit`、`job_resume`、`job_wait`、`job_status`、`job_events`、`job_result`、`job_cancel`、`job_list`
 - 工作区：`worktree_list`、`worktree_inspect`、`worktree_integrate`、`worktree_apply`、`worktree_cleanup`
 - 看板：`board_post`、`board_list`、`board_read`、`board_update`、`board_archive`
@@ -36,7 +37,7 @@
 
 ### 1.3 组、等待与预算
 
-- `job_submit` 在顶层传 `group_id` 和 `budget`，六个内置执行工具直接传这两个参数。组标识由调用端指定，匹配 `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`，同一 SQLite 库内区分大小写、跨调用者共享。新任务省略时为 `null`。`job_resume`、`app_job_resume` 和已知 Adapter 会话的 `session_id` 续聊继承组，换组报错。显式组名和预算参与幂等指纹。
+- `job_submit` 在顶层传 `group_id`、`job_title` 和 `budget`，六个内置执行工具直接传这三个参数（`job_title` 为 Bridge 展示元数据，经脱敏与控制符清理，不与 `codex_review.title` 冲突）。DSH 配置目录解析优先级为 `AGENT_BRIDGE_DSH_HOME > adapters.dsh.home > DSH_HOME > 默认目录`（若此前仅靠 `DSH_HOME` 切换而 `bridge.config.json` 已写入 `adapters.dsh.home`，请按需更新配置或改用 `AGENT_BRIDGE_DSH_HOME`）。组标识由调用端指定，匹配 `^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`，同一 SQLite 库内区分大小写、跨调用者共享。新任务省略时为 `null`。`job_resume`、`app_job_resume` 和已知 Adapter 会话的 `session_id` 续聊继承组，换组报错。显式组名、预算与规范化原始请求参与请求指纹，客户端断连原样重试在默认模型变更后仍可稳定重放。
 - `job_list(group_id)` 精确过滤。`job_cancel` 的 `job_id` 与 `group_id` 二选一，按组返回 `results`、`summary`、`partialFailure`、`failures`。已结束成员单列，`cancel_failed` 计入失败并继续占用配额。批量取消和等待都冻结调用开始时的组成员，后续新任务不受影响。
 - `job_wait` 必选非空 `job_ids` 或非空组 `group_id` 之一。ID 去重保序，非法格式报错。`mode` 默认为 `all`，也可用 `any`。五种终态均计入 `finished`，其余计入 `pending`。不存在的合法 ID 列在 `missing`，导致条件不可能时立即返回 `conditionMet: false, waitExpired: false`。重复等待任一新终态可传上次 `pending` 中的 ID。
 - `wait_sec` 为 1–150 的整数，默认 90。等待超时返回 `ok: true, conditionMet: false, waitExpired: true`。超时、取消请求及断连都不会终止 Job。每进程 16 个同步槽位中预留 4 个供控制与查询使用，普通调用单独计数，最多 12 个。`bridge_monitor`、`job_cancel`、`job_status`、`bridge_status` 等控制与查询请求不占普通配额，全部请求合计最多 16 个。任一适用上限触发时返回 JSON-RPC `-32000`。
@@ -228,9 +229,8 @@ node bin/agent-bridge.mjs gc --dry-run [--keep <N>] [--min-age-hours <H>]
 # 重新打包 Monitor UI 单文件 HTML（仅修改 ui/ 时执行）
 npm run build:ui
 
-# 离线确定性回归与门禁测试（21 套后端测试 + 14 项 UI 单元测试，覆盖 I1-I12、G01-G20、v1.9 P0/P1、v1.10-v1.12 Monitor v2）
+# 离线确定性回归与门禁测试（23 套后端测试 + 21+ 项 UI 类型检查/行为单测/G36 字节一致性门禁）
 npm test
-npm --prefix ui run typecheck
 npm --prefix ui run test
 
 # 真实多端集成测试（需本机已登录 Codex / DSH / Antigravity）

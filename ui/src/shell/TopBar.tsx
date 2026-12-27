@@ -14,6 +14,7 @@ export interface TopBarProps {
   onSelectTab: (tab: MainTab) => void;
   onSelectScope: (scope: MonitorScope) => void;
   onOpenGroupDropdown: () => void;
+  onToggleResources: () => void;
   onRefresh: () => void;
   onCycleTheme: (next: ThemePreference) => void;
   onCycleFontScale: (next: FontScale) => void;
@@ -32,6 +33,7 @@ export function TopBar({
   onSelectTab,
   onSelectScope,
   onOpenGroupDropdown,
+  onToggleResources,
   onRefresh,
   onCycleTheme,
   onCycleFontScale,
@@ -44,10 +46,17 @@ export function TopBar({
   for (const g of state.groupsById.values()) groupMap.set(g.groupId, g);
   const groupList = [...groupMap.values()];
 
-  const activeJobCount = state.jobOrder.filter((id) => {
+  const loadedActiveCount = state.jobOrder.filter((id) => {
     const j = state.jobsById.get(id);
     return j && ACTIVE_STATUSES.has(j.status);
   }).length;
+  const scopeActiveCount =
+    state.scopeSummary.total > 0 || loadedActiveCount === 0
+      ? state.scopeSummary.activeCount
+      : loadedActiveCount;
+  const globalActiveCount = state.globalSummary.activeCount;
+  const maxConcurrent = state.globalSummary.maxConcurrent ?? 8;
+  const hasConfigError = Boolean(state.policy.corruptConfig || state.policy.invalidApplyApproval);
 
   const urgentOrHighAttention = attention.filter((a) => a.severity === "urgent" || a.severity === "high").length;
 
@@ -60,10 +69,29 @@ export function TopBar({
 
   const handleScopeChange = (e: Event) => {
     const val = (e.currentTarget as HTMLSelectElement).value;
-    if (val === "recent") onSelectScope({ kind: "recent", groupId: null });
-    else if (val === "ungrouped") onSelectScope({ kind: "ungrouped", groupId: null });
-    else if (val.startsWith("group:")) onSelectScope({ kind: "group", groupId: val.slice(6) });
+    const projectKey = navigation.scope.projectKey || null;
+    if (val === "recent") onSelectScope({ kind: "recent", groupId: null, projectKey });
+    else if (val === "ungrouped") onSelectScope({ kind: "ungrouped", groupId: null, projectKey });
+    else if (val.startsWith("group:")) onSelectScope({ kind: "group", groupId: val.slice(6), projectKey });
   };
+
+  const handleProjectChange = (e: Event) => {
+    const val = (e.currentTarget as HTMLSelectElement).value;
+    onSelectScope({
+      kind: navigation.scope.kind,
+      groupId: navigation.scope.groupId,
+      projectKey: val || null,
+    });
+  };
+
+  const res = state.resources;
+  const resourceChipLabel = res
+    ? `并发 ${res.concurrency.active}/${res.concurrency.max} · 当前服务 ${res.serverRssMB} MiB${
+        res.workers.reportedCount > 0 ? ` · Worker ${res.workers.totalRssMB} MiB` : ""
+      }`
+    : navigation.scope.kind === "recent"
+      ? `并发 ${globalActiveCount}/${maxConcurrent}`
+      : `范围活跃 ${scopeActiveCount} · 全局 ${globalActiveCount}/${maxConcurrent}`;
 
   const syncLabel =
     connection.syncStatus === "live"
@@ -137,8 +165,45 @@ export function TopBar({
             ))}
           </select>
         </label>
-        <span class="policy-chip" title={`当前合入审批策略：${state.policy.applyApproval}`}>
-          {state.policy.applyApproval === "require_human" ? "策略：需人工审批" : "策略：验证后可应用"}
+        {state.projects.length > 0 ? (
+          <label class="scope-select-wrap project-select-wrap">
+            <span class="sr-only">项目筛选</span>
+            <select
+              class="scope-select"
+              value={navigation.scope.projectKey || ""}
+              onChange={handleProjectChange}
+              aria-label="按项目筛选"
+            >
+              <option value="">全部项目 ({state.projects.length})</option>
+              {state.projects.map((p) => (
+                <option key={p.key} value={p.key} title={p.path}>
+                  项目：{p.label} ({p.activeJobs > 0 ? `${p.activeJobs} 活跃 / ` : ""}共 {p.totalJobs})
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
+        <button
+          type="button"
+          class={`policy-chip resource-chip-btn ${state.resourcesOpen ? "active" : ""}`}
+          onClick={onToggleResources}
+          title={`点击展开按需资源详情（当前服务 PID ${res?.serverPid ?? "-"}；范围活跃 ${scopeActiveCount} · 全局并发 ${globalActiveCount}/${maxConcurrent}）`}
+        >
+          {resourceChipLabel}
+        </button>
+        <span
+          class={`policy-chip ${hasConfigError ? "danger" : ""}`}
+          title={
+            state.policy.applyApproval === "require_human"
+              ? "当前策略：require_human（正式交付需本机 CLI 签发一次性审批令牌）"
+              : "当前策略：auto_after_verify（当前尚未启用 Bridge 自动验证门禁，正式交付前请自行核验改动）"
+          }
+        >
+          {hasConfigError
+            ? "配置异常：Fail-Closed"
+            : state.policy.applyApproval === "require_human"
+              ? "策略：需本机人工审批"
+              : "策略：免令牌（未经自动验证）"}
         </span>
       </div>
 
@@ -150,8 +215,8 @@ export function TopBar({
           if (t.id === "overview" && urgentOrHighAttention > 0) {
             badge = urgentOrHighAttention;
             badgeTone = "danger";
-          } else if (t.id === "members" && activeJobCount > 0) {
-            badge = activeJobCount;
+          } else if (t.id === "members" && scopeActiveCount > 0) {
+            badge = scopeActiveCount;
             badgeTone = "active";
           } else if (t.id === "delivery" && deliverySummary.reviewPending > 0) {
             badge = deliverySummary.reviewPending;

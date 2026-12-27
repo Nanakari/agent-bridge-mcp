@@ -1,4 +1,4 @@
-# Agent Bridge MCP（本地优先插件化多智能体协作运行时 v1.12.1）
+# Agent Bridge MCP（本地优先插件化多智能体协作运行时 v1.13.0）
 
 本地零运行时外部依赖 MCP Server（Node.js 24+ ESM + 原生内置 `node:sqlite` WAL），采用**去中心化决策、单机共享事务状态 + 插件化 Adapter 架构 + 统一后台 Worker 执行层 + Antigravity 原生 MCP App 监视面板**，统一协调异构 AI 编程智能体与模型端点。
 
@@ -14,7 +14,11 @@
 | [docs/ROADMAP.md](./docs/ROADMAP.md) | `v1.9`（`Reliable Parallel Collaboration`）P0/P1 演进规划（`job_wait`、预算硬护栏、多 Worktree 集成交付、基线提示、`Job Group`）与 `v2.0` 展望 |
 | [docs/REFERENCE.md](./docs/REFERENCE.md) | 技术参考手册：工具面与推荐路径、Adapter 四层能力矩阵、默认配置与环境变量、业务错误码速查与 CLI 命令 |
 
-## 核心架构（v1.12.1）
+## 核心架构（v1.13.0）
+
+- **v1.13 统一模型发现、静态 `@preset` 别名与冻结模型身份（`core/models.mjs`、`core/schema.mjs`、`adapters/dsh.mjs`、`skills/`）**：
+  - 新增 `model_list` 只读目录工具（默认 `refresh=false` 零网络延迟读取本地配置、缓存与 SQLite 最近成功历史；`refresh=true` 异步非阻塞探测已配置 OpenAI-compatible `/models` 与 `agy models`，不占控制面槽位、带 LRU 缓存、single-flight 并发合并与响应放大上限）；
+  - DSH 升级为零依赖缩进栈解析器，完整发现导入的第三方订阅 Provider → Models（含上下文窗口、模态、思维链档位，脱敏剔除原始 URL/凭据），并在提交时冻结模型身份与双指纹幂等；支持静态白名单 `presets` / `favorites`（严格按目标 Schema 二次校验）、脱敏 `job_title`（不与 `codex_review.title` 冲突），以及 `/bmodels`、`/dsh`、`/xreview` 三个薄 Skill 快捷入口。
 
 - **统一执行层与 Wait-then-Promote（`lib/jobs.mjs`、`lib/job_worker.mjs`、`server.mjs`）**：
   - 内置 Adapter 调用（无论直接调用 `codex_run`/`dsh_run`/`agy_run`/`claude_run`/`llm_run` 还是显式 `job_submit`）均在独立 detached Worker 中运行，同步与异步统一纳管（外部插件可按需声明 `supportsAsyncJob=false` 走同步直连路径）；
@@ -66,9 +70,8 @@ node bin/agent-bridge.mjs adapters verify
 # 安全清理旧终态任务产物（永久跳过活动任务，支持 --dry-run / --keep / --min-age-hours）
 node bin/agent-bridge.mjs gc --dry-run
 
-# 离线确定性测试（22 个后端测试套件 + 20 项前端单测/字节一致性门禁：I1-I12 + G01-G36 全覆盖）
+# 离线确定性测试（23 个后端测试套件 + 21+ 项前端类型检查/行为单测/G36 字节一致性门禁）
 npm test
-npm --prefix ui run typecheck
 npm --prefix ui run test
 
 # 真实三端端到端回归测试（需已登录 Codex / DSH / Antigravity）

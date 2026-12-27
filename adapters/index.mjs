@@ -38,8 +38,11 @@ export function normalizePluginManifest(rawEntry) {
   if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
     throw new Error("Plugin manifest must be a file path string or manifest object.");
   }
-  if (!rawEntry.entry || typeof rawEntry.entry !== "string") {
+  if (!rawEntry.entry || typeof rawEntry.entry !== "string" || !rawEntry.entry.trim()) {
     throw new Error(`Plugin manifest (${rawEntry.id || "unknown"}) is missing string \`entry\`.`);
+  }
+  if (rawEntry.enabled !== undefined && typeof rawEntry.enabled !== "boolean") {
+    throw new Error(`Plugin manifest (${rawEntry.id || "unknown"}) \`enabled\` must be a boolean.`);
   }
   return {
     id: typeof rawEntry.id === "string" ? rawEntry.id : null,
@@ -108,7 +111,10 @@ export async function createDefaultRegistry({ loadExternalPlugins = true, config
         if (loaded.skipped) continue;
         const pluginCfg = cfg.adapters?.[loaded.adapter.id];
         const enabled = pluginCfg?.enabled !== false;
-        registry.register(loaded.adapter, { enabled });
+        registry.register(loaded.adapter, {
+          enabled,
+          pluginEntry: path.resolve(loaded.manifest.entry),
+        });
       } catch (err) {
         registry.recordLoadError(label, err);
         process.stderr.write(

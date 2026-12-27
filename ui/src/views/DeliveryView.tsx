@@ -401,7 +401,9 @@ export function DeliveryView({
         <div class="section-head">
           <h2>Worktree 交付台</h2>
           <span class={`mini-tag ${policy.applyApproval === "require_human" ? "warn" : ""}`}>
-            {policy.applyApproval === "require_human" ? "策略：需本机 CLI 人工审批" : "策略：验证后可应用"}
+            {policy.applyApproval === "require_human"
+              ? "策略：需本机 CLI 人工审批"
+              : "策略：免令牌（尚未经 Bridge 自动验证）"}
           </span>
         </div>
 
@@ -519,7 +521,9 @@ export function DeliveryView({
                     <strong class="mono truncate">{item.branch}</strong>
                     <span class="mini-tag">{item.kind === "integration" ? "集成区" : "任务区"}</span>
                     <span class={`status-pill dst-${item.status}`}>{deliveryLabel(item.status)}</span>
-                    <span class="mini-tag muted-tag">验证未知</span>
+                    <span class="mini-tag warn" title="Agent 执行成功不代表 Bridge 已自动运行测试">
+                      未经 Bridge 自动验证
+                    </span>
                   </div>
                   <div class="member-inst-meta">
                     {item.groupId ? <span class="mono">组：{item.groupId}</span> : <span>未分组</span>}
@@ -670,7 +674,7 @@ export function DeliveryView({
                     <span class="mono muted">快照 {pf.reviewId?.slice(0, 14)}</span>
                   </div>
                   <div class="banner warn">
-                    验证状态：未知（尚未收到可信自动测试证明）。正式应用前请确认您已完成必要验证。
+                    <strong>未经 Bridge 自动验证：</strong>Agent 执行完成不代表已运行测试或通过校验；正式应用前请确认您已完成必要人工验证。
                   </div>
 
                   {!snapshotBound ? (

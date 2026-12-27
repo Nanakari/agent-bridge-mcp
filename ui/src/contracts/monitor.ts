@@ -297,7 +297,7 @@ export interface ExecutionProfile {
   requestedModel: string | null;
   resolvedModel: string | null;
   observedModel: string | null;
-  observedModelSource?: "meta" | "progress" | "none";
+  observedModelSource?: "observed_runtime" | "meta" | "progress" | "none";
   displayModel: string | null;
   provider: string | null;
   preset: string | null;

@@ -10221,6 +10221,7 @@ async function testV115Step2WorkbenchInterveneAndTeamwork(tmpRoot) {
 }
 
 async function testV115Step3CliWatchAndWebSidecar(tmpRoot) {
+  const { buildOverviewSnapshot, getMonitorJobDetail, deriveExecutionProfile } = await import("./lib/monitor/queries.mjs");
   const PROJECT_ROOT = __dirname;
   const httpMod = await import("node:http");
   const { getDb, closeAllDbs } = await import("./lib/db.mjs");
@@ -10330,6 +10331,38 @@ async function testV115Step3CliWatchAndWebSidecar(tmpRoot) {
     const cliWatchSnap = JSON.parse(cliWatch.stdout.trim());
     assert.equal(cliWatchSnap.activeJobs.length, 1);
     assert.equal(cliWatchSnap.activeJobs[0].jobId, jobA);
+
+    // A DSH worker can report a different model from the frozen submit-time route.
+    const submitted = {
+      requestedModel: "model-a",
+      resolvedRoute: { target: "dsh_run", provider: "mock", model: "model-a" },
+      observedModel: null,
+    };
+    const runtime = { ...submitted, observedModel: "model-b", modelSource: "observed_runtime" };
+    const paramsSummary = { cwd: projA, model: "model-a", modelIdentity: submitted };
+    const meta = { model: "model-b", modelIdentity: runtime };
+    db.prepare("UPDATE jobs SET target='dsh_run', status='succeeded', finished_at=?, params_summary_json=?, meta_json=? WHERE job_id=?")
+      .run(nowIso, JSON.stringify(paramsSummary), JSON.stringify(meta), jobA);
+    const overview = buildOverviewSnapshot({ project_key: keyA }, { registry: reg });
+    const detail = await getMonitorJobDetail({ job_id: jobA, part: "summary" }, { registry: reg, observeOnly: true });
+    for (const profile of [overview.jobs[0].executionProfile, detail.job.executionProfile]) {
+      assert.equal(profile.requestedModel, "model-a");
+      assert.equal(profile.resolvedModel, "model-a");
+      assert.equal(profile.observedModel, "model-b");
+      assert.equal(profile.observedModelSource, "observed_runtime");
+      assert.equal(profile.displayModel, "model-b");
+    }
+    const frame = formatJobsWatchFrame(captureJobsWatchSnapshot({ project: projA, registry: reg }));
+    assert.match(frame, /model-b.*model-b/);
+    assert.doesNotMatch(frame, /model-a/);
+    const noRequest = deriveExecutionProfile({
+      target: "dsh_run", paramsSummary: { modelIdentity: { ...submitted, requestedModel: null } }, meta,
+    });
+    assert.equal(noRequest.requestedModel, null);
+    assert.equal(noRequest.observedModel, "model-b");
+    assert.equal(deriveExecutionProfile({ target: "dsh_run", meta }).observedModel, "model-b");
+    assert.equal(deriveExecutionProfile({ target: "dsh_run", paramsSummary, meta: { model: "model-a" } }).observedModel, null);
+    assert.equal(deriveExecutionProfile({ target: "dsh_run", meta: { model: "legacy" } }).observedModel, "legacy");
 
     // 2. V15-12: Standalone Local Web Monitor Sidecar (Observe-Only Edition) pinned to projA
     sidecar = await startWebMonitorSidecar({ port: 0, project: projA, registry: reg });

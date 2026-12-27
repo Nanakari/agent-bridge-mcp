@@ -94,8 +94,9 @@ function parseCodexStderrMeta(stderrHead, stderrTail) {
   const meta = {};
   const head = stderrHead || "";
   const tail = stderrTail || "";
-  const mModel = head.match(/^model:\s*(.+)$/m) || tail.match(/^model:\s*(.+)$/m);
-  if (mModel) meta.model = mModel[1].trim();
+  const mModel = head.match(/^model:[ \t]*([^\r\n]+)$/m) || tail.match(/^model:[ \t]*([^\r\n]+)$/m);
+  meta.observedModel = mModel?.[1].trim() || null;
+  if (meta.observedModel) meta.model = meta.observedModel;
   const mSession = head.match(/^session id:\s*(.+)$/m) || tail.match(/^session id:\s*(.+)$/m);
   if (mSession) meta.sessionId = mSession[1].trim();
   const mTokens =
@@ -591,6 +592,7 @@ export async function runCodexReview(
       effectiveSandbox: "read-only",
       resumable: false,
       model: execRes.model,
+      observedModel: execRes.observedModel,
       sessionId: execRes.sessionId,
       tokensUsed: execRes.tokensUsed,
       truncated: execRes.truncated,

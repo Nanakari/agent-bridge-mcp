@@ -245,6 +245,7 @@ export async function runOpenAiCompatibleLlm(
   let fullText = "";
   let structuredOutput = null;
   let finishReason = null;
+  let observedModel = null;
   let errorCode = null;
   let usage = null;
   let errorDetail = "";
@@ -285,6 +286,7 @@ export async function runOpenAiCompatibleLlm(
           errorDetail = "INVALID_PROVIDER_RESPONSE: Missing valid choices[0].message.content.";
         } else {
           fullText = content.trim();
+          observedModel = typeof data.model === "string" ? data.model.trim() || null : null;
           if (data.usage && typeof data.usage === "object") {
             usage = {
               inputTokens: data.usage.prompt_tokens ?? null,
@@ -350,6 +352,7 @@ export async function runOpenAiCompatibleLlm(
     durationMs,
     provider: resolved.providerName,
     model: effectiveModel,
+    observedModel,
     effectiveSandbox: "read-only",
     usage,
     promptChars: prompt.length,
@@ -373,6 +376,7 @@ export async function runOpenAiCompatibleLlm(
     durationMs,
     provider: resolved.providerName,
     model: effectiveModel,
+    observedModel,
     effectiveSandbox: "read-only",
     isolation: {
       policyVersion: "1.6",

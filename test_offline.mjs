@@ -11796,6 +11796,30 @@ async function testV115Round2AstraBehaviorGates(tmpRoot) {
         assert.equal((await dispatch(request)).jobId, result.jobId);
       }
       assert.deepEqual(received, Array(4).fill(["/mock/chat/completions", "mock-model"]));
+      const mockCli = path.join(r2Dir, "identity-codex.mjs");
+      fs.writeFileSync(mockCli, `
+        const args = process.argv.slice(2);
+        const model = args[args.indexOf("-m") + 1];
+        console.error(model === "silent" ? "model:  \\nsession id: fixture" : "model: runtime-v2");
+        console.log(JSON.stringify({ type: "turn.completed" }));
+      `);
+      const previousCli = process.env.AGENT_BRIDGE_CODEX_JS;
+      process.env.AGENT_BRIDGE_CODEX_JS = mockCli;
+      try {
+        for (const model of ["wanted", "silent"]) {
+          const sub = await executeQuickDispatch({ spec: "codex:deep", prompt: "identity", cwd: realRepoA, model }, opts);
+          const { jobView } = await waitForJob(sub.jobId, { waitMs: 20000 });
+          assert.equal(jobView.status, "succeeded", jobView.error);
+          const profile = deriveExecutionProfile(jobView);
+          assert.equal(profile.requestedModel, model);
+          assert.equal(profile.resolvedModel, model);
+          assert.equal(profile.observedModel, model === "silent" ? null : "runtime-v2");
+          assert.equal(profile.displayModel, model === "silent" ? "silent" : "runtime-v2");
+        }
+      } finally {
+        if (previousCli === undefined) delete process.env.AGENT_BRIDGE_CODEX_JS;
+        else process.env.AGENT_BRIDGE_CODEX_JS = previousCli;
+      }
       const pinned = await previewQuickDispatch({ ...args, provider: "ollama", model: "pinned" }, opts);
       assert.equal(pinned.preview.provider, "ollama");
       assert.equal(pinned.preview.model, "pinned");

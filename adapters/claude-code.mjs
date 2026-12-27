@@ -143,6 +143,7 @@ async function runClaudeCodeImpl(
   const parsed = {
     sessionId: session_id ? String(session_id) : null,
     model: model ? String(model) : null,
+    observedModel: null,
     sawResult: false,
     isError: false,
     subtype: null,
@@ -173,7 +174,10 @@ async function runClaudeCodeImpl(
         }
       }
       if (evt.type === "system" && evt.subtype === "init") {
-        if (evt.model) parsed.model = String(evt.model);
+        if (typeof evt.model === "string" && evt.model.trim()) {
+          parsed.observedModel = evt.model.trim();
+          parsed.model = parsed.observedModel;
+        }
       } else if (evt.type === "assistant" && Array.isArray(evt.message?.content)) {
         for (const block of evt.message.content) {
           if (block?.type === "text" && typeof block.text === "string") {
@@ -310,6 +314,7 @@ async function runClaudeCodeImpl(
       effectiveSandbox,
       isolation,
       model: parsed.model,
+      observedModel: parsed.observedModel,
       sessionId: parsed.sessionId,
       usage: parsed.usage,
       totalCostUsd: parsed.totalCostUsd,
@@ -341,6 +346,7 @@ async function runClaudeCodeImpl(
       effectiveSandbox,
       isolation,
       model: parsed.model,
+      observedModel: parsed.observedModel,
       sessionId: parsed.sessionId,
       usage: parsed.usage,
       ...(parsed.totalCostUsd !== null ? { totalCostUsd: parsed.totalCostUsd } : {}),

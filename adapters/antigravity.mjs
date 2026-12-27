@@ -230,6 +230,7 @@ async function runAgyHeadlessImpl(
   const parsed = {
     sessionId: session_id ? String(session_id) : null,
     model: model ? String(model) : null,
+    observedModel: null,
     permissionMode: null,
     sawResult: false,
     status: null,
@@ -268,7 +269,10 @@ async function runAgyHeadlessImpl(
         }
       }
       if (evt.event === "init" && evt.init) {
-        if (evt.init.model) parsed.model = String(evt.init.model);
+        if (typeof evt.init.model === "string" && evt.init.model.trim()) {
+          parsed.observedModel = evt.init.model.trim();
+          parsed.model = parsed.observedModel;
+        }
         if (evt.init.permission_mode) {
           parsed.permissionMode = String(evt.init.permission_mode);
         }
@@ -461,6 +465,7 @@ async function runAgyHeadlessImpl(
       effectiveSandbox,
       isolation,
       model: parsed.model,
+      observedModel: parsed.observedModel,
       effort: effort || null,
       sessionId: parsed.sessionId,
       status: parsed.status,
@@ -497,6 +502,7 @@ async function runAgyHeadlessImpl(
       effectiveSandbox,
       isolation,
       model: parsed.model,
+      observedModel: parsed.observedModel,
       sessionId: parsed.sessionId,
       status: parsed.status,
       numTurns: parsed.numTurns,

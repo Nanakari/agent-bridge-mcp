@@ -9554,6 +9554,18 @@ async function testV114AuditHardeningGates(tmpRoot) {
     assert.equal(recSnap.counts.resumableJobs, 0, "P1-A13: Failed ancestor with active descendant MUST NOT be recommended for resume even at limit=1");
     assert.equal(recSnap.counts.blockedItems, 1, "P1-A13: Old blocked item MUST NOT be buried by newer notes");
     assert.equal(recSnap.counts.pendingReviews, 1, "P1-A13: Old pending review MUST NOT be buried by newer notes");
+    const recoveryOverview = buildOverviewSnapshot({ project_key: recProj, limit: 30 });
+    assert.equal(recoveryOverview.actionQueue.find((a) => a.jobId === rFailOld)?.action, "open_job");
+    const insertFailure = db.prepare(`INSERT INTO jobs
+      (job_id, root_job_id, target, status, caller, depth, meta_json, created_at, updated_at, workspace_key, repo_root_key)
+      VALUES (?, ?, 'codex_run', 'interrupted', 'antigravity', 0, '{"sessionId":"test","resumable":true}', ?, ?, ?, ?)`);
+    for (let i = 0; i < 10; i++) {
+      const id = "job-20261227-rec0000001" + String(i).padStart(2, "0");
+      insertFailure.run(id, id, tNew, tNew, recProj, recProj);
+    }
+    const moreRecovery = buildOverviewSnapshot({ project_key: recProj, limit: 30 });
+    assert.equal(moreRecovery.recovery.resumableJobs.length, 8);
+    assert.equal(moreRecovery.actionQueue.filter((a) => a.action === "resume_job").length, 10);
 
     // P1-R03: Recovery SQL COUNT(*), LIMIT, and JS session eligibility MUST match 100%!
     const eligProj = normalizeWorkspaceKey("D:/elig_proj");

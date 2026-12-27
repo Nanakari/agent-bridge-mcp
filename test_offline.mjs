@@ -9566,6 +9566,21 @@ async function testV114AuditHardeningGates(tmpRoot) {
     const moreRecovery = buildOverviewSnapshot({ project_key: recProj, limit: 30 });
     assert.equal(moreRecovery.recovery.resumableJobs.length, 8);
     assert.equal(moreRecovery.actionQueue.filter((a) => a.action === "resume_job").length, 10);
+    const groupBlocked = "job-20261227-rec000000100";
+    const resumeBlocked = "job-20261227-rec000000101";
+    db.prepare("UPDATE jobs SET group_id = 'grp-recovery-cap' WHERE job_id = ?").run(groupBlocked);
+    db.prepare(`INSERT INTO job_groups (group_id, created_at, creator, budget_json)
+      VALUES ('grp-recovery-cap', ?, 'antigravity', '{"maxGroupJobs":1}')`).run(tNew);
+    db.prepare("UPDATE jobs SET resume_limit = 0 WHERE job_id = ?").run(resumeBlocked);
+    const budgetOverview = buildOverviewSnapshot({ project_key: recProj, limit: 30 });
+    assert.equal(budgetOverview.recovery.counts.resumableJobs, 8);
+    assert.equal(budgetOverview.recovery.resumableJobs.length, 8);
+    assert.equal(budgetOverview.actionQueue.filter((a) => a.action === "resume_job").length, 8);
+    for (const [id, reason] of [[groupBlocked, /任务数上限/], [resumeBlocked, /续聊次数上限/]]) {
+      const item = budgetOverview.actionQueue.find((a) => a.jobId === id);
+      assert.equal(item.action, "open_job");
+      assert.match(item.detail, reason);
+    }
 
     // P1-R03: Recovery SQL COUNT(*), LIMIT, and JS session eligibility MUST match 100%!
     const eligProj = normalizeWorkspaceKey("D:/elig_proj");

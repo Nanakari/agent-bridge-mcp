@@ -10929,22 +10929,27 @@ async function testV115AstraAuditHardeningGates(tmpRoot) {
     const badCt = await rpcA("overview", {}, { "Content-Type": "application/json-evil" });
     assert.equal(badCt.status, 415);
     const bigBody = JSON.stringify({ operation: "overview", input: { pad: "x".repeat(70 * 1024) } });
-    const bigRes = await rawHttpReq({
-      port: sidecarA.port,
-      method: "POST",
-      reqPath: "/api/rpc",
-      headers: {
-        Host: hostA,
-        Cookie: cookieA,
-        Origin: originA,
-        "Sec-Fetch-Site": "same-origin",
-        "Content-Type": "application/json",
-        "X-Agent-Bridge-Client": "monitor-web",
-        "X-Agent-Bridge-Token": sidecarA.rpcToken,
-      },
-      body: bigBody,
-    });
-    assert.equal(bigRes.status, 413, "R40: Oversized >64KiB RPC body MUST cleanly return HTTP 413");
+    // Repeated connections expose a race between flushing the 413 and closing the socket.
+    for (let i = 0; i < 8; i++) {
+      const bigRes = await rawHttpReq({
+        port: sidecarA.port,
+        method: "POST",
+        reqPath: "/api/rpc",
+        headers: {
+          Host: hostA,
+          Cookie: cookieA,
+          Origin: originA,
+          "Sec-Fetch-Site": "same-origin",
+          "Content-Type": "application/json",
+          "X-Agent-Bridge-Client": "monitor-web",
+          "X-Agent-Bridge-Token": sidecarA.rpcToken,
+        },
+        body: bigBody,
+      });
+      assert.equal(bigRes.status, 413, "R40: Oversized >64KiB RPC body MUST cleanly return HTTP 413");
+      assert.equal(JSON.parse(bigRes.text).error.code, "PAYLOAD_TOO_LARGE");
+    }
+    assert.equal((await rpcA("overview", { mode: "overview" })).status, 200);
   } finally {
     if (sidecarA) await sidecarA.close();
     if (sidecar2) await sidecar2.close();

@@ -234,12 +234,16 @@ export function QuickDispatchModal({
 
   if (!open) return null;
 
-  const handleSelectPreset = (p: ModelPresetEntry) => {
-    if (observeOnly) return;
-    setSpec(p.alias);
+  const selectShortcut = (value: string) => {
+    setSpec(value);
     setExplicitTarget("");
     setExplicitModel("");
     setExplicitProvider("");
+  };
+
+  const handleSelectPreset = (p: ModelPresetEntry) => {
+    if (observeOnly) return;
+    selectShortcut(p.alias);
     setIntensity("");
     setAllowDefaultFallback(false);
     setTab("dispatch");
@@ -467,10 +471,7 @@ export function QuickDispatchModal({
                     type="button"
                     class={`btn sm ${spec === r.id && !explicitModel ? "btn-primary" : ""}`}
                     onClick={() => {
-                      setSpec(r.id);
-                      setExplicitTarget("");
-                      setExplicitModel("");
-                      setExplicitProvider("");
+                      selectShortcut(r.id);
                       setAllowDefaultFallback(false);
                       if (r.target === "llm_run") setWriteMode(false);
                     }}
@@ -485,11 +486,7 @@ export function QuickDispatchModal({
                   <input
                     class="text-input"
                     value={spec}
-                    onInput={(e) => {
-                      setSpec((e.currentTarget as HTMLInputElement).value);
-                      setExplicitTarget("");
-                      setExplicitModel("");
-                    }}
+                    onInput={(e) => selectShortcut(e.currentTarget.value)}
                     placeholder="如 @codex-deep、codex:deep、dsh、agy"
                   />
                 </label>
@@ -618,6 +615,9 @@ export function QuickDispatchModal({
                 <>
                   <div class="preview-grid">
                     <span>目标：<b class="mono">{preview.preview.target}</b></span>
+                    {preview.preview.provider && (
+                      <span>供应商：<b class="mono">{preview.preview.provider}</b></span>
+                    )}
                     <span>模型：<b class="mono">{preview.preview.model}</b></span>
                     <span>
                       强度：<b>

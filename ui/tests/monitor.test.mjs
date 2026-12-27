@@ -2042,6 +2042,11 @@ test("v1.15 Round 2 Behavior Gates (R2-G25..R2-G28): modal session isolation, ob
   assert.match(modalSrc, /group_id: groupId\.trim\(\)/);
   assert.match(modalSrc, /groupId, jobTitle, allowDefaultFallback, scopeEpoch, previewRevision/);
   assert.match(modalSrc, /mode: "dispatch_preview", \.\.\.draft/);
+  assert.match(modalSrc, /const selectShortcut = [^}]*setExplicitTarget\(""\)[^}]*setExplicitModel\(""\)[^}]*setExplicitProvider\(""\)/);
+  assert.match(modalSrc, /onInput=\{\(e\) => selectShortcut\(e.currentTarget.value\)\}/);
+  assert.match(modalSrc, /selectShortcut\(p.alias\)/);
+  assert.match(modalSrc, /selectShortcut\(r.id\)/);
+  assert.match(modalSrc, /供应商：<b class="mono">\{preview.preview.provider\}/);
   assert.match(modalSrc, /request\("quickDispatch", \{\s+\.\.\.draft/);
   assert.match(modalSrc, /setPreviewRevision\(\(revision\) => revision \+ 1\)/);
   assert.ok(modalSrc.includes("modalSessionRef.current === submitSession"), "R2-G25: Late submit response MUST NOT clear/close a newer modal session");

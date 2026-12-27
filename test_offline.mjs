@@ -11690,6 +11690,106 @@ async function testV115Round2AstraBehaviorGates(tmpRoot) {
       windowsHide: true,
     });
     assert.notEqual(badAdp.status, 0, "CLI `adapters bogus` MUST exit non-zero");
+
+    // Use a loopback provider for every route, including the fallback, and check the actual worker requests.
+    const received = [];
+    const mock = http.createServer(async (req, res) => {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const { model } = JSON.parse(body);
+      received.push([req.url, model]);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ model, choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] }));
+    });
+    await new Promise((resolve) => mock.listen(0, "127.0.0.1", resolve));
+    const previousProvider = process.env.AGENT_BRIDGE_LLM_PROVIDER;
+    const previousModel = process.env.AGENT_BRIDGE_LLM_MODEL;
+    try {
+      const base = `http://127.0.0.1:${mock.address().port}`;
+      rawCfgObj.providers = {
+        ollama: { baseUrl: base + "/ollama", defaultModel: "fallback-model" },
+        mock: { baseUrl: base + "/mock", defaultModel: "mock-model" },
+        envOnly: { baseUrl: base + "/env" },
+      };
+      fs.writeFileSync(cfgPath, JSON.stringify(rawCfgObj));
+      const { waitForJob } = await import("./lib/jobs.mjs");
+      const opts = { registry: reg };
+      const args = { spec: "llm", prompt: "route test", job_title: "route test", group_id: "grp-shared" };
+      delete process.env.AGENT_BRIDGE_LLM_PROVIDER;
+      process.env.AGENT_BRIDGE_LLM_MODEL = "env-model";
+      const old = await previewQuickDispatch(args, opts);
+      process.env.AGENT_BRIDGE_LLM_PROVIDER = "mock";
+      const preview = await previewQuickDispatch(args, opts);
+      assert.notEqual(preview.planDigest, old.planDigest, "Changing the default provider must invalidate the preview");
+      assert.equal(preview.preview.provider, "mock");
+      assert.equal(preview.preview.model, "mock-model");
+      const confirmed = { ...args, expected_raw_hash: preview.configRawHash, expected_plan_digest: preview.planDigest };
+      const source = { job_id: jobA2Retry };
+      const activeId = "job-20261227-b20000000099";
+      const started = new Date().toISOString();
+      const routeDb = getDb();
+      routeDb.prepare(`INSERT INTO jobs (job_id, target, caller, depth, status, group_id, created_at, updated_at)
+        VALUES (?, 'codex_run', 'antigravity', 0, 'running', 'grp-shared', ?, ?)`).run(activeId, started, started);
+      await assert.rejects(() => executeJobIntervention({
+        ...confirmed, action: "redirect", job_id: activeId, fallback_relaunch: true, expected_plan_digest: old.planDigest,
+      }, opts), (err) => err.errorCode === "DISPATCH_PLAN_CHANGED");
+      assert.equal(routeDb.prepare("SELECT status FROM jobs WHERE job_id = ?").get(activeId).status, "running");
+      for (const action of ["quick", "retry", "redirect", "handoff"]) {
+        const request = { ...confirmed, request_key: "route-" + action };
+        const dispatch = (input) => action === "quick"
+          ? executeQuickDispatch(input, opts)
+          : executeJobIntervention({ ...input, ...source, action, fallback_relaunch: action === "redirect",
+              dispatch_followup: action === "handoff", to: "reviewer", goal: "route check" }, opts);
+        await assert.rejects(() => dispatch({ ...request, expected_plan_digest: old.planDigest }),
+          (err) => err.errorCode === "DISPATCH_PLAN_CHANGED");
+        const result = await dispatch(request);
+        const { jobView } = await waitForJob(result.jobId, { waitMs: 20000 });
+        assert.equal(jobView.status, "succeeded", jobView.error);
+        assert.deepEqual(jobView.paramsSummary.modelIdentity.resolvedRoute,
+          { target: "llm_run", provider: "mock", model: "mock-model" });
+        assert.equal((await dispatch(request)).jobId, result.jobId);
+      }
+      assert.deepEqual(received, Array(4).fill(["/mock/chat/completions", "mock-model"]));
+      const pinned = await previewQuickDispatch({ ...args, provider: "ollama", model: "pinned" }, opts);
+      assert.equal(pinned.preview.provider, "ollama");
+      assert.equal(pinned.preview.model, "pinned");
+      const explicit = await executeJobIntervention({
+        ...args, ...source, action: "retry", provider: "ollama", model: "pinned", expected_plan_digest: pinned.planDigest,
+      }, opts);
+      assert.equal((await waitForJob(explicit.jobId, { waitMs: 20000 })).jobView.status, "succeeded");
+      assert.deepEqual(received.at(-1), ["/ollama/chat/completions", "pinned"]);
+      process.env.AGENT_BRIDGE_LLM_PROVIDER = "envOnly";
+      const envPreview = await previewQuickDispatch(args, opts);
+      assert.equal(envPreview.preview.model, "env-model");
+      const cli = spawnSync(process.execPath, [path.join(PROJECT_ROOT, "bin", "agent-bridge.mjs"),
+        "ask", "llm", "route test", "--dry-run", "--json"], { encoding: "utf8", windowsHide: true });
+      assert.equal(cli.status, 0, cli.stderr);
+      assert.equal(JSON.parse(cli.stdout).preview.model, "env-model");
+      process.env.AGENT_BRIDGE_LLM_MODEL = "changed";
+      await assert.rejects(() => executeQuickDispatch({ ...args, expected_plan_digest: envPreview.planDigest }, opts),
+        (err) => err.errorCode === "DISPATCH_PLAN_CHANGED");
+      const dshHome = path.join(r2Dir, "dsh");
+      const desktop = path.join(dshHome, "profiles", "desktop");
+      fs.mkdirSync(desktop, { recursive: true });
+      rawCfgObj.adapters.dsh = { enabled: true, home: dshHome };
+      fs.writeFileSync(cfgPath, JSON.stringify(rawCfgObj));
+      const patchFile = path.join(desktop, "cordis.patch.yml");
+      const setDefault = (model) => fs.writeFileSync(patchFile,
+        `- id: agent-default-model\n  config:\n    provider: local\n    model: ${model}\n`);
+      setDefault("a");
+      const dshArgs = { spec: "dsh", prompt: "route test", cwd: realRepoA };
+      const dshPreview = await previewQuickDispatch(dshArgs, opts);
+      assert.equal(dshPreview.preview.model, "a");
+      setDefault("b");
+      await assert.rejects(() => executeQuickDispatch({ ...dshArgs, expected_plan_digest: dshPreview.planDigest }, opts),
+        (err) => err.errorCode === "DISPATCH_PLAN_CHANGED");
+    } finally {
+      if (previousProvider === undefined) delete process.env.AGENT_BRIDGE_LLM_PROVIDER;
+      else process.env.AGENT_BRIDGE_LLM_PROVIDER = previousProvider;
+      if (previousModel === undefined) delete process.env.AGENT_BRIDGE_LLM_MODEL;
+      else process.env.AGENT_BRIDGE_LLM_MODEL = previousModel;
+      await new Promise((resolve) => mock.close(resolve));
+    }
   } finally {
     if (sidecarA) await sidecarA.close();
     if (sidecarEmpty) await sidecarEmpty.close();

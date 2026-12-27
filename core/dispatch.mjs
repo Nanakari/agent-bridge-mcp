@@ -21,7 +21,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { loadBridgeConfig } from "./config.mjs";
-import { getReasoningControlForTarget } from "./models.mjs";
+import { getReasoningControlForTarget, resolveLlmRoute } from "./models.mjs";
+import { resolveDshModelSelection } from "../adapters/dsh.mjs";
 import {
   assertPathWithinAllowedRoots,
   enforceSandboxPolicy,
@@ -999,11 +1000,22 @@ function resolveDispatchPlanCore(options = {}) {
     typeof params.sandbox === "string" ? params.sandbox : "read-only";
   const effectiveWorktree = Boolean(params.worktree);
 
+  let route = params;
+  if (resolvedTarget === "llm_run") {
+    route = resolveLlmRoute(params, cfg);
+  } else if (resolvedTarget === "dsh_run") {
+    try {
+      const selection = resolveDshModelSelection(params, cfg.adapters?.dsh);
+      route = { provider: selection.resolvedProvider, model: selection.resolvedModel };
+    } catch (err) {
+      return { ok: false, errorCode: err.errorCode || "INVALID_ARGUMENTS", reason: err.message };
+    }
+  }
   const preview = {
     target: resolvedTarget,
     preset: presetUsed?.alias || null,
-    provider: params.provider || null,
-    model: params.model || "(runner default)",
+    provider: route.provider || null,
+    model: route.model || "(runner default)",
     access,
     sandbox: effectiveSandbox,
     worktree: effectiveWorktree,
@@ -1027,6 +1039,9 @@ function resolveDispatchPlanCore(options = {}) {
     ok: true,
     target: resolvedTarget,
     params,
+    ...(["llm_run", "dsh_run"].includes(resolvedTarget)
+      ? { resolvedRoute: { provider: route.provider || null, model: route.model || null } }
+      : {}),
     access,
     preset: presetUsed,
     intensityResolution,

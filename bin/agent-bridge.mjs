@@ -1291,6 +1291,7 @@ async function cmdAsk(flags) {
     sub = await submitJob({
       target: plan.target,
       params: plan.params,
+      _expectedRoute: plan.resolvedRoute,
       group_id: plan.group_id || undefined,
       job_title: plan.job_title || undefined,
     });

@@ -659,6 +659,15 @@ function matchesCapabilityFilter(entry, capability) {
   return true;
 }
 
+// Resolve defaults without changing the caller's raw parameters or idempotency key.
+export function resolveLlmRoute(params, cfg) {
+  const provider = params.provider || process.env.AGENT_BRIDGE_LLM_PROVIDER || "ollama";
+  const configured = Object.hasOwn(cfg.providers || {}, provider) ? cfg.providers[provider] : null;
+  const explicitModel = typeof params.model === "string" ? params.model.trim() || null : null;
+  const model = explicitModel || configured?.defaultModel?.trim() || process.env.AGENT_BRIDGE_LLM_MODEL?.trim() || null;
+  return { provider, model, explicitModel };
+}
+
 export function resolvePresetInParams(target, params, cfg = null) {
   if (!params || typeof params !== "object") {
     return { resolvedParams: params, presetMeta: null };

@@ -11776,6 +11776,23 @@ async function testV115Round2AstraBehaviorGates(tmpRoot) {
       try {
         delete process.env.AGENT_BRIDGE_LLM_MODEL;
         await rejectBeforeCancel({ ...fallback, provider: "envOnly" }, "INVALID_ARGUMENTS");
+        const missing = { spec: "llm", provider: "envOnly", prompt: "missing model", group_id: "grp-no-model" };
+        const unavailable = await previewQuickDispatch(missing, opts);
+        assert.equal(unavailable.ok, false);
+        assert.equal(unavailable.errorCode, "INVALID_ARGUMENTS");
+        const missingModel = (err) => err.errorCode === "INVALID_ARGUMENTS" && err.message.includes("envOnly");
+        const boardCount = () => routeDb.prepare("SELECT count(*) AS n FROM board_items").get().n;
+        const beforeBoard = boardCount();
+        await assert.rejects(() => executeQuickDispatch(missing, opts), missingModel);
+        for (const action of ["retry", "redirect", "handoff"]) {
+          await assert.rejects(() => executeJobIntervention({
+            ...missing, ...source, action, fallback_relaunch: action === "redirect",
+            dispatch_followup: action === "handoff", to: "reviewer",
+          }, opts), missingModel);
+        }
+        assert.equal(countJobs(), initialCount);
+        assert.equal(boardCount(), beforeBoard);
+        assert.equal(received.length, 0);
         process.env.AGENT_BRIDGE_MAX_GROUP_JOBS = "1";
         await rejectBeforeCancel({ ...confirmed, fallback_relaunch: true }, "GROUP_JOB_LIMIT_EXCEEDED");
         const previousScript = process.env.AGENT_BRIDGE_CODEX_JS;

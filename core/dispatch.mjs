@@ -1003,6 +1003,13 @@ function resolveDispatchPlanCore(options = {}) {
   let route = params;
   if (resolvedTarget === "llm_run") {
     route = resolveLlmRoute(params, cfg);
+    if (!route.model) {
+      return {
+        ok: false,
+        errorCode: "INVALID_ARGUMENTS",
+        reason: `Choose a model or configure a default model for provider "${route.provider}" before dispatching.`,
+      };
+    }
   } else if (resolvedTarget === "dsh_run") {
     try {
       const selection = resolveDshModelSelection(params, cfg.adapters?.dsh);

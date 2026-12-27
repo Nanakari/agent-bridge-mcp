@@ -11,9 +11,13 @@ import { fontScaleLabel, nextFontScale, nextThemePreference, themeLabel } from "
 
 export interface TopBarProps {
   state: MonitorState;
+  observeOnly?: boolean;
+  pinnedProject?: boolean;
   onSelectTab: (tab: MainTab) => void;
   onSelectScope: (scope: MonitorScope) => void;
   onOpenGroupDropdown: () => void;
+  onOpenQuickDispatch: () => void;
+  onOpenModelsStudio: () => void;
   onToggleResources: () => void;
   onRefresh: () => void;
   onCycleTheme: (next: ThemePreference) => void;
@@ -30,15 +34,19 @@ const TABS: Array<{ id: MainTab; label: string }> = [
 
 export function TopBar({
   state,
+  observeOnly = false,
+  pinnedProject = false,
   onSelectTab,
   onSelectScope,
   onOpenGroupDropdown,
+  onOpenQuickDispatch,
+  onOpenModelsStudio,
   onToggleResources,
   onRefresh,
   onCycleTheme,
   onCycleFontScale,
 }: TopBarProps) {
-  const { connection, navigation, preferences, server, attention, deliverySummary } = state;
+  const { connection, navigation, preferences, server, attention, actionQueue, deliverySummary } = state;
 
   // Merge known groups from groupDirectory and current snapshot
   const groupMap = new Map<string, GroupStats>();
@@ -58,7 +66,10 @@ export function TopBar({
   const maxConcurrent = state.globalSummary.maxConcurrent ?? 8;
   const hasConfigError = Boolean(state.policy.corruptConfig || state.policy.invalidApplyApproval);
 
-  const urgentOrHighAttention = attention.filter((a) => a.severity === "urgent" || a.severity === "high").length;
+  const urgentOrHighAttention =
+    actionQueue.length > 0
+      ? actionQueue.filter((a) => a.severity === "urgent" || a.severity === "high").length
+      : attention.filter((a) => a.severity === "urgent" || a.severity === "high").length;
 
   const scopeValue =
     navigation.scope.kind === "group" && navigation.scope.groupId
@@ -112,6 +123,28 @@ export function TopBar({
         </div>
 
         <div class="topbar-controls">
+          {observeOnly ? (
+            <span class="mini-tag warn" title="独立本地 Web Monitor 当前为只读观察版，所有写操作与干预已在服务端禁用">
+              观察版（只读）
+            </span>
+          ) : (
+            <button
+              type="button"
+              class="btn sm btn-primary"
+              title="快捷派单：直选执行器、模型、思考强度与读写边界"
+              onClick={onOpenQuickDispatch}
+            >
+              + 派单
+            </button>
+          )}
+          <button
+            type="button"
+            class="btn sm"
+            title={observeOnly ? "只读浏览可用模型与 @preset 目录" : "浏览可用模型、reasoningControl 与管理 @preset"}
+            onClick={onOpenModelsStudio}
+          >
+            模型/预设
+          </button>
           {state.graph.replayMode !== "live" ? (
             <span class="mini-tag warn" title="关系图处于历史回放状态">
               回放中
@@ -165,7 +198,11 @@ export function TopBar({
             ))}
           </select>
         </label>
-        {state.projects.length > 0 ? (
+        {pinnedProject ? (
+          <span class="policy-chip" title="服务端已按启动参数锁定当前项目范围，无法切换至其他项目">
+            项目已锁定{state.projects[0]?.label ? `：${state.projects[0].label}` : ""}
+          </span>
+        ) : state.projects.length > 0 ? (
           <label class="scope-select-wrap project-select-wrap">
             <span class="sr-only">项目筛选</span>
             <select

@@ -285,6 +285,197 @@ export interface ProjectRecoverySnapshot {
   recommendedActions: RecoveryActionItem[];
 }
 
+export interface ReasoningControlInfo {
+  supported: boolean;
+  parameter: string | null;
+  values: string[];
+  source: string;
+  resumeOverride: boolean;
+}
+
+export interface ExecutionProfile {
+  requestedModel: string | null;
+  resolvedModel: string | null;
+  observedModel: string | null;
+  observedModelSource?: "meta" | "progress" | "none";
+  displayModel: string | null;
+  provider: string | null;
+  preset: string | null;
+  reasoning: {
+    supported: boolean;
+    parameter: string | null;
+    values: string[];
+    value: string | null;
+    label: string;
+  };
+  sandbox: string;
+  isWriteCapable?: boolean;
+  worktree: boolean;
+  worktreePath: string | null;
+  cwd: string | null;
+}
+
+export interface UnifiedActionItem {
+  id: string;
+  entityKey: string;
+  severity: "urgent" | "high" | "medium" | "info";
+  source: "attention" | "recovery" | "delivery";
+  kind: string;
+  title: string;
+  detail: string;
+  action:
+    | "retry_cancel"
+    | "open_diff"
+    | "open_job"
+    | "resume_job"
+    | "open_delivery"
+    | "open_board"
+    | "focus_group"
+    | "config_help";
+  ctaLabel: string;
+  jobId?: string;
+  groupId?: string;
+  boardItemId?: string;
+  worktreePath?: string;
+}
+
+export interface ModelCatalogEntry {
+  canonicalId: string;
+  adapter: string;
+  target: string;
+  provider: string | null;
+  providerDisplayName?: string;
+  model: string | null;
+  displayName: string;
+  isDefault?: boolean;
+  favorite?: boolean;
+  directFavorite?: boolean;
+  inheritedFavoriteFrom?: string[];
+  presets?: string[];
+  callable: boolean;
+  availability: string;
+  trustLevel?: "verified" | "catalog" | "configured" | "unverified";
+  stale?: boolean;
+  reason?: string;
+  reasoningControl: ReasoningControlInfo;
+  reasoningEfforts?: string[];
+  lastSucceededAt?: string | null;
+}
+
+export interface ModelPresetEntry {
+  alias: string;
+  name: string;
+  adapter: string | null;
+  label: string;
+  description: string | null;
+  target: string;
+  provider: string | null;
+  model: string | null;
+  reasoning_effort: string | null;
+  effort: string | null;
+  reasoningControl: ReasoningControlInfo;
+  favorite: boolean;
+  callable: boolean;
+  availability: string;
+  reason?: string;
+}
+
+export interface MonitorModelsSnapshot {
+  ok: boolean;
+  configRevision: string;
+  corruptConfig: boolean;
+  refreshed: boolean;
+  totalDiscovered: number;
+  totalMatched: number;
+  returnedCount: number;
+  truncated: boolean;
+  rawHash: string;
+  favorites: string[];
+  rawPresets: Record<string, Record<string, unknown>>;
+  configPath: string;
+  presets: ModelPresetEntry[];
+  models: ModelCatalogEntry[];
+  warnings?: string[];
+}
+
+export interface DispatchPreviewResult {
+  ok: boolean;
+  callable?: boolean;
+  unavailableReason?: string;
+  configRawHash?: string;
+  planDigest?: string;
+  errorCode?: string;
+  reason?: string;
+  alternatives?: string[];
+  target?: string;
+  access?: "read-only" | "isolated-write";
+  preview?: {
+    target: string;
+    preset: string | null;
+    provider: string | null;
+    model: string;
+    access: "read-only" | "isolated-write";
+    sandbox: string;
+    worktree: boolean;
+    cwd: string | null;
+    intensity: {
+      requested: string;
+      explicit: boolean;
+      applied: boolean;
+      fallbackApplied: boolean;
+      parameter: string | null;
+      value: string | null;
+      supported: boolean;
+      allowedValues: string[];
+    };
+    baselinePrecheck?: {
+      isGitRepo: boolean;
+      dirty: boolean | null;
+      dirtyCount: number;
+      status: string;
+      sampleFiles: string[];
+    };
+  };
+  warnings?: string[];
+}
+
+export interface QuickDispatchResult {
+  ok: boolean;
+  deduplicated?: boolean;
+  jobId: string;
+  groupId: string | null;
+  target: string;
+  status: string;
+  warnings?: string[];
+}
+
+export interface PresetManageResult {
+  ok: boolean;
+  rawHash: string;
+  configRevision?: string;
+  alias?: string;
+  deleted?: string;
+  entry?: string;
+  favorite?: boolean;
+  favorites?: string[];
+}
+
+export interface JobInterveneResult {
+  ok: boolean;
+  action: "resume" | "redirect" | "retry" | "handoff";
+  mode: string;
+  sourceJobId: string;
+  jobId?: string;
+  groupId?: string | null;
+  target?: string;
+  status?: string;
+  cancelled?: boolean;
+  reusedWorktree?: boolean;
+  worktreePath?: string | null;
+  boardItem?: { id: string; title: string };
+  warnings?: string[];
+}
+
 export interface MonitorJob {
   jobId: string;
   groupId: string | null;
@@ -348,6 +539,7 @@ export interface MonitorJob {
   };
   activity?: JobActivityView;
   diagnostic?: JobDiagnostic | null;
+  executionProfile?: ExecutionProfile;
   workspaceKey?: string;
   repoRootKey?: string;
   paramsSummary?: {
@@ -480,6 +672,7 @@ export interface OverviewSnapshot {
   page: { nextCursor: string | null; hasMore: boolean };
   members: MemberSummary[];
   attention: AttentionItem[];
+  actionQueue?: UnifiedActionItem[];
   deliverySummary: DeliverySummary;
   globalSummary?: GlobalJobsSummary;
   scopeSummary?: ScopeJobsSummary;

@@ -3,18 +3,26 @@ import {
   statusLabel,
   type DetailTab,
   type FontScale,
+  type JobInterveneResult,
   type MainTab,
   type MonitorJob,
   type MonitorScope,
   type ThemePreference,
 } from "./contracts/monitor.ts";
 import type { BoardKind, BoardStatus } from "./contracts/board.ts";
+import { QuickDispatchModal, type StudioTab } from "./components/QuickDispatchModal.tsx";
 import { JobDrawer } from "./detail/JobDrawer.tsx";
 import { findEventIndexForBoardItem, findEventIndexForJob } from "./graph/replayEngine.ts";
 import { TopBar } from "./shell/TopBar.tsx";
 import type { QueryScheduler } from "./state/scheduler.ts";
 import type { BoardFilters, MonitorState, MonitorStore } from "./state/store.ts";
-import { TransportError, type HostBridge, type Transport, type TransportCapabilities } from "./transport/types.ts";
+import {
+  TransportError,
+  type HostBridge,
+  type JobInterveneRequest,
+  type Transport,
+  type TransportCapabilities,
+} from "./transport/types.ts";
 import { BoardView } from "./views/BoardView.tsx";
 import { DeliveryView } from "./views/DeliveryView.tsx";
 import { GraphView } from "./views/GraphView.tsx";
@@ -32,6 +40,8 @@ export interface AppProps {
 export function App({ store, scheduler, transport, hostBridge }: AppProps) {
   const [state, setState] = useState<MonitorState>(() => store.getState());
   const [hostTheme, setHostTheme] = useState<"light" | "dark">(() => hostBridge.getTheme().theme);
+  const [studioOpen, setStudioOpen] = useState(false);
+  const [studioTab, setStudioTab] = useState<StudioTab>("dispatch");
   const [caps, setCaps] = useState<TransportCapabilities>({
     canOpenFile: false,
     canAttachContext: false,
@@ -289,7 +299,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
   };
 
   const handleCancelJob = async (jobId: string) => {
-    if (store.getState().busyAction) return;
+    if (caps.observeOnly || store.getState().busyAction) return;
     const reqEpoch = store.getState().scopeEpoch;
     store.dispatch({ type: "SET_BUSY", busy: true });
     try {
@@ -381,13 +391,73 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
     return false;
   };
 
+  const handleInterveneJob = async (req: JobInterveneRequest): Promise<JobInterveneResult | null> => {
+    if (store.getState().busyAction || caps.observeOnly) return null;
+    // P1-11: Capture scopeEpoch BEFORE await so switching project while intervening NEVER opens stale job in new project!
+    const reqEpoch = store.getState().scopeEpoch;
+    store.dispatch({ type: "SET_BUSY", busy: true });
+    try {
+      const res = await transport.request("jobIntervene", req);
+      if (res.action === "handoff") {
+        showToast(
+          res.jobId
+            ? `已发布交接 ${res.boardItem?.id || ""} 并派发跟进 ${res.jobId}`
+            : `已发布结构化交接 ${res.boardItem?.id || ""}`
+        );
+      } else if (res.action === "redirect") {
+        showToast(
+          res.mode === "cancel_then_relaunch"
+            ? `已停止原任务并以新会话重派：${res.jobId}`
+            : `已停止原任务并纠偏续聊：${res.jobId}`
+        );
+      } else if (res.action === "retry") {
+        showToast(`已换模型重试：${res.jobId} (${res.target || ""})`);
+      } else {
+        showToast(`操作完成：${res.jobId || res.sourceJobId}`);
+      }
+      if (store.getState().scopeEpoch === reqEpoch) {
+        await scheduler.pollOverview({ interactive: true });
+        if (store.getState().scopeEpoch === reqEpoch && res.jobId) {
+          handleOpenJob(res.jobId, "timeline");
+        }
+      }
+      return res;
+    } catch (err) {
+      showToast(`干预失败：${err instanceof TransportError ? err.message : String(err)}`);
+      return null;
+    } finally {
+      store.dispatch({ type: "SET_BUSY", busy: false });
+    }
+  };
+
+  // P1-11: In global view (no explicit projectKey selected), NEVER guess state.projects[0] as write cwd!
+  const activeProject = state.navigation.scope.projectKey
+    ? state.projects.find((p) => p.key === state.navigation.scope.projectKey) || null
+    : null;
+  const defaultCwd = activeProject?.path || "";
+  const defaultGroupId = state.navigation.scope.kind === "group" ? state.navigation.scope.groupId || "" : "";
+
   return (
     <div class={`app-shell ${state.navigation.drawerOpen ? "drawer-open" : ""}`}>
       <TopBar
         state={state}
+        observeOnly={Boolean(caps.observeOnly)}
+        pinnedProject={Boolean(caps.pinnedProject)}
         onSelectTab={handleSelectTab}
         onSelectScope={handleSelectScope}
         onOpenGroupDropdown={() => void scheduler.fetchGroupDirectory()}
+        onOpenQuickDispatch={() => {
+          if (caps.observeOnly) {
+            showToast("独立 Web Monitor 当前为只读观察版，请使用 MCP Monitor 或 CLI 发起任务");
+            return;
+          }
+          setStudioTab("dispatch");
+          setStudioOpen(true);
+        }}
+        onOpenModelsStudio={() => {
+          setStudioTab("models");
+          setStudioOpen(true);
+        }}
         onToggleResources={() => {
           const nextOpen = !state.resourcesOpen;
           store.dispatch({ type: "SET_RESOURCES_OPEN", open: nextOpen });
@@ -404,6 +474,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
             <OverviewView
               state={state}
               effectiveTheme={effectiveTheme}
+              observeOnly={Boolean(caps.observeOnly)}
               onOpenJob={handleOpenJob}
               onFocusGroup={(groupId) =>
                 handleSelectScope({ kind: "group", groupId, projectKey: state.navigation.scope.projectKey || null })
@@ -420,6 +491,14 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
               onRetryCancel={(jobId) => void handleCancelJob(jobId)}
               onRefreshResources={(forceDisk) => void scheduler.fetchDetailedResources(forceDisk)}
               onCloseResources={() => store.dispatch({ type: "SET_RESOURCES_OPEN", open: false })}
+              onOpenQuickDispatch={() => {
+                if (caps.observeOnly) return;
+                setStudioTab("dispatch");
+                setStudioOpen(true);
+              }}
+              onShowConfigHelp={() =>
+                showToast("配置异常（Fail-Closed）：请在终端运行 `agent-bridge doctor` 检查并修复 bridge.config.json")
+              }
             />
           ) : null}
 
@@ -427,6 +506,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
             <MembersView
               state={state}
               effectiveTheme={effectiveTheme}
+              observeOnly={Boolean(caps.observeOnly)}
               onOpenJob={handleOpenJob}
               onCancelJob={(jobId) => void handleCancelJob(jobId)}
             />
@@ -437,6 +517,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
               key={state.scopeEpoch}
               state={state}
               effectiveTheme={effectiveTheme}
+              observeOnly={Boolean(caps.observeOnly)}
               onChangeFilters={handleChangeBoardFilters}
               onSetFollow={(follow) => store.dispatch({ type: "SET_BOARD_FOLLOW", follow })}
               onToggleExpand={handleToggleBoardExpand}
@@ -472,6 +553,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
               key={state.scopeEpoch}
               state={state}
               transport={transport}
+              observeOnly={Boolean(caps.observeOnly)}
               onChangeFilter={(statusFilter) => {
                 store.dispatch({ type: "SET_DELIVERY_FILTER", statusFilter });
                 void scheduler.pollDelivery();
@@ -495,6 +577,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
         <JobDrawer
           state={state}
           effectiveTheme={effectiveTheme}
+          observeOnly={Boolean(caps.observeOnly)}
           canAttachContext={caps.canAttachContext}
           canSendMessage={caps.canSendMessage}
           onClose={() => store.dispatch({ type: "CLOSE_DRAWER" })}
@@ -505,6 +588,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
           }
           onCancelJob={(jobId) => void handleCancelJob(jobId)}
           onResumeJob={handleResumeJob}
+          onInterveneJob={caps.observeOnly ? undefined : handleInterveneJob}
           onOpenFile={(p) => void handleOpenFile(p)}
           onAttachToChat={handleAttachToChat}
           onSendToChat={(text) => handleSendToChat(text)}
@@ -513,6 +597,26 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
           onShowToast={showToast}
         />
       </div>
+
+      <QuickDispatchModal
+        open={studioOpen}
+        initialTab={studioTab}
+        observeOnly={Boolean(caps.observeOnly)}
+        scopeEpoch={state.scopeEpoch}
+        defaultCwd={defaultCwd}
+        defaultGroupId={defaultGroupId}
+        transport={transport}
+        onClose={() => setStudioOpen(false)}
+        onDispatched={(jobId, originScopeEpoch) => {
+          if (store.getState().scopeEpoch !== originScopeEpoch) return;
+          void scheduler.pollOverview({ interactive: true }).then(() => {
+            if (store.getState().scopeEpoch === originScopeEpoch) {
+              handleOpenJob(jobId, "timeline");
+            }
+          });
+        }}
+        onShowToast={showToast}
+      />
 
       {state.toast ? (
         <div class="toast" role="status" aria-live="polite">

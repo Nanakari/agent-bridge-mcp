@@ -25,9 +25,14 @@ import type {
   CancelResult,
   DetailedResourceSnapshot,
   DetailTab,
+  DispatchPreviewResult,
   GroupListResult,
   JobDetailResult,
+  JobInterveneResult,
+  MonitorModelsSnapshot,
   OverviewSnapshot,
+  PresetManageResult,
+  QuickDispatchResult,
   ResumeResult,
 } from "../contracts/monitor.ts";
 import type { GraphTimelinePayload, GraphTimelineRequest } from "../contracts/replay.ts";
@@ -45,6 +50,95 @@ export interface OverviewRequest {
 export interface ResourcesRequest {
   mode: "resources";
   force_disk_refresh?: boolean;
+}
+
+export interface ModelsRequest {
+  mode: "models";
+  adapter?: string;
+  capability?: string;
+  refresh?: boolean;
+  include_unavailable?: boolean;
+}
+
+export interface DispatchPreviewRequest {
+  mode: "dispatch_preview";
+  spec?: string;
+  prompt?: string;
+  target?: string;
+  model?: string;
+  provider?: string;
+  intensity?: string;
+  write?: boolean;
+  cwd?: string;
+  timeout_sec?: number;
+  job_title?: string;
+  allow_default_intensity?: boolean;
+}
+
+export interface PresetManageRequest {
+  action: "upsert" | "delete" | "favorite";
+  name?: string;
+  spec?: {
+    target?: string;
+    provider?: string;
+    model?: string;
+    intensity?: string;
+    reasoning_effort?: string;
+    effort?: string;
+    label?: string;
+    description?: string;
+    favorite?: boolean;
+  };
+  entry?: string;
+  enabled?: boolean;
+  clear_inherited_presets?: string[];
+  expected_raw_hash?: string;
+}
+
+export interface QuickDispatchRequest {
+  spec?: string;
+  prompt: string;
+  target?: string;
+  model?: string;
+  provider?: string;
+  intensity?: string;
+  explicit_auto_override?: boolean;
+  write?: boolean;
+  cwd?: string;
+  timeout_sec?: number;
+  group_id?: string;
+  job_title?: string;
+  allow_default_intensity?: boolean;
+  expected_raw_hash?: string;
+  expected_plan_digest?: string;
+  request_key?: string;
+}
+
+export interface JobInterveneRequest {
+  action: "resume" | "redirect" | "retry" | "handoff";
+  job_id: string;
+  prompt?: string;
+  spec?: string;
+  target?: string;
+  model?: string;
+  provider?: string;
+  intensity?: string;
+  explicit_auto_override?: boolean;
+  reasoning_effort?: string;
+  effort?: string;
+  write?: boolean;
+  cwd?: string;
+  timeout_sec?: number;
+  group_id?: string;
+  job_title?: string;
+  to?: string;
+  goal?: string;
+  dispatch_followup?: boolean;
+  fallback_relaunch?: boolean;
+  allow_default_intensity?: boolean;
+  expected_raw_hash?: string;
+  expected_plan_digest?: string;
+  request_key?: string;
 }
 
 export interface GroupListRequest {
@@ -76,6 +170,11 @@ export interface ResumeRequest {
 export interface MonitorOperations {
   overview: { input: OverviewRequest; output: OverviewSnapshot };
   resources: { input: ResourcesRequest; output: DetailedResourceSnapshot };
+  models: { input: ModelsRequest; output: MonitorModelsSnapshot };
+  dispatchPreview: { input: DispatchPreviewRequest; output: DispatchPreviewResult };
+  presetManage: { input: PresetManageRequest; output: PresetManageResult };
+  quickDispatch: { input: QuickDispatchRequest; output: QuickDispatchResult };
+  jobIntervene: { input: JobInterveneRequest; output: JobInterveneResult };
   groups: { input: GroupListRequest; output: GroupListResult };
   jobDetail: { input: JobDetailRequest; output: JobDetailResult };
   cancelJob: { input: CancelRequest; output: CancelResult };
@@ -128,6 +227,8 @@ export interface TransportCapabilities {
   openFileSupport?: OpenFileSupport;
   canAttachContext: boolean;
   canSendMessage: boolean;
+  observeOnly?: boolean;
+  pinnedProject?: boolean;
 }
 
 export type TransportEvent =

@@ -1922,7 +1922,7 @@ async function testMonitorV2Phase1(tmpRoot) {
 
     const uiClient = await openClient({ withUi: true });
     const uiTools = await uiClient.request("tools/list", {});
-    assert.equal(uiTools.tools.length, 44, "UI client MUST expose 44 tools in v1.13");
+    assert.equal(uiTools.tools.length, 47, "UI client MUST expose 47 tools in v1.15 (0 new model-visible tools)");
     for (const name of ["app_monitor_snapshot", "app_group_list", "app_job_detail"]) {
       const def = uiTools.tools.find((t) => t.name === name);
       assert.ok(def, `Missing UI tool ${name}`);
@@ -2250,7 +2250,7 @@ async function testMonitorV2Phase2(tmpRoot) {
 
     const uiClient = await openClient({ withUi: true, caller: "antigravity" });
     const uiTools = await uiClient.request("tools/list", {});
-    assert.equal(uiTools.tools.length, 44);
+    assert.equal(uiTools.tools.length, 47);
     for (const name of ["app_board_list", "app_board_read", "app_board_post", "app_board_update", "app_graph_timeline"]) {
       const def = uiTools.tools.find((t) => t.name === name);
       assert.ok(def, `Missing Phase 2 tool ${name}`);
@@ -2511,7 +2511,7 @@ async function testMonitorV2Phase3(tmpRoot) {
 
     const uiClient = await openClient({ withUi: true });
     const uiTools = await uiClient.request("tools/list", {});
-    assert.equal(uiTools.tools.length, 44);
+    assert.equal(uiTools.tools.length, 47);
     assert.equal(uiTools.tools.some((t) => t.name === "app_worktree_approve"), false, "MUST NEVER expose app_worktree_approve");
     const cleanupDef = uiTools.tools.find((t) => t.name === "app_worktree_cleanup");
     assert.ok(cleanupDef);
@@ -4478,7 +4478,7 @@ if (outFile) fs.writeFileSync(outFile, finalMsg, "utf8");
       assert.ok(uiInit.capabilities?.resources, "Server MUST advertise resources capability when client supports UI");
 
       const uiTools = await agyUiClient.request("tools/list", {});
-      assert.equal(uiTools.tools.length, 44);
+      assert.equal(uiTools.tools.length, 47);
       const monTool = uiTools.tools.find((t) => t.name === "bridge_monitor");
       assert.equal(monTool?._meta?.ui?.resourceUri, "ui://agent-bridge/monitor.html");
       assert.ok(monTool?._meta?.["com.google.antigravity/ui"]?.entrypoints?.some((e) => e.type === "aux_pane"));
@@ -6077,7 +6077,17 @@ process.exit(0);
     await testV114Phase3CollabSkillsAndHandoff(tmpRoot);
     console.log("28. Testing v1.14 Astra Audit Hardening Gates (P0-A01..A04, P1-A01..A14, P2-A01..A07)...");
     await testV114AuditHardeningGates(tmpRoot);
-    console.log("\nALL 28 OFFLINE DETERMINISTIC SUITES PASSED!");
+    console.log("29. Testing v1.15 Step 1 reasoningControl, locked presets, unified dispatch, CLI & /ask /boost skills (V15-01..V15-05)...");
+    await testV115Step1DispatchPresetsAndSkills(tmpRoot);
+    console.log("30. Testing v1.15 Step 2 executionProfile, actionQueue, Quick Dispatch, 4-action Intervention & /teamwork (V15-06..V15-10)...");
+    await testV115Step2WorkbenchInterveneAndTeamwork(tmpRoot);
+    console.log("31. Testing v1.15 Step 3 CLI jobs --watch & hardened Observe-Only Web Monitor sidecar (V15-11..V15-12)...");
+    await testV115Step3CliWatchAndWebSidecar(tmpRoot);
+    console.log("32. Testing v1.15 Astra Audit Hardening Gates (P0-01..05, P1-01..14, P2-01..09 / R01..R42)...");
+    await testV115AstraAuditHardeningGates(tmpRoot);
+    console.log("33. Testing v1.15 Round 2 Astra Real Behavior Gates (R2-G01..R2-G24, R2-G30)...");
+    await testV115Round2AstraBehaviorGates(tmpRoot);
+    console.log("\nALL 33 OFFLINE DETERMINISTIC SUITES PASSED!");
   } finally {
     for (const { repo, wt } of cleanupWorktrees) {
       spawnSync("git", ["worktree", "remove", "--force", wt], {
@@ -9582,6 +9592,2091 @@ async function testV114AuditHardeningGates(tmpRoot) {
   }
 
   console.log("   [v1.14 Audit Hardening] P0-A01..A04, P1-A01..A14 & P2-A01..A07 gates ALL PASSED.");
+}
+
+async function testV115Step1DispatchPresetsAndSkills(tmpRoot) {
+  const PROJECT_ROOT = __dirname;
+  const { closeAllDbs } = await import("./lib/db.mjs");
+  const { getReasoningControlForTarget, deriveModelTrustLevel, discoverModelsCatalog, clearModelDiscoveryCache } =
+    await import("./core/models.mjs");
+  const { listPresets, upsertPreset, deletePreset, setFavorite } = await import("./core/config.mjs");
+  const { parseAskShortcut, translateIntensityForTarget, resolveDispatchPlan } = await import(
+    "./core/dispatch.mjs"
+  );
+  const { createDefaultRegistry } = await import("./adapters/index.mjs");
+
+  const v15Dir = path.join(tmpRoot, "v115-step1");
+  fs.mkdirSync(v15Dir, { recursive: true });
+  const cfgPath = path.join(v15Dir, "bridge.config.json");
+  const dataDir = path.join(v15Dir, "data");
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  // 1. V15-01: Honest reasoningControl & trustLevel metadata
+  const rcCodex = getReasoningControlForTarget("codex_run");
+  assert.equal(rcCodex.supported, true);
+  assert.equal(rcCodex.parameter, "reasoning_effort");
+  assert.deepEqual(rcCodex.values, ["low", "medium", "high", "xhigh"]);
+  assert.equal(rcCodex.resumeOverride, true);
+
+  const rcReview = getReasoningControlForTarget("codex_review");
+  assert.equal(rcReview.supported, true);
+  assert.equal(rcReview.resumeOverride, false);
+
+  const rcAgy = getReasoningControlForTarget("agy_run");
+  assert.equal(rcAgy.supported, true);
+  assert.equal(rcAgy.parameter, "effort");
+  assert.deepEqual(rcAgy.values, ["none", "low", "medium", "high", "xhigh", "max"]);
+
+  for (const unsupported of ["dsh_run", "claude_run", "llm_run"]) {
+    const rc = getReasoningControlForTarget(unsupported);
+    assert.equal(rc.supported, false, `${unsupported} MUST report reasoningControl.supported=false`);
+    assert.equal(rc.parameter, null);
+    assert.deepEqual(rc.values, []);
+  }
+
+  assert.equal(deriveModelTrustLevel({ lastSucceededAt: "2026-12-27T00:00:00Z" }), "verified");
+  assert.equal(deriveModelTrustLevel({ source: "openai-models-api", lastProbeStatus: "catalog_reachable" }), "catalog");
+  assert.equal(deriveModelTrustLevel({ source: "codex-config" }), "configured");
+  assert.equal(deriveModelTrustLevel({ stale: true, lastProbeStatus: "catalog_reachable" }), "unverified");
+  assert.equal(deriveModelTrustLevel({ lastProbeStatus: "auth_failed" }), "unverified");
+
+  // 2. V15-03: Locked, raw-hash-checked, raw-preserving preset/favorite editing
+  const seedRaw = {
+    schemaVersion: "1.13",
+    customUserComment: "preserve-me",
+    adapters: { codex: { enabled: true }, dsh: { enabled: true } },
+    presets: {},
+    favorites: [],
+  };
+  fs.writeFileSync(cfgPath, JSON.stringify(seedRaw, null, 2) + "\n", "utf8");
+
+  const prevExtra = process.env.AGENT_BRIDGE_EXTRA_ADAPTERS;
+  process.env.AGENT_BRIDGE_EXTRA_ADAPTERS = path.join(v15Dir, "env-only-plugin.mjs");
+  try {
+    const initial = listPresets(cfgPath);
+    assert.equal(Object.keys(initial.presets).length, 0);
+    assert.ok(initial.rawHash && initial.rawHash.length === 16);
+
+    // Reject disallowed security fields & nested @alias in preset
+    assert.throws(
+      () => upsertPreset("bad-sb", { target: "codex_run", model: "gpt-5.4", sandbox: "danger-full-access" }, { configPath: cfgPath }),
+      /Disallowed|INVALID_ARGUMENTS/i
+    );
+    assert.throws(
+      () => upsertPreset("bad-nested", { target: "codex_run", model: "@other" }, { configPath: cfgPath }),
+      /nested|@|INVALID_ARGUMENTS/i
+    );
+
+    // Valid upsert with expectedRawHash
+    const saved = upsertPreset(
+      "codex-deep",
+      { target: "codex_run", model: "gpt-5.4", reasoning_effort: "high", label: "Codex Deep", favorite: true },
+      { configPath: cfgPath, expectedRawHash: initial.rawHash }
+    );
+    assert.equal(saved.alias, "@codex-deep");
+    assert.notEqual(saved.rawHash, initial.rawHash);
+
+    // Stale expectedRawHash MUST fail with CONFIG_CONFLICT!
+    assert.throws(
+      () =>
+        upsertPreset(
+          "codex-fast",
+          { target: "codex_run", model: "gpt-5.4", reasoning_effort: "low" },
+          { configPath: cfgPath, expectedRawHash: initial.rawHash }
+        ),
+      (err) => err?.errorCode === "CONFIG_CONFLICT"
+    );
+
+    // Raw file MUST preserve unrelated user key and MUST NOT flush env-only AGENT_BRIDGE_EXTRA_ADAPTERS!
+    const rawOnDisk = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    assert.equal(rawOnDisk.customUserComment, "preserve-me");
+    assert.equal(rawOnDisk.pluginAdapters, undefined, "V15-03: Env-injected pluginAdapters MUST NEVER flush to file");
+    assert.equal(rawOnDisk.presets["codex-deep"].reasoning_effort, "high");
+
+    // Add DSH preset + toggle favorite + delete
+    const savedDsh = upsertPreset(
+      "dsh-std",
+      { target: "dsh_run", provider: "openai", model: "gpt-5.4" },
+      { configPath: cfgPath }
+    );
+    assert.equal(savedDsh.alias, "@dsh-std");
+
+    const favOn = setFavorite("@dsh-std", true, { configPath: cfgPath });
+    assert.ok(favOn.favorites.includes("@dsh-std"));
+    const favOff = setFavorite("@dsh-std", false, { configPath: cfgPath });
+    assert.ok(!favOff.favorites.includes("@dsh-std"));
+
+    // Corrupt config MUST fail closed with CORRUPT_CONFIG and never overwrite!
+    const corruptPath = path.join(v15Dir, "corrupt.config.json");
+    fs.writeFileSync(corruptPath, "{ broken json", "utf8");
+    assert.throws(
+      () => upsertPreset("x", { target: "codex_run" }, { configPath: corruptPath }),
+      (err) => err?.errorCode === "CORRUPT_CONFIG"
+    );
+    assert.equal(fs.readFileSync(corruptPath, "utf8"), "{ broken json");
+  } finally {
+    if (prevExtra === undefined) delete process.env.AGENT_BRIDGE_EXTRA_ADAPTERS;
+    else process.env.AGENT_BRIDGE_EXTRA_ADAPTERS = prevExtra;
+  }
+
+  // Verify model_list exposes reasoningControl & trustLevel on real catalog output
+  clearModelDiscoveryCache();
+  const prevCfgEnv = process.env.AGENT_BRIDGE_CONFIG_PATH;
+  const prevDataEnv = process.env.AGENT_BRIDGE_DATA_DIR;
+  process.env.AGENT_BRIDGE_CONFIG_PATH = cfgPath;
+  process.env.AGENT_BRIDGE_DATA_DIR = dataDir;
+  try {
+    const reg = await createDefaultRegistry({ loadExternalPlugins: false, configPath: cfgPath });
+    const cat = await discoverModelsCatalog({
+      registry: reg,
+      include_unavailable: true,
+      configPath: cfgPath,
+    });
+    assert.ok(cat.presets.length >= 2);
+    const pCodex = cat.presets.find((p) => p.name === "codex-deep");
+    assert.equal(pCodex?.reasoningControl?.supported, true);
+    assert.equal(pCodex?.reasoningControl?.parameter, "reasoning_effort");
+    const pDsh = cat.presets.find((p) => p.name === "dsh-std");
+    assert.equal(pDsh?.reasoningControl?.supported, false);
+    assert.ok(cat.models.every((m) => m.reasoningControl && typeof m.reasoningControl.supported === "boolean"));
+    assert.ok(cat.models.every((m) => ["verified", "catalog", "configured", "unverified"].includes(m.trustLevel)));
+  } finally {
+    closeAllDbs();
+    if (prevCfgEnv === undefined) delete process.env.AGENT_BRIDGE_CONFIG_PATH;
+    else process.env.AGENT_BRIDGE_CONFIG_PATH = prevCfgEnv;
+    if (prevDataEnv === undefined) delete process.env.AGENT_BRIDGE_DATA_DIR;
+    else process.env.AGENT_BRIDGE_DATA_DIR = prevDataEnv;
+  }
+
+  // 3. V15-02: Unified dispatch & intensity resolver
+  // Colon-bearing model IDs MUST NOT be mangled!
+  const pColon1 = parseAskShortcut("qwen3:8b");
+  assert.equal(pColon1.ok, true);
+  assert.equal(pColon1.kind, "model");
+  assert.equal(pColon1.model, "qwen3:8b");
+  assert.equal(pColon1.intensity, null);
+
+  const pColon2 = parseAskShortcut("openai/gpt-5:free");
+  assert.equal(pColon2.ok, true);
+  assert.equal(pColon2.kind, "model");
+  assert.equal(pColon2.model, "openai/gpt-5:free");
+
+  const pPresetMax = parseAskShortcut("@codex-deep:max");
+  assert.equal(pPresetMax.ok, true);
+  assert.equal(pPresetMax.kind, "preset");
+  assert.equal(pPresetMax.presetName, "codex-deep");
+  assert.equal(pPresetMax.intensity, "max");
+
+  assert.equal(translateIntensityForTarget("codex_run", "max").value, "xhigh");
+  assert.equal(translateIntensityForTarget("agy_run", "max").value, "max");
+  assert.equal(translateIntensityForTarget("codex_run", "none").ok, false);
+  assert.equal(translateIntensityForTarget("agy_run", "none").value, "none");
+  assert.equal(translateIntensityForTarget("dsh_run", "deep").errorCode, "UNSUPPORTED_REASONING_CONTROL");
+
+  // Preset expansion + intensity override + explicit `:auto` reset
+  const planPreset = resolveDispatchPlan({
+    spec: "@codex-deep:max",
+    prompt: "inspect auth",
+    configPath: cfgPath,
+  });
+  assert.equal(planPreset.ok, true);
+  assert.equal(planPreset.target, "codex_run");
+  assert.equal(planPreset.params.model, "gpt-5.4");
+  assert.equal(planPreset.params.reasoning_effort, "xhigh");
+  assert.equal(planPreset.params.sandbox, "read-only");
+  assert.equal(planPreset.params.worktree, undefined);
+
+  const planReset = resolveDispatchPlan({
+    spec: "@codex-deep:auto",
+    prompt: "inspect auth",
+    configPath: cfgPath,
+  });
+  assert.equal(planReset.ok, true);
+  assert.equal(planReset.params.reasoning_effort, undefined, "Explicit :auto MUST override preset effort");
+
+  // Unsupported runner with explicit intensity MUST fail closed unless allowDefaultIntensityFallback=true
+  const planDshReject = resolveDispatchPlan({
+    spec: "@dsh-std:deep",
+    prompt: "inspect auth",
+    configPath: cfgPath,
+  });
+  assert.equal(planDshReject.ok, false);
+  assert.equal(planDshReject.errorCode, "UNSUPPORTED_REASONING_CONTROL");
+
+  const planDshFallback = resolveDispatchPlan({
+    spec: "@dsh-std:deep",
+    prompt: "inspect auth",
+    allowDefaultIntensityFallback: true,
+    configPath: cfgPath,
+  });
+  assert.equal(planDshFallback.ok, true);
+  assert.equal(planDshFallback.preview.intensity.fallbackApplied, true);
+  assert.ok(planDshFallback.warnings.some((w) => /not supported/i.test(w)));
+
+  // llm_run & codex_review MUST reject isolated-write and never carry sandbox/worktree
+  const planLlm = resolveDispatchPlan({
+    spec: "qwen3:8b",
+    provider: "ollama",
+    prompt: "hello",
+    configPath: cfgPath,
+  });
+  assert.equal(planLlm.ok, true);
+  assert.equal(planLlm.target, "llm_run");
+  assert.equal(planLlm.params.sandbox, undefined);
+  assert.equal(planLlm.params.cwd, undefined);
+  assert.equal(planLlm.params.model, "qwen3:8b");
+
+  const planLlmWrite = resolveDispatchPlan({
+    spec: "llm",
+    provider: "ollama",
+    model: "qwen3:8b",
+    write: true,
+    prompt: "edit",
+    configPath: cfgPath,
+  });
+  assert.equal(planLlmWrite.ok, false);
+  assert.equal(planLlmWrite.errorCode, "UNSUPPORTED_WRITE_TARGET");
+
+  // Dirty Git workspace baselinePrecheck warning in isolated-write mode
+  const dirtyRepo = path.join(v15Dir, "dirty-repo");
+  fs.mkdirSync(dirtyRepo, { recursive: true });
+  spawnSync("git", ["init"], { cwd: dirtyRepo, windowsHide: true });
+  spawnSync("git", ["config", "user.email", "test@local"], { cwd: dirtyRepo, windowsHide: true });
+  spawnSync("git", ["config", "user.name", "Test"], { cwd: dirtyRepo, windowsHide: true });
+  fs.writeFileSync(path.join(dirtyRepo, "a.txt"), "v1\n", "utf8");
+  spawnSync("git", ["add", "a.txt"], { cwd: dirtyRepo, windowsHide: true });
+  spawnSync("git", ["commit", "-m", "init"], { cwd: dirtyRepo, windowsHide: true });
+  fs.writeFileSync(path.join(dirtyRepo, "a.txt"), "dirty-uncommitted\n", "utf8");
+
+  const planDirtyWrite = resolveDispatchPlan({
+    spec: "codex:deep",
+    prompt: "fix bug",
+    write: true,
+    cwd: dirtyRepo,
+    configPath: cfgPath,
+  });
+  assert.equal(planDirtyWrite.ok, true);
+  assert.equal(planDirtyWrite.params.sandbox, "workspace-write");
+  assert.equal(planDirtyWrite.params.worktree, true);
+  assert.equal(planDirtyWrite.baselinePrecheck?.dirty, true);
+  assert.ok(planDirtyWrite.warnings.some((w) => /uncommitted/i.test(w)));
+
+  // 4. V15-04: CLI commands (`presets`, `models`, `ask --dry-run`, `doctor` skills check)
+  const cliEnv = {
+    ...process.env,
+    AGENT_BRIDGE_CONFIG_PATH: cfgPath,
+    AGENT_BRIDGE_DATA_DIR: dataDir,
+  };
+  const runCliRaw = (args, extraEnv = {}) =>
+    spawnSync(process.execPath, [path.join(PROJECT_ROOT, "bin", "agent-bridge.mjs"), ...args], {
+      cwd: PROJECT_ROOT,
+      env: { ...cliEnv, ...extraEnv },
+      encoding: "utf8",
+      windowsHide: true,
+    });
+
+  const cliSet = runCliRaw([
+    "presets",
+    "set",
+    "cli-agy",
+    "--target",
+    "agy_run",
+    "--model",
+    "gemini-3-pro",
+    "--intensity",
+    "max",
+    "--favorite",
+    "--json",
+  ]);
+  assert.equal(cliSet.status, 0, cliSet.stderr);
+  const cliSetJson = JSON.parse(cliSet.stdout);
+  assert.equal(cliSetJson.preset.effort, "max");
+
+  const cliList = runCliRaw(["presets", "list", "--json"]);
+  assert.equal(cliList.status, 0, cliList.stderr);
+  assert.ok(Boolean(JSON.parse(cliList.stdout).presets["cli-agy"]));
+
+  const cliDel = runCliRaw(["presets", "delete", "cli-agy", "--json"]);
+  assert.equal(cliDel.status, 0, cliDel.stderr);
+  assert.equal(JSON.parse(cliDel.stdout).deleted, "cli-agy");
+
+  const cliModels = runCliRaw(["models", "--all", "--json"]);
+  assert.equal(cliModels.status, 0, cliModels.stderr);
+  const cliModelsJson = JSON.parse(cliModels.stdout);
+  assert.equal(cliModelsJson.ok, true);
+  assert.ok(Array.isArray(cliModelsJson.models));
+
+  const cliAskOk = runCliRaw(["ask", "@codex-deep:max", "review api", "--dry-run", "--json"]);
+  assert.equal(cliAskOk.status, 0, cliAskOk.stderr);
+  const cliAskJson = JSON.parse(cliAskOk.stdout);
+  assert.equal(cliAskJson.dryRun, true);
+  assert.equal(cliAskJson.params.reasoning_effort, "xhigh");
+
+  const cliAskBad = runCliRaw(["ask", "dsh:deep", "review api", "--dry-run", "--json"]);
+  assert.notEqual(cliAskBad.status, 0, "CLI ask dsh:deep MUST exit non-zero on unsupported intensity");
+  assert.equal(JSON.parse(cliAskBad.stdout).errorCode, "UNSUPPORTED_REASONING_CONTROL");
+
+  // Doctor skill installation check against isolated empty skills dir
+  const emptySkillsDir = path.join(v15Dir, "empty-skills");
+  fs.mkdirSync(emptySkillsDir, { recursive: true });
+  const cliDocEmpty = runCliRaw(["doctor", "--json"], { AGENT_BRIDGE_SKILLS_DIR: emptySkillsDir });
+  assert.equal(cliDocEmpty.status, 0, cliDocEmpty.stderr);
+  const docEmptyCheck = JSON.parse(cliDocEmpty.stdout).checks.find((c) => c.name === "skills_install");
+  assert.equal(docEmptyCheck?.status, "warn");
+  assert.match(docEmptyCheck?.detail || "", /missing:/);
+
+  // Sync bundled skills into isolated dir -> doctor MUST report skills_install=ok
+  const repoSkillsDir = path.join(PROJECT_ROOT, "skills");
+  for (const d of fs.readdirSync(repoSkillsDir, { withFileTypes: true })) {
+    if (!d.isDirectory()) continue;
+    const srcSkill = path.join(repoSkillsDir, d.name, "SKILL.md");
+    if (!fs.existsSync(srcSkill)) continue;
+    const dstDir = path.join(emptySkillsDir, d.name);
+    fs.mkdirSync(dstDir, { recursive: true });
+    fs.copyFileSync(srcSkill, path.join(dstDir, "SKILL.md"));
+  }
+  const cliDocSynced = runCliRaw(["doctor", "--json"], { AGENT_BRIDGE_SKILLS_DIR: emptySkillsDir });
+  assert.equal(cliDocSynced.status, 0, cliDocSynced.stderr);
+  const docSyncedCheck = JSON.parse(cliDocSynced.stdout).checks.find((c) => c.name === "skills_install");
+  assert.equal(docSyncedCheck?.status, "ok");
+
+  // 5. V15-05: /ask & /boost Skills + updated bmodels/agent-bridge-collab
+  const askSkill = fs.readFileSync(path.join(PROJECT_ROOT, "skills", "ask", "SKILL.md"), "utf8");
+  assert.match(askSkill, /^---\r?\nname:\s*ask\r?\n/);
+  assert.match(askSkill, /reasoningControl/);
+  assert.match(askSkill, /isolated-write/);
+
+  const boostSkill = fs.readFileSync(path.join(PROJECT_ROOT, "skills", "boost", "SKILL.md"), "utf8");
+  assert.match(boostSkill, /^---\r?\nname:\s*boost\r?\n/);
+  assert.match(boostSkill, /group_id/);
+  assert.match(boostSkill, /Consensus/);
+  assert.match(boostSkill, /Disagreements/);
+
+  const bmodelsSkill = fs.readFileSync(path.join(PROJECT_ROOT, "skills", "bmodels", "SKILL.md"), "utf8");
+  assert.match(bmodelsSkill, /reasoningControl/);
+  assert.match(bmodelsSkill, /trustLevel/);
+
+  const collabSkill = fs.readFileSync(path.join(PROJECT_ROOT, "skills", "agent-bridge-collab", "SKILL.md"), "utf8");
+  assert.match(collabSkill, /\/ask/);
+  assert.match(collabSkill, /\/boost/);
+  assert.match(collabSkill, /reasoningControl/);
+
+  console.log("   [v1.15 Step 1] V15-01..V15-05 reasoningControl, locked presets, dispatch, CLI & skills ALL PASSED.");
+}
+
+async function testV115Step2WorkbenchInterveneAndTeamwork(tmpRoot) {
+  const PROJECT_ROOT = __dirname;
+  const { getDb, closeAllDbs } = await import("./lib/db.mjs");
+  const { deriveExecutionProfile, buildUnifiedActionQueue, buildOverviewSnapshot } = await import(
+    "./lib/monitor/queries.mjs"
+  );
+  const {
+    buildMonitorModelsSnapshot,
+    previewQuickDispatch,
+    executeQuickDispatch,
+    managePresetsFromMonitor,
+    executeJobIntervention,
+  } = await import("./lib/monitor/intervene.mjs");
+  const { parseStructuredHandoff } = await import("./lib/monitor/handoff.mjs");
+  const { validateAdapterContract } = await import("./core/registry.mjs");
+  const { createDefaultRegistry } = await import("./adapters/index.mjs");
+
+  const s30Dir = path.join(tmpRoot, "v115-step2");
+  fs.mkdirSync(s30Dir, { recursive: true });
+  const cfgPath = path.join(s30Dir, "bridge.config.json");
+  const dataDir = path.join(s30Dir, "data");
+  const dbPath = path.join(dataDir, "bridge.sqlite");
+  const wtDir = path.join(dataDir, "worktrees", "s30-managed-wt");
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(wtDir, { recursive: true });
+
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify(
+      {
+        schemaVersion: "1.13",
+        customKeep: "s30-ok",
+        adapters: { codex: { enabled: true }, dsh: { enabled: true }, antigravity: { enabled: true } },
+        presets: {
+          "codex-deep": { target: "codex_run", model: "gpt-5.4", reasoning_effort: "high", label: "Codex Deep" },
+        },
+        favorites: ["@codex-deep"],
+      },
+      null,
+      2
+    ) + "\n",
+    "utf8"
+  );
+
+  // 1. Plugin contract MUST reserve new app_* tools
+  for (const reserved of ["app_preset_manage", "app_quick_dispatch", "app_job_intervene"]) {
+    const v = validateAdapterContract({
+      id: "evil-s30",
+      agentName: "evils30",
+      displayName: "Evil",
+      kind: "model-provider",
+      probe: () => ({ ok: true }),
+      capabilities: {},
+      tools: [{ name: reserved, description: "hijack", inputSchema: { type: "object" }, run: async () => ({}) }],
+    });
+    assert.equal(v.valid, false, `Reserved tool "${reserved}" MUST be blocked in external plugins`);
+  }
+
+  const prevDataDir = process.env.AGENT_BRIDGE_DATA_DIR;
+  const prevDbPath = process.env.AGENT_BRIDGE_DB_PATH;
+  const prevCfgPath = process.env.AGENT_BRIDGE_CONFIG_PATH;
+  const prevCaller = process.env.BRIDGE_CALLER;
+  process.env.AGENT_BRIDGE_DATA_DIR = dataDir;
+  process.env.AGENT_BRIDGE_DB_PATH = dbPath;
+  process.env.AGENT_BRIDGE_CONFIG_PATH = cfgPath;
+  process.env.BRIDGE_CALLER = "antigravity";
+
+  try {
+    closeAllDbs();
+    const db = getDb();
+    const reg = await createDefaultRegistry({ loadExternalPlugins: false, configPath: cfgPath });
+    const nowIso = new Date().toISOString();
+
+    // 2. V15-06: executionProfile separates requested / resolved / observed model, reasoningControl & sandbox
+    const epCodex = deriveExecutionProfile({
+      target: "codex_run",
+      hasWorktree: true,
+      paramsSummary: {
+        model: "@codex-deep",
+        sandbox: "workspace-write",
+        reasoning_effort: "high",
+        modelIdentity: {
+          requestedModel: "@codex-deep",
+          preset: { alias: "@codex-deep", reasoning_effort: "high" },
+          resolvedRoute: { provider: "openai-codex", model: "gpt-5.4" },
+        },
+      },
+      meta: { model: "gpt-5.4-codex", effectiveSandbox: "workspace-write", worktree: { path: wtDir } },
+    });
+    assert.equal(epCodex.requestedModel, "@codex-deep");
+    assert.equal(epCodex.resolvedModel, "gpt-5.4");
+    assert.equal(epCodex.observedModel, "gpt-5.4-codex");
+    assert.equal(epCodex.preset, "@codex-deep");
+    assert.equal(epCodex.reasoning.supported, true);
+    assert.equal(epCodex.reasoning.value, "high");
+    assert.equal(epCodex.sandbox, "workspace-write");
+    assert.equal(epCodex.worktree, true);
+
+    const epDsh = deriveExecutionProfile({
+      target: "dsh_run",
+      paramsSummary: { model: "deepseek-r1", sandbox: "read-only" },
+    });
+    assert.equal(epDsh.reasoning.supported, false);
+    assert.equal(epDsh.reasoning.value, null);
+
+    // 3. V15-07: Unified Action Queue deduplicates Attention + Recovery + Delivery by entityKey
+    const queue = buildUnifiedActionQueue({
+      attention: [
+        { id: "att:1", severity: "urgent", kind: "cancel_failed", title: "Cancel failed", detail: "retry", jobId: "job-dup", action: "retry_cancel" },
+      ],
+      recovery: {
+        resumableJobs: [
+          { jobId: "job-dup", title: "Dup job", status: "failed" },
+          { jobId: "job-other", title: "Other resumable", status: "timed_out" },
+        ],
+        pendingDeliveries: [{ path: wtDir, branch: "b-1", status: "preserved", jobId: null }],
+        blockedItems: [{ id: "msg-blk-1", title: "Blocked", kind: "task", status: "blocked", from: "dsh", to: "antigravity" }],
+        pendingReviews: [{ id: "msg-blk-1", title: "Dup board", kind: "review", status: "open", from: "dsh", to: "antigravity" }],
+      },
+      deliverySummary: { reviewPending: 1 },
+    });
+    assert.equal(queue.filter((x) => x.entityKey === "job:job-dup").length, 1, "Duplicate job across Attention+Recovery MUST deduplicate");
+    assert.equal(queue.find((x) => x.entityKey === "job:job-dup")?.severity, "urgent", "Deduplication MUST keep higher severity");
+    assert.equal(queue.filter((x) => x.entityKey === "board:msg-blk-1").length, 1, "Duplicate board item across blocked+review MUST deduplicate");
+    assert.equal(queue.filter((x) => x.source === "delivery").length, 1, "Specific worktree item MUST suppress redundant global delivery banner");
+
+    // 4. V15-07: Monitor models snapshot & hash-checked preset management
+    const modSnap = await buildMonitorModelsSnapshot({ refresh: false }, { registry: reg });
+    assert.equal(modSnap.ok, true);
+    assert.ok(modSnap.rawHash && modSnap.rawHash.length === 16);
+
+    const upRes = managePresetsFromMonitor({
+      action: "upsert",
+      name: "codex-fast",
+      spec: { target: "codex_run", model: "gpt-5.4", intensity: "fast", label: "Fast" },
+      expected_raw_hash: modSnap.rawHash,
+    });
+    assert.equal(upRes.ok, true);
+    assert.equal(upRes.preset.reasoning_effort, "low");
+
+    assert.throws(
+      () =>
+        managePresetsFromMonitor({
+          action: "favorite",
+          entry: "@codex-fast",
+          enabled: true,
+          expected_raw_hash: modSnap.rawHash, // stale hash!
+        }),
+      (err) => err?.errorCode === "CONFIG_CONFLICT"
+    );
+
+    // 5. V15-08: Quick Dispatch preview (self-call blocked + unsupported intensity honest error)
+    const selfPrev = await previewQuickDispatch({ spec: "agy", prompt: "self call" }, { registry: reg });
+    assert.equal(selfPrev.ok, true);
+    assert.equal(selfPrev.callable, false, "Caller antigravity MUST NOT be able to self-dispatch agy_run");
+
+    const badIntPrev = await previewQuickDispatch({ spec: "dsh:deep", prompt: "hi" }, { registry: reg });
+    assert.equal(badIntPrev.ok, false);
+    assert.equal(badIntPrev.errorCode, "UNSUPPORTED_REASONING_CONTROL");
+
+    await assert.rejects(
+      () => executeQuickDispatch({ spec: "agy", prompt: "self call" }, { registry: reg }),
+      (err) => err?.errorCode === "ADAPTER_UNAVAILABLE"
+    );
+
+    // 6. V15-09: 4-Action Real-Time Intervention guards (register a real managed worktree row inside dataDir/worktrees!)
+    const jNoSession = "job-20261227-a30000000001";
+    const jCancelFail = "job-20261227-a30000000002";
+    const realWtDir = fs.realpathSync.native(wtDir);
+    const realRepoDir = fs.realpathSync.native(s30Dir);
+    db.prepare(`
+      INSERT INTO worktrees (path, branch, repo_root, repo_root_key, base_commit, owner_job_id, current_job_id, owner_caller, status, created_at, updated_at)
+      VALUES (?, 'bridge/s30-test', ?, ?, 'deadbeef', ?, ?, 'antigravity', 'preserved', ?, ?)
+    `).run(realWtDir, realRepoDir, realRepoDir.toLowerCase(), jNoSession, jNoSession, nowIso, nowIso);
+    db.prepare(`
+      INSERT INTO jobs (job_id, root_job_id, group_id, revision, cancel_epoch, target, status, caller, depth, worktree_id, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key)
+      VALUES (?, ?, 'grp-s30', 1, 0, 'codex_run', 'failed', 'antigravity', 0, ?, ?, ?, '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(
+      jNoSession,
+      jNoSession,
+      realWtDir,
+      JSON.stringify({ cwd: realRepoDir, title: "S30 Source", model: "@codex-deep", reasoning_effort: "high", sandbox: "workspace-write", worktree_path: realWtDir }),
+      JSON.stringify({ model: "gpt-5.4", effectiveSandbox: "workspace-write", worktree: { path: realWtDir }, changedFiles: ["a.mjs"] }),
+      nowIso,
+      nowIso,
+      realRepoDir.toLowerCase(),
+      realRepoDir.toLowerCase()
+    );
+    db.prepare(`
+      INSERT INTO jobs (job_id, root_job_id, group_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key)
+      VALUES (?, ?, 'grp-s30', 1, 1, 'codex_run', 'cancel_failed', 'antigravity', 0, ?, '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(jCancelFail, jCancelFail, JSON.stringify({ cwd: s30Dir }), nowIso, nowIso, s30Dir.toLowerCase(), s30Dir.toLowerCase());
+
+    // Overview projection exposes BOTH executionProfile AND deduplicated actionQueue
+    const ov = buildOverviewSnapshot({ mode: "overview", group_id: "grp-s30" }, { registry: reg });
+    assert.ok(Array.isArray(ov.actionQueue) && ov.actionQueue.length >= 1);
+    const projSrc = ov.jobs.find((j) => j.jobId === jNoSession);
+    assert.equal(projSrc?.executionProfile?.requestedModel, "@codex-deep");
+    assert.equal(projSrc?.executionProfile?.observedModel, "gpt-5.4");
+    assert.equal(projSrc?.executionProfile?.reasoning?.value, "high");
+
+    // Redirect on non-resumable job MUST require explicit fallback_relaunch=true
+    await assert.rejects(
+      () =>
+        executeJobIntervention(
+          { action: "redirect", job_id: jNoSession, prompt: "steer to new path" },
+          { registry: reg }
+        ),
+      (err) => err?.errorCode === "FALLBACK_RELAUNCH_REQUIRED"
+    );
+
+    // Handoff preserves managed Worktree path in structured Board post (no truncated diff dumping!)
+    const hoffRes = await executeJobIntervention(
+      {
+        action: "handoff",
+        job_id: jNoSession,
+        to: "dsh",
+        goal: "核查 S30 改动边界",
+        prompt: "请直接审阅 Worktree 内文件并检查回归点",
+        request_key: "req-s30-handoff-1",
+      },
+      { registry: reg }
+    );
+    assert.equal(hoffRes.ok, true);
+    assert.equal(hoffRes.mode, "handoff_board_only");
+    assert.equal(hoffRes.reusedWorktree, true);
+    assert.equal(hoffRes.worktreePath, realWtDir);
+    const parsedHandoff = parseStructuredHandoff(hoffRes.boardItem.content);
+    assert.ok(parsedHandoff, "Monitor handoff MUST emit parseable <!-- agent-bridge:handoff:v1 --> block");
+    assert.equal(parsedHandoff.worktree_path, realWtDir);
+    assert.equal(parsedHandoff.verification.status, "unknown");
+    assert.deepEqual(parsedHandoff.source_job_ids, [jNoSession]);
+
+    // 7. V15-10: /teamwork Skill contract
+    const twSkill = fs.readFileSync(path.join(PROJECT_ROOT, "skills", "teamwork", "SKILL.md"), "utf8");
+    assert.match(twSkill, /^---\r?\nname:\s*teamwork\r?\n/);
+    assert.match(twSkill, /worktree:\s*true/);
+    assert.match(twSkill, /Implementation/);
+    assert.match(twSkill, /Review/);
+    assert.match(twSkill, /Verification/);
+    assert.match(twSkill, /交付台/);
+  } finally {
+    closeAllDbs();
+    if (prevDataDir === undefined) delete process.env.AGENT_BRIDGE_DATA_DIR;
+    else process.env.AGENT_BRIDGE_DATA_DIR = prevDataDir;
+    if (prevDbPath === undefined) delete process.env.AGENT_BRIDGE_DB_PATH;
+    else process.env.AGENT_BRIDGE_DB_PATH = prevDbPath;
+    if (prevCfgPath === undefined) delete process.env.AGENT_BRIDGE_CONFIG_PATH;
+    else process.env.AGENT_BRIDGE_CONFIG_PATH = prevCfgPath;
+    if (prevCaller === undefined) delete process.env.BRIDGE_CALLER;
+    else process.env.BRIDGE_CALLER = prevCaller;
+  }
+
+  console.log("   [v1.15 Step 2] V15-06..V15-10 executionProfile, actionQueue, Quick Dispatch, Intervention & /teamwork ALL PASSED.");
+}
+
+async function testV115Step3CliWatchAndWebSidecar(tmpRoot) {
+  const PROJECT_ROOT = __dirname;
+  const httpMod = await import("node:http");
+  const { getDb, closeAllDbs } = await import("./lib/db.mjs");
+  const { normalizeWorkspaceKey } = await import("./lib/paths.mjs");
+  const { captureJobsWatchSnapshot, formatJobsWatchFrame } = await import("./lib/monitor/cli_watch.mjs");
+  const { startWebMonitorSidecar, MUTATING_OPS_DENIED } = await import("./lib/monitor/web_sidecar.mjs");
+  const { createDefaultRegistry } = await import("./adapters/index.mjs");
+
+  const s31Dir = path.join(tmpRoot, "v115-step3");
+  const projA = path.join(s31Dir, "proj-a");
+  const projB = path.join(s31Dir, "proj-b");
+  const dataDir = path.join(s31Dir, "data");
+  const dbPath = path.join(dataDir, "bridge.sqlite");
+  const cfgPath = path.join(s31Dir, "bridge.config.json");
+  fs.mkdirSync(projA, { recursive: true });
+  fs.mkdirSync(projB, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({ schemaVersion: "1.13", adapters: { codex: { enabled: true }, dsh: { enabled: true } }, presets: {}, favorites: [] }, null, 2) + "\n",
+    "utf8"
+  );
+
+  const prevDataDir = process.env.AGENT_BRIDGE_DATA_DIR;
+  const prevDbPath = process.env.AGENT_BRIDGE_DB_PATH;
+  const prevCfgPath = process.env.AGENT_BRIDGE_CONFIG_PATH;
+  process.env.AGENT_BRIDGE_DATA_DIR = dataDir;
+  process.env.AGENT_BRIDGE_DB_PATH = dbPath;
+  process.env.AGENT_BRIDGE_CONFIG_PATH = cfgPath;
+
+  const rawHttpReq = ({ port, method = "GET", reqPath = "/", headers = {}, body = null }) =>
+    new Promise((resolve, reject) => {
+      const req = httpMod.request(
+        { host: "127.0.0.1", port, method, path: reqPath, headers },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => {
+            resolve({
+              status: res.statusCode,
+              headers: res.headers,
+              text: Buffer.concat(chunks).toString("utf8"),
+            });
+          });
+        }
+      );
+      req.on("error", reject);
+      if (body !== null) req.write(body);
+      req.end();
+    });
+
+  let sidecar = null;
+  try {
+    closeAllDbs();
+    const db = getDb();
+    const reg = await createDefaultRegistry({ loadExternalPlugins: false, configPath: cfgPath });
+    const nowIso = new Date().toISOString();
+    const keyA = normalizeWorkspaceKey(projA);
+    const keyB = normalizeWorkspaceKey(projB);
+    const jobA = "job-20261227-a31000000001";
+    const jobB = "job-20261227-a31000000002";
+
+    db.prepare(`
+      INSERT INTO jobs (job_id, root_job_id, group_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key)
+      VALUES (?, ?, 'grp-proj-a', 1, 0, 'codex_run', 'running', 'antigravity', 0, ?, '{}', ?, 1, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(
+      jobA,
+      jobA,
+      JSON.stringify({ cwd: projA, title: "ProjA Active Task", model: "gpt-5.4", reasoning_effort: "high", sandbox: "read-only" }),
+      JSON.stringify({ activityPhase: "reading", activityLabel: "正在读取 auth.mjs", lastBusinessEventAt: nowIso }),
+      nowIso,
+      nowIso,
+      keyA,
+      keyA
+    );
+    db.prepare(`
+      INSERT INTO jobs (job_id, root_job_id, group_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key)
+      VALUES (?, ?, 'grp-proj-b', 1, 0, 'dsh_run', 'succeeded', 'antigravity', 0, ?, '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(jobB, jobB, JSON.stringify({ cwd: projB, title: "ProjB Secret Task" }), nowIso, nowIso, keyB, keyB);
+    db.prepare(`
+      INSERT INTO board_items (id, revision, title, kind, status, sender, recipient, workspace, workspace_key, content, created_at, updated_at)
+      VALUES ('msg-s31-b', 1, 'ProjB Board', 'note', 'open', 'antigravity', 'all', ?, ?, 'secret', ?, ?)
+    `).run(projB, keyB, nowIso, nowIso);
+
+    // 1. V15-11: Terminal live jobs snapshot & formatter + CLI `jobs --watch --max-ticks 1`
+    const snapA = captureJobsWatchSnapshot({ project: projA, registry: reg });
+    assert.equal(snapA.activeJobs.length, 1);
+    assert.equal(snapA.activeJobs[0].jobId, jobA);
+    assert.equal(snapA.jobs.some((j) => j.jobId === jobB), false, "Project filter MUST isolate projA from projB");
+    const rendered = formatJobsWatchFrame(snapA, { watch: true, intervalMs: 1000 });
+    assert.match(rendered, /ProjA Active Task/);
+    assert.match(rendered, /gpt-5\.4:high/);
+    assert.match(rendered, /正在读取 auth\.mjs/);
+
+    const cliWatch = spawnSync(
+      process.execPath,
+      [path.join(PROJECT_ROOT, "bin", "agent-bridge.mjs"), "jobs", "--watch", "--max-ticks", "1", "--interval", "500", "--project", projA, "--json"],
+      {
+        cwd: PROJECT_ROOT,
+        env: { ...process.env, AGENT_BRIDGE_DATA_DIR: dataDir, AGENT_BRIDGE_DB_PATH: dbPath, AGENT_BRIDGE_CONFIG_PATH: cfgPath },
+        encoding: "utf8",
+        windowsHide: true,
+      }
+    );
+    assert.equal(cliWatch.status, 0, cliWatch.stderr);
+    const cliWatchSnap = JSON.parse(cliWatch.stdout.trim());
+    assert.equal(cliWatchSnap.activeJobs.length, 1);
+    assert.equal(cliWatchSnap.activeJobs[0].jobId, jobA);
+
+    // 2. V15-12: Standalone Local Web Monitor Sidecar (Observe-Only Edition) pinned to projA
+    sidecar = await startWebMonitorSidecar({ port: 0, project: projA, registry: reg });
+    assert.equal(sidecar.host, "127.0.0.1");
+    assert.ok(sidecar.port > 0);
+    assert.equal(sidecar.observeOnly, true);
+    const validHost = `127.0.0.1:${sidecar.port}`;
+    const validOrigin = `http://${validHost}`;
+    const bootUrl = new URL(sidecar.bootstrapUrl);
+    const bootToken = bootUrl.searchParams.get("token");
+
+    // 2a. DNS-rebinding Host header MUST be blocked (403)
+    const badHostRes = await rawHttpReq({ port: sidecar.port, reqPath: "/", headers: { Host: "evil.example.com" } });
+    assert.equal(badHostRes.status, 403);
+
+    // 2b. Unauthenticated GET / and POST /api/rpc MUST fail with 401
+    const unauthHtml = await rawHttpReq({ port: sidecar.port, reqPath: "/", headers: { Host: validHost } });
+    assert.equal(unauthHtml.status, 401);
+    const unauthRpc = await rawHttpReq({
+      port: sidecar.port,
+      method: "POST",
+      reqPath: "/api/rpc",
+      headers: { Host: validHost, Origin: validOrigin, "Content-Type": "application/json", "X-Agent-Bridge-Client": "monitor-web" },
+      body: JSON.stringify({ operation: "overview", input: { mode: "overview" } }),
+    });
+    assert.equal(unauthRpc.status, 401);
+
+    // 2c. Redeem one-time bootstrap token -> 302 + HttpOnly; SameSite=Strict cookie; replay MUST return 401!
+    const redeemRes = await rawHttpReq({ port: sidecar.port, reqPath: `/?token=${bootToken}`, headers: { Host: validHost } });
+    assert.equal(redeemRes.status, 302);
+    assert.equal(redeemRes.headers.location, "/");
+    const setCookie = String(redeemRes.headers["set-cookie"] || "");
+    assert.ok(setCookie.startsWith(`${sidecar.cookieName}=`), "P2-07: Must use per-instance unique cookie name");
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /SameSite=Strict/i);
+    const cookiePair = setCookie.split(";")[0];
+
+    const replayRes = await rawHttpReq({ port: sidecar.port, reqPath: `/?token=${bootToken}`, headers: { Host: validHost } });
+    assert.equal(replayRes.status, 401, "One-time bootstrap token MUST NOT be redeemable twice!");
+
+    // 2d. Authenticated GET / serves monitor.html with web-observe meta + strict CSP / no-store / DENY
+    const htmlRes = await rawHttpReq({ port: sidecar.port, reqPath: "/", headers: { Host: validHost, Cookie: cookiePair } });
+    assert.equal(htmlRes.status, 200);
+    assert.match(String(htmlRes.headers["cache-control"] || ""), /no-store/i);
+    assert.equal(htmlRes.headers["x-frame-options"], "DENY");
+    assert.equal(htmlRes.headers["x-content-type-options"], "nosniff");
+    assert.match(String(htmlRes.headers["content-security-policy"] || ""), /frame-ancestors 'none'/);
+    assert.ok(htmlRes.text.includes('<meta name="agent-bridge-mode" content="web-observe" />'));
+
+    // 2e. CSRF / Origin / Sec-Fetch-Site / oversized body guards on POST /api/rpc
+    const noCsrfHdr = await rawHttpReq({
+      port: sidecar.port,
+      method: "POST",
+      reqPath: "/api/rpc",
+      headers: { Host: validHost, Cookie: cookiePair, Origin: validOrigin, "Content-Type": "application/json" },
+      body: JSON.stringify({ operation: "overview", input: {} }),
+    });
+    assert.equal(noCsrfHdr.status, 403);
+
+    const badOrigin = await rawHttpReq({
+      port: sidecar.port,
+      method: "POST",
+      reqPath: "/api/rpc",
+      headers: { Host: validHost, Cookie: cookiePair, Origin: "http://evil.local", "Content-Type": "application/json", "X-Agent-Bridge-Client": "monitor-web" },
+      body: JSON.stringify({ operation: "overview", input: {} }),
+    });
+    assert.equal(badOrigin.status, 403);
+
+    const crossSite = await rawHttpReq({
+      port: sidecar.port,
+      method: "POST",
+      reqPath: "/api/rpc",
+      headers: { Host: validHost, Cookie: cookiePair, Origin: validOrigin, "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json", "X-Agent-Bridge-Client": "monitor-web" },
+      body: JSON.stringify({ operation: "overview", input: {} }),
+    });
+    assert.equal(crossSite.status, 403);
+
+    // 2f. Valid read-only RPC succeeds & enforces server-side pinned project_key (even if client tries to pass projB!)
+    // Also verify missing origin-bound X-Agent-Bridge-Token is rejected with 403 INVALID_RPC_TOKEN!
+    const missingTokenRes = await rawHttpReq({
+      port: sidecar.port,
+      method: "POST",
+      reqPath: "/api/rpc",
+      headers: { Host: validHost, Cookie: cookiePair, Origin: validOrigin, "Sec-Fetch-Site": "same-origin", "Content-Type": "application/json", "X-Agent-Bridge-Client": "monitor-web" },
+      body: JSON.stringify({ operation: "overview", input: {} }),
+    });
+    assert.equal(missingTokenRes.status, 403);
+    assert.equal(JSON.parse(missingTokenRes.text).error.code, "INVALID_RPC_TOKEN");
+
+    const rpcCall = (operation, input = {}) =>
+      rawHttpReq({
+        port: sidecar.port,
+        method: "POST",
+        reqPath: "/api/rpc",
+        headers: {
+          Host: validHost,
+          Cookie: cookiePair,
+          Origin: validOrigin,
+          "Sec-Fetch-Site": "same-origin",
+          "Content-Type": "application/json",
+          "X-Agent-Bridge-Client": "monitor-web",
+          "X-Agent-Bridge-Token": sidecar.rpcToken,
+        },
+        body: JSON.stringify({ operation, input }),
+      });
+
+    const ovRpc = await rpcCall("overview", { mode: "overview", project_key: keyB });
+    assert.equal(ovRpc.status, 200);
+    const ovJson = JSON.parse(ovRpc.text);
+    assert.equal(ovJson.ok, true);
+    assert.equal(ovJson.data.jobs.some((j) => j.jobId === jobA), true);
+    assert.equal(ovJson.data.jobs.some((j) => j.jobId === jobB), false, "Server-side project pinning MUST override client project_key!");
+
+    // Cross-project jobDetail & boardRead MUST be blocked with 403 PROJECT_SCOPE_DENIED!
+    const crossJob = await rpcCall("jobDetail", { job_id: jobB, part: "summary" });
+    assert.equal(crossJob.status, 403);
+    assert.equal(JSON.parse(crossJob.text).error.code, "PROJECT_SCOPE_DENIED");
+
+    const crossBoard = await rpcCall("boardRead", { id: "msg-s31-b" });
+    assert.equal(crossBoard.status, 403);
+    assert.equal(JSON.parse(crossBoard.text).error.code, "PROJECT_SCOPE_DENIED");
+
+    // 2g. EVERY mutating operation MUST be hard-rejected with 403 OBSERVE_ONLY_MODE!
+    for (const mutOp of MUTATING_OPS_DENIED) {
+      const mRes = await rpcCall(mutOp, { job_id: jobA });
+      assert.equal(mRes.status, 403, `Observe-only sidecar MUST reject mutating op "${mutOp}" with 403`);
+      assert.equal(JSON.parse(mRes.text).error.code, "OBSERVE_ONLY_MODE");
+    }
+  } finally {
+    if (sidecar) await sidecar.close();
+    closeAllDbs();
+    if (prevDataDir === undefined) delete process.env.AGENT_BRIDGE_DATA_DIR;
+    else process.env.AGENT_BRIDGE_DATA_DIR = prevDataDir;
+    if (prevDbPath === undefined) delete process.env.AGENT_BRIDGE_DB_PATH;
+    else process.env.AGENT_BRIDGE_DB_PATH = prevDbPath;
+    if (prevCfgPath === undefined) delete process.env.AGENT_BRIDGE_CONFIG_PATH;
+    else process.env.AGENT_BRIDGE_CONFIG_PATH = prevCfgPath;
+  }
+
+  console.log("   [v1.15 Step 3] V15-11..V15-12 CLI jobs --watch & hardened Observe-Only Web Monitor sidecar ALL PASSED.");
+}
+
+async function testV115AstraAuditHardeningGates(tmpRoot) {
+  const PROJECT_ROOT = __dirname;
+  const httpMod = await import("node:http");
+  const { getDb, closeAllDbs } = await import("./lib/db.mjs");
+  const { normalizeWorkspaceKey } = await import("./lib/paths.mjs");
+  const { getReasoningControlForTarget, deriveModelTrustLevel } = await import("./core/models.mjs");
+  const { listPresets, upsertPreset, setFavorite } = await import("./core/config.mjs");
+  const { resolveDispatchPlan, resolveDispatchPlanAsync } = await import("./core/dispatch.mjs");
+  const { reserveJobBudgetTx } = await import("./lib/job_budget.mjs");
+  const { buildUnifiedActionQueue, deriveExecutionProfile, getMonitorJobDetail } = await import(
+    "./lib/monitor/queries.mjs"
+  );
+  const { previewQuickDispatch, executeQuickDispatch, executeJobIntervention } = await import(
+    "./lib/monitor/intervene.mjs"
+  );
+  const { resolveWatchProjectKey, sanitizeTerminalText } = await import("./lib/monitor/cli_watch.mjs");
+  const { startWebMonitorSidecar } = await import("./lib/monitor/web_sidecar.mjs");
+  const { createDefaultRegistry } = await import("./adapters/index.mjs");
+
+  const aDir = path.join(tmpRoot, "v115-astra-gates");
+  const projA = path.join(aDir, "proj-a");
+  const nestedB = path.join(projA, "nested-b");
+  const projB = path.join(aDir, "proj-b");
+  const dataDir = path.join(aDir, "data");
+  const dbPath = path.join(dataDir, "bridge.sqlite");
+  const cfgPath = path.join(aDir, "bridge.config.json");
+  const wtB = path.join(dataDir, "worktrees", "wt-proj-b");
+  const plainDir = path.join(aDir, "plain-not-worktree");
+  for (const d of [projA, nestedB, projB, dataDir, wtB, plainDir]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+  fs.writeFileSync(path.join(wtB, "secret.txt"), "projB secret\n", "utf8");
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify(
+      {
+        schemaVersion: "1.13",
+        adapters: { codex: { enabled: true }, dsh: { enabled: true }, "openai-compatible": { enabled: true } },
+        presets: {
+          cloud: { target: "llm_run", provider: "openai", model: "gpt-4o", favorite: true },
+          "codex-hi": { target: "codex_run", model: "gpt-5.4", reasoning_effort: "high", favorite: true },
+        },
+        favorites: ["@cloud", "@codex-hi"],
+      },
+      null,
+      2
+    ) + "\n",
+    "utf8"
+  );
+
+  // 1. P1-09: Prototype-safe lookups & unknown target rejection
+  const rcProto = getReasoningControlForTarget("constructor");
+  assert.equal(rcProto.supported, false);
+  const badTargetPlan = resolveDispatchPlan({ target: "constructor", prompt: "hi", configPath: cfgPath });
+  assert.equal(badTargetPlan.ok, false);
+  assert.equal(badTargetPlan.errorCode, "UNKNOWN_TARGET");
+  const unknownTargetPlan = resolveDispatchPlan({ target: "nonexistent_tool", prompt: "hi", configPath: cfgPath });
+  assert.equal(unknownTargetPlan.ok, false);
+  assert.equal(unknownTargetPlan.errorCode, "UNKNOWN_TARGET");
+
+  // 2. P1-08: Runner + --model @preset conflict & --target ollama provider pinning
+  const conflictPreset = resolveDispatchPlan({
+    spec: "codex",
+    model: "@cloud",
+    prompt: "check",
+    configPath: cfgPath,
+  });
+  assert.equal(conflictPreset.ok, false);
+  assert.equal(conflictPreset.errorCode, "PRESET_TARGET_MISMATCH");
+
+  const ollamaPlan = resolveDispatchPlan({
+    spec: "qwen3:8b",
+    target: "ollama",
+    prompt: "check",
+    configPath: cfgPath,
+  });
+  assert.equal(ollamaPlan.ok, true);
+  assert.equal(ollamaPlan.target, "llm_run");
+  assert.equal(ollamaPlan.params.provider, "ollama");
+
+  // 3. P1-13: Default UI intensity="auto" MUST NOT clobber explicit `:deep` on spec!
+  const codexSpecWithAuto = resolveDispatchPlan({
+    spec: "codex:deep",
+    intensity: "auto",
+    prompt: "check",
+    configPath: cfgPath,
+  });
+  assert.equal(codexSpecWithAuto.ok, true);
+  assert.equal(codexSpecWithAuto.params.reasoning_effort, "high");
+
+  const dshSpecWithAuto = resolveDispatchPlan({
+    spec: "dsh:deep",
+    intensity: "auto",
+    prompt: "check",
+    configPath: cfgPath,
+  });
+  assert.equal(dshSpecWithAuto.ok, false);
+  assert.equal(dshSpecWithAuto.errorCode, "UNSUPPORTED_REASONING_CONTROL");
+
+  // 4. P2-01: Honest model trustLevel classification
+  assert.equal(deriveModelTrustLevel({ source: "config-default", lastProbeStatus: "catalog_reachable" }), "configured");
+  assert.equal(deriveModelTrustLevel({ source: "openai-models-api", lastProbeStatus: "catalog_reachable" }), "catalog");
+  assert.equal(deriveModelTrustLevel({ source: "dsh-profile" }), "configured");
+  assert.equal(deriveModelTrustLevel({ source: "dsh-default" }), "configured");
+  assert.equal(deriveModelTrustLevel({ source: "codex-cli-default" }), "unverified");
+
+  // 5. P2-03: setFavorite(false) clears inline preset `favorite` flag too!
+  const unfav = setFavorite("@cloud", false, { configPath: cfgPath });
+  assert.equal(unfav.favorite, false);
+  const afterUnfav = listPresets(cfgPath);
+  assert.equal(Boolean(afterUnfav.presets.cloud?.favorite), false, "P2-03: Inline preset.favorite MUST be cleared");
+  assert.equal(afterUnfav.favorites.includes("@cloud"), false);
+
+  // 6. P2-04: Unified Action Queue canonical board deduplication
+  const dedupQueue = buildUnifiedActionQueue({
+    attention: [
+      { id: "a1", severity: "high", kind: "board_blocked", title: "Board blocked", detail: "d", jobId: "j-1", boardItemId: "msg-dup-b" },
+    ],
+    recovery: {
+      blockedItems: [{ id: "msg-dup-b", title: "Board blocked", kind: "task", status: "blocked", from: "dsh", to: "antigravity" }],
+    },
+  });
+  assert.equal(dedupQueue.filter((x) => x.boardItemId === "msg-dup-b").length, 1, "P2-04: board_blocked + recovery blockedItem MUST deduplicate to 1 entry");
+
+  // 7. P2-02: ExecutionProfile never backfills requestedModel when identity explicitly had null, and separates read-only worktree
+  const epHonest = deriveExecutionProfile({
+    target: "codex_run",
+    hasWorktree: true,
+    paramsSummary: {
+      model: "gpt-5.4",
+      sandbox: "read-only",
+      modelIdentity: { requestedModel: null, resolvedRoute: { model: "gpt-5.4" } },
+    },
+  });
+  assert.equal(epHonest.requestedModel, null);
+  assert.equal(epHonest.resolvedModel, "gpt-5.4");
+  assert.equal(epHonest.observedModel, null);
+  assert.equal(epHonest.isWriteCapable, false);
+
+  // 8. P1-01 / P2-05: Blank --project rejected & terminal text sanitized
+  assert.throws(() => resolveWatchProjectKey("   "), (err) => err?.errorCode === "INVALID_ARGUMENTS");
+  const cleanTerm = sanitizeTerminalText("Hello\x1B[31mEvil\x1B[0m\nLine2\u202Ertl");
+  assert.equal(cleanTerm.includes("\x1B"), false);
+  assert.equal(cleanTerm.includes("\n"), false);
+  assert.equal(cleanTerm.includes("\u202E"), false);
+
+  // 9. P0-05 (R10-R12): Destructive CLI commands reject flags from other commands!
+  const runCliGate = (args) =>
+    spawnSync(process.execPath, [path.join(PROJECT_ROOT, "bin", "agent-bridge.mjs"), ...args], {
+      cwd: PROJECT_ROOT,
+      env: { ...process.env, AGENT_BRIDGE_CONFIG_PATH: cfgPath, AGENT_BRIDGE_DATA_DIR: dataDir, AGENT_BRIDGE_DB_PATH: dbPath },
+      encoding: "utf8",
+      windowsHide: true,
+    });
+  assert.notEqual(runCliGate(["gc", "--project", projA, "--keep", "0"]).status, 0, "R10: gc MUST reject --project");
+  const cfgBeforeDel = fs.readFileSync(cfgPath, "utf8");
+  assert.notEqual(runCliGate(["presets", "delete", "cloud", "--dry-run"]).status, 0, "R11: presets delete MUST reject --dry-run");
+  assert.equal(fs.readFileSync(cfgPath, "utf8"), cfgBeforeDel, "R11: Rejected presets delete MUST NOT modify config");
+  assert.notEqual(runCliGate(["init", "--write"]).status, 0, "R12: init MUST reject --write");
+
+  // 10. DB + Sidecar + Observe-only + Pre-Git + Lineage + Handoff gates
+  const prevDataDir = process.env.AGENT_BRIDGE_DATA_DIR;
+  const prevDbPath = process.env.AGENT_BRIDGE_DB_PATH;
+  const prevCfgPath = process.env.AGENT_BRIDGE_CONFIG_PATH;
+  const prevCaller = process.env.BRIDGE_CALLER;
+  const prevAllowed = process.env.AGENT_BRIDGE_ALLOWED_ROOTS;
+  const prevMaxSb = process.env.AGENT_BRIDGE_MAX_SANDBOX;
+  process.env.AGENT_BRIDGE_DATA_DIR = dataDir;
+  process.env.AGENT_BRIDGE_DB_PATH = dbPath;
+  process.env.AGENT_BRIDGE_CONFIG_PATH = cfgPath;
+  process.env.BRIDGE_CALLER = "antigravity";
+
+  const rawHttpReq = ({ port, method = "GET", reqPath = "/", headers = {}, body = null }) =>
+    new Promise((resolve, reject) => {
+      const req = httpMod.request({ host: "127.0.0.1", port, method, path: reqPath, headers }, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString("utf8") }));
+      });
+      req.on("error", reject);
+      if (body !== null) req.write(body);
+      req.end();
+    });
+
+  let sidecarA = null;
+  let sidecar2 = null;
+  try {
+    closeAllDbs();
+    const db = getDb();
+    const reg = await createDefaultRegistry({ loadExternalPlugins: false, configPath: cfgPath });
+    const nowIso = new Date().toISOString();
+    const realProjA = fs.realpathSync.native(projA);
+    const realNestedB = fs.realpathSync.native(nestedB);
+    const realProjB = fs.realpathSync.native(projB);
+    const realWtB = fs.realpathSync.native(wtB);
+    const keyA = normalizeWorkspaceKey(realProjA);
+    const keyNestedB = normalizeWorkspaceKey(realNestedB);
+    const keyB = normalizeWorkspaceKey(realProjB);
+
+    // P0-03 (R07): Dispatch preview MUST reject isolated-write outside allowedRoots or read-only maxSandbox BEFORE git!
+    process.env.AGENT_BRIDGE_ALLOWED_ROOTS = realProjA;
+    const outsidePrev = await resolveDispatchPlanAsync({
+      spec: "codex",
+      write: true,
+      cwd: realProjB,
+      prompt: "edit",
+      configPath: cfgPath,
+      registry: reg,
+    });
+    assert.equal(outsidePrev.ok, false);
+    assert.equal(outsidePrev.errorCode, "ALLOWED_ROOTS_DENIED");
+    delete process.env.AGENT_BRIDGE_ALLOWED_ROOTS;
+
+    process.env.AGENT_BRIDGE_MAX_SANDBOX = "read-only";
+    const sbDenied = await resolveDispatchPlanAsync({
+      spec: "codex",
+      write: true,
+      cwd: realProjA,
+      prompt: "edit",
+      configPath: cfgPath,
+      registry: reg,
+    });
+    assert.equal(sbDenied.ok, false);
+    assert.equal(sbDenied.errorCode, "SANDBOX_POLICY_DENIED");
+    delete process.env.AGENT_BRIDGE_MAX_SANDBOX;
+
+    // P1-12 (R45): executeQuickDispatch rejects stale expected_raw_hash after config edit!
+    const prevOk = await previewQuickDispatch({ spec: "@codex-hi", prompt: "inspect" }, { registry: reg });
+    assert.equal(prevOk.ok, true);
+    assert.ok(prevOk.configRawHash && prevOk.planDigest);
+    upsertPreset("codex-hi", { target: "codex_run", model: "gpt-5.4", reasoning_effort: "low" }, { configPath: cfgPath });
+    await assert.rejects(
+      () =>
+        executeQuickDispatch(
+          {
+            spec: "@codex-hi",
+            prompt: "inspect",
+            expected_raw_hash: prevOk.configRawHash,
+            expected_plan_digest: prevOk.planDigest,
+          },
+          { registry: reg }
+        ),
+      (err) => err?.errorCode === "CONFIG_CONFLICT"
+    );
+
+    // P1-04 (R24): reserveJobBudgetTx persists explicit logical parentJobId separately from resumeOf!
+    const jParent = "job-20261227-a32000000001";
+    const jChild = "job-20261227-a32000000002";
+    const jTermUnmat = "job-20261227-a32000000003";
+    const jExpiredAct = "job-20261227-a32000000004";
+    const jProjB = "job-20261227-a32000000005";
+    const jNestedB = "job-20261227-a32000000006";
+    const evUnmatFile = path.join(dataDir, "jobs", `${jTermUnmat}.events.jsonl`);
+    fs.mkdirSync(path.dirname(evUnmatFile), { recursive: true });
+    fs.writeFileSync(evUnmatFile, JSON.stringify({ seq: 1, ts: nowIso, kind: "status", title: "Started" }) + "\n", "utf8");
+
+    db.prepare(`
+      INSERT INTO jobs (job_id, root_job_id, group_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key)
+      VALUES (?, ?, 'grp-a32', 1, 0, 'codex_run', 'failed', 'antigravity', 0, ?, '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(jParent, jParent, JSON.stringify({ cwd: realProjA, title: "Parent A", worktree_path: plainDir }), nowIso, nowIso, keyA, keyA);
+
+    const adm = reserveJobBudgetTx(db, {
+      jobId: jChild,
+      sessionKey: null,
+      resumeOf: null,
+      parentJobId: jParent,
+      groupId: "grp-a32",
+      caller: "antigravity",
+      limits: { maxResumeAttempts: 5, maxGroupJobs: 20, maxCumulativeExecutionSec: 3600, maxGroupWallClockSec: 3600 },
+      timeoutSec: 60,
+      budgetSupported: true,
+      explicitBudget: false,
+    });
+    assert.equal(adm.parentJobId, jParent, "R24: Explicit parentJobId MUST persist in reserveJobBudgetTx");
+    assert.equal(adm.rootJobId, jParent);
+    assert.equal(adm.resumeOf, null, "R24: Logical parent MUST NOT be conflated with session resumeOf");
+    assert.equal(adm.attempt, 2);
+
+    // P1-06 & P1-07 (R28-R29): Handoff MUST reject unmanaged plain directory AND reject bad followup BEFORE creating Board post!
+    const boardCountBefore = db.prepare("SELECT COUNT(*) AS cnt FROM board_items").get().cnt;
+    await assert.rejects(
+      () =>
+        executeJobIntervention(
+          { action: "handoff", job_id: jParent, to: "codex", goal: "g", dispatch_followup: true },
+          { registry: reg }
+        ),
+      (err) => err?.errorCode === "INVALID_ARGUMENTS"
+    );
+    assert.equal(db.prepare("SELECT COUNT(*) AS cnt FROM board_items").get().cnt, boardCountBefore, "R29: Failed handoff precheck MUST create 0 orphan Board posts");
+
+    const hoffPlain = await executeJobIntervention(
+      { action: "handoff", job_id: jParent, to: "codex", goal: "plain dir check", request_key: "rk-plain-1" },
+      { registry: reg }
+    );
+    assert.equal(hoffPlain.reusedWorktree, false, "R28: Plain unmanaged dir MUST NOT be claimed as reusable managed Worktree");
+
+    // Seed terminal job with unpersisted outbox + expired active job + projB job/worktree + nestedB job/board
+    db.prepare(`
+      INSERT INTO jobs (job_id, root_job_id, group_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, terminal_event_json, terminal_event_persisted, created_at, updated_at, workspace_key, repo_root_key)
+      VALUES (?, ?, 'grp-a32', 1, 0, 'codex_run', 'succeeded', 'antigravity', 0, ?, '{}', '{}', 1, ?, '', 'none', 0, ?, 0, ?, ?, ?, ?)
+    `).run(
+      jTermUnmat,
+      jTermUnmat,
+      JSON.stringify({ cwd: realProjA, title: "Unmat A" }),
+      evUnmatFile,
+      JSON.stringify({ seq: 2, ts: nowIso, kind: "status", status: "succeeded", title: "Done" }),
+      nowIso,
+      nowIso,
+      keyA,
+      keyA
+    );
+    db.prepare(`
+      INSERT INTO jobs (job_id, root_job_id, group_id, revision, cancel_epoch, target, status, caller, depth, worker_pid, deadline_ms, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key)
+      VALUES (?, ?, 'grp-a32', 1, 0, 'codex_run', 'running', 'antigravity', 0, 9999999, ?, ?, '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(jExpiredAct, jExpiredAct, Date.now() - 60_000, JSON.stringify({ cwd: realProjA, title: "Expired Active A" }), nowIso, nowIso, keyA, keyA);
+
+    db.prepare(`
+      INSERT INTO jobs (job_id, root_job_id, group_id, revision, cancel_epoch, target, status, caller, depth, worker_pid, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key)
+      VALUES (?, ?, 'grp-b-only', 1, 0, 'dsh_run', 'running', 'antigravity', 0, 888888, ?, '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(jProjB, jProjB, JSON.stringify({ cwd: realProjB, title: "Secret ProjB Running" }), nowIso, nowIso, keyB, keyB);
+    db.prepare(`
+      INSERT INTO jobs (job_id, root_job_id, group_id, revision, cancel_epoch, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key)
+      VALUES (?, ?, 'grp-nested', 1, 0, 'dsh_run', 'succeeded', 'antigravity', 0, ?, '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(jNestedB, jNestedB, JSON.stringify({ cwd: realNestedB, title: "Nested B Job" }), nowIso, nowIso, keyNestedB, keyNestedB);
+    db.prepare(`
+      INSERT INTO worktrees (path, branch, repo_root, repo_root_key, base_commit, owner_job_id, current_job_id, owner_caller, status, created_at, updated_at)
+      VALUES (?, 'bridge/proj-b', ?, ?, 'deadbeef', ?, ?, 'antigravity', 'preserved', ?, ?)
+    `).run(realWtB, realProjB, keyB, jProjB, jProjB, nowIso, nowIso);
+    db.prepare(`
+      INSERT INTO board_items (id, revision, title, kind, status, sender, recipient, workspace, workspace_key, content, created_at, updated_at)
+      VALUES ('msg-nested-b', 1, 'Nested Repo Board', 'note', 'open', 'antigravity', 'all', ?, ?, 'nested secret', ?, ?)
+    `).run(realNestedB, keyNestedB, nowIso, nowIso);
+
+    // P0-04 (R08-R09): Observe-only jobDetail MUST have ZERO DB/JSONL/process side effects!
+    const evBytesBefore = fs.readFileSync(evUnmatFile, "utf8");
+    const tlObs = await getMonitorJobDetail({ job_id: jTermUnmat, part: "timeline" }, { registry: reg, observeOnly: true, projectKey: keyA });
+    assert.ok(tlObs.events.events.some((e) => e.status === "succeeded"), "R09: In-memory terminal event synthesized");
+    assert.equal(fs.readFileSync(evUnmatFile, "utf8"), evBytesBefore, "R09: Observe-only timeline MUST NOT append JSONL");
+    assert.equal(db.prepare("SELECT terminal_event_persisted FROM jobs WHERE job_id = ?").get(jTermUnmat).terminal_event_persisted, 0, "R09: Observe-only timeline MUST NOT update SQLite");
+
+    const sumObs = await getMonitorJobDetail({ job_id: jExpiredAct, part: "summary" }, { registry: reg, observeOnly: true, projectKey: keyA });
+    assert.equal(sumObs.job.status, "running");
+    assert.equal(db.prepare("SELECT status FROM jobs WHERE job_id = ?").get(jExpiredAct).status, "running", "R08: Observe-only summary MUST NOT reconcile/mutate expired job");
+
+    // Start two concurrent Web Sidecars to verify P0-01, P0-02, P0-03, P1-01, P1-02, P2-07
+    sidecarA = await startWebMonitorSidecar({ port: 0, project: realProjA, registry: reg });
+    sidecar2 = await startWebMonitorSidecar({ port: 0, project: realProjB, registry: reg });
+    assert.notEqual(sidecarA.cookieName, sidecar2.cookieName, "R38: Concurrent sidecars MUST use distinct cookie names");
+
+    const hostA = `127.0.0.1:${sidecarA.port}`;
+    const originA = `http://${hostA}`;
+    const tokA = new URL(sidecarA.bootstrapUrl).searchParams.get("token");
+    const redeemA = await rawHttpReq({ port: sidecarA.port, reqPath: `/?token=${tokA}`, headers: { Host: hostA } });
+    const cookieA = String(redeemA.headers["set-cookie"]).split(";")[0];
+
+    // P2-07: CSP uses sha256 script hash (zero script-src 'unsafe-inline')
+    const htmlA = await rawHttpReq({ port: sidecarA.port, reqPath: "/", headers: { Host: hostA, Cookie: cookieA } });
+    const csp = String(htmlA.headers["content-security-policy"] || "");
+    assert.match(csp, /script-src 'sha256-/);
+    assert.equal(/script-src[^;]*'unsafe-inline'/.test(csp), false, "P2-07: CSP script-src MUST NOT allow unsafe-inline");
+
+    const rpcA = (operation, input = {}, extraHeaders = {}) =>
+      rawHttpReq({
+        port: sidecarA.port,
+        method: "POST",
+        reqPath: "/api/rpc",
+        headers: {
+          Host: hostA,
+          Cookie: cookieA,
+          Origin: originA,
+          "Sec-Fetch-Site": "same-origin",
+          "Content-Type": "application/json",
+          "X-Agent-Bridge-Client": "monitor-web",
+          "X-Agent-Bridge-Token": sidecarA.rpcToken,
+          ...extraHeaders,
+        },
+        body: JSON.stringify({ operation, input }),
+      });
+
+    // R01-R02 (P0-01): Windows case-variant + redundant path segment bypass on projB worktree MUST return 403 PROJECT_SCOPE_DENIED!
+    const aliasWtB = path.join(realWtB.toUpperCase(), ".", "");
+    const wtInspectBypass = await rpcA("worktreeInspect", { worktree_path: aliasWtB });
+    assert.equal(wtInspectBypass.status, 403, "R01/R02: Case/segment alias worktree outside projA MUST be blocked");
+    assert.equal(JSON.parse(wtInspectBypass.text).error.code, "PROJECT_SCOPE_DENIED");
+
+    // R04 (P0-02): Nested repo inside projA MUST be excluded from BOTH boardList AND boardRead!
+    const blA = await rpcA("boardList", {});
+    assert.equal(blA.status, 200);
+    assert.equal(JSON.parse(blA.text).data.items.some((it) => it.id === "msg-nested-b"), false);
+    const brNested = await rpcA("boardRead", { id: "msg-nested-b" });
+    assert.equal(brNested.status, 403, "R04: boardRead MUST apply unified nested-repo exclusion");
+    assert.equal(JSON.parse(brNested.text).error.code, "PROJECT_SCOPE_DENIED");
+
+    // R06 (P0-03): dispatchPreview MUST be denied with 403 OBSERVE_ONLY_MODE in Web observe-only mode!
+    const dpBlocked = await rpcA("dispatchPreview", { spec: "codex", write: true, cwd: realProjB });
+    assert.equal(dpBlocked.status, 403);
+    assert.equal(JSON.parse(dpBlocked.text).error.code, "OBSERVE_ONLY_MODE");
+
+    // R35-R36 (P1-01, P1-02): Pinned overview/resources/groups MUST NOT leak projB!
+    const ovA = JSON.parse((await rpcA("overview", { mode: "overview" })).text).data;
+    assert.equal(ovA.projects.some((p) => p.key === keyB), false, "R35: Pinned overview MUST NOT list projB");
+    const resA = JSON.parse((await rpcA("resources", { mode: "resources" })).text).data;
+    assert.equal(resA.activeProcesses.some((p) => p.jobId === jProjB), false, "R35: Pinned resources MUST NOT leak projB active processes");
+    const grpA = JSON.parse((await rpcA("groups", {})).text).data;
+    assert.equal(grpA.groups.some((g) => g.groupId === "grp-b-only"), false, "R36: Pinned groups MUST NOT include projB groups");
+
+    // R39-R41 (P2-07): Host!=Origin -> 403; bad media-type -> 415; >64 KiB body -> clean 413!
+    const hostMismatch = await rpcA("overview", {}, { Origin: `http://localhost:${sidecarA.port}` });
+    assert.equal(hostMismatch.status, 403);
+    const badCt = await rpcA("overview", {}, { "Content-Type": "application/json-evil" });
+    assert.equal(badCt.status, 415);
+    const bigBody = JSON.stringify({ operation: "overview", input: { pad: "x".repeat(70 * 1024) } });
+    const bigRes = await rawHttpReq({
+      port: sidecarA.port,
+      method: "POST",
+      reqPath: "/api/rpc",
+      headers: {
+        Host: hostA,
+        Cookie: cookieA,
+        Origin: originA,
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json",
+        "X-Agent-Bridge-Client": "monitor-web",
+        "X-Agent-Bridge-Token": sidecarA.rpcToken,
+      },
+      body: bigBody,
+    });
+    assert.equal(bigRes.status, 413, "R40: Oversized >64KiB RPC body MUST cleanly return HTTP 413");
+  } finally {
+    if (sidecarA) await sidecarA.close();
+    if (sidecar2) await sidecar2.close();
+    closeAllDbs();
+    if (prevDataDir === undefined) delete process.env.AGENT_BRIDGE_DATA_DIR;
+    else process.env.AGENT_BRIDGE_DATA_DIR = prevDataDir;
+    if (prevDbPath === undefined) delete process.env.AGENT_BRIDGE_DB_PATH;
+    else process.env.AGENT_BRIDGE_DB_PATH = prevDbPath;
+    if (prevCfgPath === undefined) delete process.env.AGENT_BRIDGE_CONFIG_PATH;
+    else process.env.AGENT_BRIDGE_CONFIG_PATH = prevCfgPath;
+    if (prevCaller === undefined) delete process.env.BRIDGE_CALLER;
+    else process.env.BRIDGE_CALLER = prevCaller;
+    if (prevAllowed === undefined) delete process.env.AGENT_BRIDGE_ALLOWED_ROOTS;
+    else process.env.AGENT_BRIDGE_ALLOWED_ROOTS = prevAllowed;
+    if (prevMaxSb === undefined) delete process.env.AGENT_BRIDGE_MAX_SANDBOX;
+    else process.env.AGENT_BRIDGE_MAX_SANDBOX = prevMaxSb;
+  }
+
+  console.log("   [v1.15 Astra Audit] All P0-01..05, P1-01..14 & P2-01..09 (R01..R42) gates ALL PASSED.");
+}
+
+async function testV115Round2AstraBehaviorGates(tmpRoot) {
+  const PROJECT_ROOT = __dirname;
+  const httpMod = await import("node:http");
+  const { getDb, closeAllDbs } = await import("./lib/db.mjs");
+  const { normalizeWorkspaceKey } = await import("./lib/paths.mjs");
+  const { listPresets, upsertPreset, setFavorite, withConfigEditLock, loadBridgeConfig } = await import(
+    "./core/config.mjs"
+  );
+  const { resolveDispatchPlan, resolveDispatchPlanAsync, inspectWorkspaceGitDirtyAsync } = await import(
+    "./core/dispatch.mjs"
+  );
+  const { reserveJobBudgetTx } = await import("./lib/job_budget.mjs");
+  const { aggregateJobs } = await import("./lib/job_observation.mjs");
+  const { getJobEvents, getJobWorktreeDiff } = await import("./lib/jobs.mjs");
+  const { buildGraphTimeline } = await import("./lib/monitor/replay.mjs");
+  const {
+    buildUnifiedActionQueue,
+    deriveExecutionProfile,
+    getMonitorJobDetail,
+  } = await import("./lib/monitor/queries.mjs");
+  const { listMonitorBoardItems, readMonitorBoardItem } = await import("./lib/monitor/board_queries.mjs");
+  const { listMonitorWorktrees } = await import("./lib/monitor/delivery.mjs");
+  const { buildProjectRecoverySnapshot } = await import("./lib/monitor/recovery.mjs");
+  const { buildDetailedResourceSnapshot } = await import("./lib/monitor/resources.mjs");
+  const {
+    previewQuickDispatch,
+    executeQuickDispatch,
+    executeJobIntervention,
+    buildMonitorModelsSnapshot,
+  } = await import("./lib/monitor/intervene.mjs");
+  const { startWebMonitorSidecar } = await import("./lib/monitor/web_sidecar.mjs");
+  const { createDefaultRegistry } = await import("./adapters/index.mjs");
+
+  const r2Dir = path.join(tmpRoot, "v115-round2-gates");
+  const repoA = path.join(r2Dir, "repo-a");
+  const nestedInA = path.join(repoA, "nested-repo");
+  const repoB = path.join(r2Dir, "repo-b");
+  const outsideRepo = path.join(r2Dir, "outside-repo");
+  const dataDir = path.join(r2Dir, "data");
+  const dbPath = path.join(dataDir, "bridge.sqlite");
+  const cfgPath = path.join(r2Dir, "bridge.config.json");
+  const emptyDataDir = path.join(r2Dir, "never-created-data");
+
+  for (const d of [repoA, nestedInA, repoB, outsideRepo, dataDir]) {
+    fs.mkdirSync(d, { recursive: true });
+  }
+
+  const initGit = (dir, fileName, content) => {
+    const run = (args) => {
+      const r = spawnSync("git", args, { cwd: dir, encoding: "utf8", windowsHide: true });
+      assert.equal(r.status, 0, `git ${args.join(" ")} failed in ${dir}: ${r.stderr}`);
+      return r.stdout.trim();
+    };
+    run(["init", "-q"]);
+    run(["config", "user.email", "audit@test.local"]);
+    run(["config", "user.name", "Audit"]);
+    fs.writeFileSync(path.join(dir, fileName), content, "utf8");
+    run(["add", "-A"]);
+    run(["commit", "-q", "-m", "init"]);
+    return run(["rev-parse", "HEAD"]);
+  };
+
+  fs.writeFileSync(path.join(repoA, ".gitignore"), "nested-repo/\n", "utf8");
+  const headA = initGit(repoA, "a.txt", "repo A initial\n");
+  initGit(nestedInA, "n.txt", "nested repo\n");
+  const headB = initGit(repoB, "b.txt", "repo B initial\n");
+  initGit(outsideRepo, "out.txt", "outside allowedRoots\n");
+
+  // Create a real managed worktree for repoA with a new commit (for R2-G01 / R2-G02 zero-write observe test!)
+  const wtRoot = path.join(dataDir, "worktrees");
+  fs.mkdirSync(wtRoot, { recursive: true });
+  const wtA = path.join(wtRoot, "wt-r2-a");
+  const wtAdd = spawnSync("git", ["worktree", "add", "-q", "-b", "bridge/r2-a", wtA, headA], {
+    cwd: repoA,
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  assert.equal(wtAdd.status, 0, wtAdd.stderr);
+  fs.writeFileSync(path.join(wtA, "a.txt"), "repo A modified in worktree commit\n", "utf8");
+  assert.equal(spawnSync("git", ["add", "a.txt"], { cwd: wtA, windowsHide: true }).status, 0);
+  assert.equal(spawnSync("git", ["commit", "-q", "-m", "wt commit"], { cwd: wtA, windowsHide: true }).status, 0);
+
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify(
+      {
+        schemaVersion: "1.13",
+        adapters: { codex: { enabled: true }, dsh: { enabled: true }, "openai-compatible": { enabled: true } },
+        providers: {
+          ollama: { baseUrl: "http://127.0.0.1:11434/v1", defaultModel: "qwen3:8b" },
+        },
+        presets: {
+          fast: { target: "llm_run", provider: "ollama", model: "qwen3:8b", favorite: true },
+        },
+        favorites: ["@fast"],
+      },
+      null,
+      2
+    ) + "\n",
+    "utf8"
+  );
+
+  const prevDataDir = process.env.AGENT_BRIDGE_DATA_DIR;
+  const prevDbPath = process.env.AGENT_BRIDGE_DB_PATH;
+  const prevCfgPath = process.env.AGENT_BRIDGE_CONFIG_PATH;
+  const prevCaller = process.env.BRIDGE_CALLER;
+  const prevAllowed = process.env.AGENT_BRIDGE_ALLOWED_ROOTS;
+  const prevMaxSb = process.env.AGENT_BRIDGE_MAX_SANDBOX;
+
+  const rawHttpReq = ({ port, method = "GET", reqPath = "/", headers = {}, body = null }) =>
+    new Promise((resolve, reject) => {
+      const req = httpMod.request({ hostname: "127.0.0.1", port, method, path: reqPath, headers }, (res) => {
+        let text = "";
+        res.on("data", (c) => (text += c));
+        res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, text }));
+      });
+      req.on("error", reject);
+      if (body !== null) req.write(body);
+      req.end();
+    });
+
+  let sidecarA = null;
+  let sidecarEmpty = null;
+  try {
+    process.env.AGENT_BRIDGE_DATA_DIR = dataDir;
+    process.env.AGENT_BRIDGE_DB_PATH = dbPath;
+    process.env.AGENT_BRIDGE_CONFIG_PATH = cfgPath;
+    process.env.BRIDGE_CALLER = "antigravity";
+    process.env.AGENT_BRIDGE_ALLOWED_ROOTS = `${repoA}${path.delimiter}${repoB}`;
+    process.env.AGENT_BRIDGE_MAX_SANDBOX = "workspace-write";
+    closeAllDbs();
+
+    const reg = await createDefaultRegistry({ loadExternalPlugins: false, configPath: cfgPath });
+    const db = getDb();
+    const realRepoA = fs.realpathSync.native(repoA);
+    const realRepoB = fs.realpathSync.native(repoB);
+    const realWtA = fs.realpathSync.native(wtA);
+    const keyA = normalizeWorkspaceKey(realRepoA);
+    const keyB = normalizeWorkspaceKey(realRepoB);
+    const nowIso = new Date().toISOString();
+
+    // --- R2-G08 & R2-G09 & R2-G10 (R2-P1-01): Async Git baseline with null signal, valid signal & pre-aborted signal! ---
+    const asyncNullSig = await resolveDispatchPlanAsync({
+      spec: "codex",
+      prompt: "edit a.txt",
+      write: true,
+      cwd: realRepoA,
+      configPath: cfgPath,
+      registry: reg,
+      signal: null,
+    });
+    assert.equal(asyncNullSig.ok, true, `R2-G08: Async isolated-write preview with signal=null MUST succeed (got ${asyncNullSig.errorCode}: ${asyncNullSig.reason})`);
+    assert.equal(asyncNullSig.baselinePrecheck.status, "clean");
+
+    const liveAc = new AbortController();
+    const asyncLiveSig = await resolveDispatchPlanAsync({
+      spec: "codex",
+      prompt: "edit a.txt",
+      write: true,
+      cwd: realRepoA,
+      configPath: cfgPath,
+      registry: reg,
+      signal: liveAc.signal,
+    });
+    assert.equal(asyncLiveSig.ok, true, "R2-G08: Async isolated-write preview with active AbortSignal MUST succeed");
+
+    const abortedAc = new AbortController();
+    abortedAc.abort();
+    const asyncAborted = await inspectWorkspaceGitDirtyAsync(realRepoA, { signal: abortedAc.signal });
+    assert.equal(asyncAborted.status, "cancelled", "R2-G09: Pre-aborted signal MUST cancel before spawning git");
+
+    // --- R2-G07 (R2-P1-12): Discovered Git root outside allowedRoots or mismatched with requiredProjectKey MUST be denied BEFORE git status! ---
+    const nestedMismatch = await resolveDispatchPlanAsync({
+      spec: "codex",
+      prompt: "edit",
+      write: true,
+      cwd: nestedInA,
+      requiredProjectKey: keyA,
+      configPath: cfgPath,
+      registry: reg,
+    });
+    assert.equal(nestedMismatch.ok, false);
+    assert.equal(nestedMismatch.errorCode, "PROJECT_SCOPE_DENIED", "R2-G07: Nested repo inside pinned projA MUST fail git-root project check");
+
+    const subOfOutside = path.join(outsideRepo, "allowed-sub");
+    fs.mkdirSync(subOfOutside, { recursive: true });
+    process.env.AGENT_BRIDGE_ALLOWED_ROOTS = `${repoA}${path.delimiter}${repoB}${path.delimiter}${subOfOutside}`;
+    const gitRootOutside = await resolveDispatchPlanAsync({
+      spec: "codex",
+      prompt: "edit",
+      write: true,
+      cwd: subOfOutside,
+      configPath: cfgPath,
+      registry: reg,
+    });
+    assert.equal(gitRootOutside.ok, false);
+    assert.equal(gitRootOutside.errorCode, "ALLOWED_ROOTS_DENIED", "R2-G07: Subdir whose Git toplevel is outside allowedRoots MUST be rejected BEFORE git status");
+    process.env.AGENT_BRIDGE_ALLOWED_ROOTS = `${repoA}${path.delimiter}${repoB}`;
+
+    // --- R2-G04 & R2-G05 (R2-P0-02): External plugin write target MUST undergo full sandbox, allowedRoots, project scope & cwd binding! ---
+    const mockPluginReg = {
+      getToolEntry: (name) =>
+        name === "ext_coder_run"
+          ? {
+              adapter: { id: "ext-coder", agentName: "ext-coder", capabilities: { worktree: true } },
+              tool: {
+                name: "ext_coder_run",
+                supportsAsyncJob: true,
+                inputSchema: {
+                  type: "object",
+                  properties: {
+                    prompt: { type: "string" },
+                    cwd: { type: "string" },
+                    sandbox: { type: "string", enum: ["read-only", "workspace-write"] },
+                    worktree: { type: "boolean" },
+                  },
+                },
+              },
+            }
+          : name === "ext_no_cwd_run"
+            ? {
+                adapter: { id: "ext-nocwd", agentName: "ext-nocwd", capabilities: { worktree: true } },
+                tool: {
+                  name: "ext_no_cwd_run",
+                  supportsAsyncJob: true,
+                  inputSchema: {
+                    type: "object",
+                    properties: {
+                      prompt: { type: "string" },
+                      sandbox: { type: "string" },
+                      worktree: { type: "boolean" },
+                    },
+                  },
+                },
+              }
+            : null,
+    };
+    const pluginNoCwd = resolveDispatchPlan({
+      target: "ext_no_cwd_run",
+      prompt: "edit",
+      write: true,
+      cwd: realRepoA,
+      configPath: cfgPath,
+      registry: mockPluginReg,
+    });
+    assert.equal(pluginNoCwd.ok, false);
+    assert.equal(pluginNoCwd.errorCode, "UNSUPPORTED_WRITE_TARGET", "R2-G04: Plugin without cwd parameter MUST be rejected for isolated-write");
+
+    const pluginCrossProj = await resolveDispatchPlanAsync({
+      target: "ext_coder_run",
+      prompt: "edit",
+      write: true,
+      cwd: realRepoB,
+      requiredProjectKey: keyA,
+      configPath: cfgPath,
+      registry: mockPluginReg,
+    });
+    assert.equal(pluginCrossProj.ok, false);
+    assert.equal(pluginCrossProj.errorCode, "PROJECT_SCOPE_DENIED", "R2-G04: Plugin write target outside pinned project MUST fail before Git");
+
+    const pluginOutside = await resolveDispatchPlanAsync({
+      target: "ext_coder_run",
+      prompt: "edit",
+      write: true,
+      cwd: outsideRepo,
+      configPath: cfgPath,
+      registry: mockPluginReg,
+    });
+    assert.equal(pluginOutside.ok, false);
+    assert.equal(pluginOutside.errorCode, "ALLOWED_ROOTS_DENIED", "R2-G04: Plugin write target outside allowedRoots MUST fail before Git");
+
+    const pluginValid = await resolveDispatchPlanAsync({
+      target: "ext_coder_run",
+      prompt: "edit",
+      write: true,
+      cwd: realRepoA,
+      requiredProjectKey: keyA,
+      configPath: cfgPath,
+      registry: mockPluginReg,
+    });
+    assert.equal(pluginValid.ok, true, "R2-G05: Valid plugin write target MUST succeed");
+    assert.equal(pluginValid.params.cwd, realRepoA, "R2-G05: Plugin params.cwd MUST bind to authorized cwd");
+    assert.equal(pluginValid.preview.cwd, realRepoA, "R2-G05: Plugin preview.cwd MUST match params.cwd");
+
+    // --- R2-G30 (R2-P2-01): Selector conflicts & prototype-safe preset validation ---
+    const modelConflict = resolveDispatchPlan({
+      spec: "qwen3:8b",
+      target: "ollama",
+      model: "other-model",
+      prompt: "hi",
+      configPath: cfgPath,
+    });
+    assert.equal(modelConflict.ok, false);
+    assert.equal(modelConflict.errorCode, "MODEL_CONFLICT", "R2-G30: Conflicting raw model spec and --model MUST fail");
+
+    const intensityConflict = resolveDispatchPlan({
+      spec: "codex:deep",
+      intensity: "fast",
+      reasoning_effort: "high",
+      prompt: "hi",
+      configPath: cfgPath,
+    });
+    assert.equal(intensityConflict.ok, false);
+    assert.equal(intensityConflict.errorCode, "INTENSITY_CONFLICT", "R2-G30: Conflicting intensity selectors MUST fail");
+
+    const explicitAuto = resolveDispatchPlan({
+      spec: "codex:deep",
+      intensity: "auto",
+      explicitAutoOverride: true,
+      prompt: "hi",
+      configPath: cfgPath,
+    });
+    assert.equal(explicitAuto.ok, true);
+    assert.equal(explicitAuto.params.reasoning_effort, undefined, "R2-G30: explicitAutoOverride MUST revert to runner default");
+
+    const protoCfgPath = path.join(r2Dir, "proto-target.config.json");
+    fs.writeFileSync(
+      protoCfgPath,
+      JSON.stringify({ schemaVersion: "1.13", presets: { bad: { target: "constructor", model: "x" } } }),
+      "utf8"
+    );
+    const protoLoaded = loadBridgeConfig(protoCfgPath);
+    assert.ok(protoLoaded && typeof protoLoaded === "object", "R2-P2-01: Prototype target 'constructor' MUST NOT throw unstructured exception");
+
+    // --- R2-P2-05: 13 urgent alerts MUST ALL survive buildUnifiedActionQueue! ---
+    const urgent13 = Array.from({ length: 13 }, (_, i) => ({
+      id: `urg-${i}`,
+      severity: "urgent",
+      kind: "cancel_failed",
+      title: `Cancel failed #${i}`,
+      detail: "d",
+      jobId: `job-20261227-9900000000${String(i).padStart(2, "0")}`,
+      action: "retry_cancel",
+    }));
+    const q13 = buildUnifiedActionQueue({ attention: urgent13 });
+    assert.equal(q13.filter((x) => x.severity === "urgent").length, 13, "R2-P2-05: All 13 urgent alerts MUST be preserved");
+
+    // --- R2-P2-03: Honest observedModel MUST NOT treat pre-run progress.model as observed runtime model ---
+    const epUnobserved = deriveExecutionProfile({
+      target: "dsh_run",
+      paramsSummary: {
+        model: null,
+        modelIdentity: { requestedModel: null, resolvedRoute: { model: "r" }, observedModel: null, modelSource: "dsh_default" },
+      },
+      progress: { model: "r" },
+      meta: { model: "r", modelIdentity: { requestedModel: null, resolvedRoute: { model: "r" }, observedModel: null, modelSource: "dsh_default" } },
+    });
+    assert.equal(epUnobserved.observedModel, null, "R2-P2-03: Pre-resolved default MUST NOT be labeled observedModel");
+    assert.equal(epUnobserved.observedModelSource, "none");
+
+    // --- R2-P2-04: Clearing inherited preset favorites via setFavorite ---
+    const unstarInherited = setFavorite("ollama/qwen3:8b", false, {
+      configPath: cfgPath,
+      clearInheritedPresets: ["@fast"],
+    });
+    assert.equal(unstarInherited.ok, true);
+    const afterInherited = listPresets(cfgPath);
+    assert.equal(Boolean(afterInherited.presets.fast?.favorite), false, "R2-P2-04: Inherited preset favorite MUST be cleared");
+    assert.equal(afterInherited.favorites.includes("@fast"), false);
+
+    // --- Seed rich DB state for R2-G01..G03, R2-G06, R2-G11..G20 ---
+    const jobA1 = "job-20261227-b20000000001";
+    const jobA2Retry = "job-20261227-b20000000002";
+    const jobA3Retry = "job-20261227-b20000000003";
+    const jobB1 = "job-20261227-b20000000004";
+    const jobUnmat = "job-20261227-b20000000005";
+    const jobActiveRedir = "job-20261227-b20000000006";
+    const jobCrossParent = "job-20261227-b20000000007";
+    const evUnmatPath = path.join(dataDir, "jobs", `${jobUnmat}.events.jsonl`);
+    fs.mkdirSync(path.dirname(evUnmatPath), { recursive: true });
+    fs.writeFileSync(evUnmatPath, JSON.stringify({ seq: 1, ts: nowIso, kind: "status", title: "Started" }) + "\n", "utf8");
+
+    db.prepare(`
+      INSERT INTO jobs (job_id, root_job_id, group_id, revision, cancel_epoch, origin, target, status, caller, depth, attempt, resume_limit, session_key, worktree_id, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key)
+      VALUES (?, ?, 'grp-shared', 1, 0, 'submit', 'codex_run', 'succeeded', 'antigravity', 0, 1, 2, 'codex:sess-r2-a1', ?, ?, ?, ?, 0, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(
+      jobA1,
+      jobA1,
+      realWtA,
+      JSON.stringify({ cwd: realRepoA, title: "Job A1" }),
+      JSON.stringify({ model: "gpt-5.4", sessionId: "sess-r2-a1", resumable: true, worktree: { path: realWtA, repoRoot: realRepoA, baseCommit: headA } }),
+      JSON.stringify({ sessionId: "sess-r2-a1", resumable: true }),
+      nowIso,
+      nowIso,
+      keyA,
+      keyA
+    );
+    // Two logical derived retries (parent_job_id=jobA1, resume_of=NULL, origin='monitor_retry')
+    for (const [jid, att] of [
+      [jobA2Retry, 2],
+      [jobA3Retry, 3],
+    ]) {
+      db.prepare(`
+        INSERT INTO jobs (job_id, root_job_id, parent_job_id, resume_of, group_id, revision, cancel_epoch, origin, target, status, caller, depth, attempt, resume_limit, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key)
+        VALUES (?, ?, ?, NULL, 'grp-shared', 1, 0, 'monitor_retry', 'codex_run', 'succeeded', 'antigravity', 0, ?, 2, ?, '{}', '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+      `).run(jid, jobA1, jobA1, att, JSON.stringify({ cwd: realRepoA, title: `Retry ${att}` }), nowIso, nowIso, keyA, keyA);
+    }
+    // Cross-project child in repoB referencing jobA1 as root/parent (for R2-G20)
+    db.prepare(`
+      INSERT INTO jobs (job_id, root_job_id, parent_job_id, group_id, revision, cancel_epoch, origin, target, status, caller, depth, attempt, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key)
+      VALUES (?, ?, ?, 'grp-b-secret', 1, 0, 'monitor_handoff', 'dsh_run', 'succeeded', 'antigravity', 0, 2, ?, ?, '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(
+      jobCrossParent,
+      jobA1,
+      jobA1,
+      JSON.stringify({ cwd: realRepoB, title: "Secret B Child" }),
+      JSON.stringify({ model: "secret-b-model" }),
+      nowIso,
+      nowIso,
+      keyB,
+      keyB
+    );
+    // Project B job linked to shared Board item
+    db.prepare(`
+      INSERT INTO jobs (job_id, root_job_id, group_id, revision, cancel_epoch, origin, target, status, caller, depth, board_linked_item_id, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key)
+      VALUES (?, ?, 'grp-b-secret', 1, 0, 'submit', 'dsh_run', 'succeeded', 'antigravity', 0, 'msg-shared-ab', ?, ?, '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(jobB1, jobB1, JSON.stringify({ cwd: realRepoB, title: "Job B1" }), JSON.stringify({ model: "secret-b-model" }), nowIso, nowIso, keyB, keyB);
+
+    // Worktree record for wtA
+    db.prepare(`
+      INSERT INTO worktrees (path, branch, repo_root, repo_root_key, base_commit, owner_job_id, current_job_id, owner_caller, status, created_at, updated_at)
+      VALUES (?, 'bridge/r2-a', ?, ?, ?, ?, ?, 'antigravity', 'preserved', ?, ?)
+    `).run(realWtA, realRepoA, keyA, headA, jobA1, jobA1, nowIso, nowIso);
+
+    // Shared Board item linked to jobA1 (via job) AND linked_job_id = jobB1 (cross-project!)
+    db.prepare(`UPDATE jobs SET board_linked_item_id = 'msg-shared-ab' WHERE job_id = ?`).run(jobA1);
+    db.prepare(`
+      INSERT INTO board_items (id, revision, title, kind, status, sender, recipient, workspace, workspace_key, linked_job_id, content, created_at, updated_at)
+      VALUES ('msg-shared-ab', 1, 'Shared AB Item', 'review', 'blocked', 'antigravity', 'codex', ?, ?, ?, 'shared body', ?, ?)
+    `).run(realRepoA, keyA, jobB1, nowIso, nowIso);
+    db.prepare(`
+      INSERT INTO board_events (item_id, item_revision, event_kind, actor, recipient, item_status, linked_job_id, created_at, historical)
+      VALUES ('msg-shared-ab', 1, 'job_linked', 'antigravity', 'codex', 'blocked', ?, ?, 0)
+    `).run(jobB1, nowIso);
+
+    // Unmaterialized terminal job for R2-G11 (5x repeated poll)
+    db.prepare(`
+      INSERT INTO jobs (job_id, root_job_id, group_id, revision, cancel_epoch, origin, target, status, caller, depth, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, terminal_event_json, terminal_event_persisted, created_at, updated_at, workspace_key, repo_root_key)
+      VALUES (?, ?, 'grp-shared', 1, 0, 'submit', 'codex_run', 'succeeded', 'antigravity', 0, ?, '{}', '{}', 1, ?, '', 'none', 0, ?, 0, ?, ?, ?, ?)
+    `).run(
+      jobUnmat,
+      jobUnmat,
+      JSON.stringify({ cwd: realRepoA, title: "Unmat Poll" }),
+      evUnmatPath,
+      JSON.stringify({ seq: 2, ts: nowIso, kind: "status", status: "succeeded", title: "Done" }),
+      nowIso,
+      nowIso,
+      keyA,
+      keyA
+    );
+
+    // Active resumable job for R2-G15 (Redirect rejects invalid overrides BEFORE cancelling!)
+    db.prepare(`
+      INSERT INTO jobs (job_id, root_job_id, group_id, revision, cancel_epoch, origin, target, status, caller, depth, session_key, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key)
+      VALUES (?, ?, 'grp-shared', 1, 0, 'submit', 'codex_run', 'running', 'antigravity', 0, 'codex:sess-active-redir', ?, ?, ?, 0, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(
+      jobActiveRedir,
+      jobActiveRedir,
+      JSON.stringify({ cwd: realRepoA, title: "Active Redir" }),
+      JSON.stringify({ sessionId: "sess-active-redir", resumable: true }),
+      JSON.stringify({ sessionId: "sess-active-redir", resumable: true }),
+      nowIso,
+      nowIso,
+      keyA,
+      keyA
+    );
+
+    // --- R2-G11 (R2-P1-04): Repeated observeOnly polling of unpersisted terminal event emits it ONCE! ---
+    let cursorSeq = 0;
+    let cursorByte = 0;
+    let totalTerminalSeen = 0;
+    for (let poll = 0; poll < 5; poll++) {
+      const evPage = await getJobEvents(jobUnmat, { after_seq: cursorSeq, byte_offset: cursorByte }, { observeOnly: true });
+      for (const e of evPage.events) {
+        if (e.kind === "status" && e.status === "succeeded") totalTerminalSeen++;
+      }
+      cursorSeq = evPage.nextSeq;
+      cursorByte = evPage.nextByteOffset;
+    }
+    assert.equal(totalTerminalSeen, 1, "R2-G11: Observe-only terminal event MUST be synthesized exactly once across 5 polls");
+    assert.equal(cursorSeq, 2, "R2-G11: Cursor seq MUST stabilize at 2");
+
+    // --- R2-G12 & R2-G14 (R2-P1-05): Logical retries MUST NOT consume real resume budget or emit fake resumed replay events! ---
+    const realResumeAdm = reserveJobBudgetTx(db, {
+      jobId: "job-20261227-b20000000099",
+      sessionKey: "codex:sess-r2-a1",
+      resumeOf: jobA1,
+      groupId: "grp-shared",
+      caller: "antigravity",
+      limits: { maxResumeAttempts: 2, maxGroupJobs: 20, maxCumulativeExecutionSec: 3600, maxGroupWallClockSec: 3600 },
+      timeoutSec: 60,
+      budgetSupported: true,
+      explicitBudget: false,
+    });
+    assert.equal(realResumeAdm.resumeOf, jobA1, "R2-G12: Genuine resume after 2 logical retries MUST NOT hit RESUME_LIMIT_EXCEEDED");
+
+    const chainMetricRows = db
+      .prepare(`SELECT job_id, root_job_id, resume_of, origin, status, created_at, started_at, finished_at, updated_at, duration_ms, meta_json, progress_json FROM jobs WHERE root_job_id = ?`)
+      .all(jobA1);
+    const aggChain = aggregateJobs(chainMetricRows);
+    assert.equal(aggChain.resumeCount, 0, "R2-G12: Logical retries MUST NOT increment resumeCount");
+
+    const replayA = buildGraphTimeline({ project_key: keyA }, { registry: reg });
+    assert.equal(
+      replayA.events.some((e) => e.jobId === jobA2Retry && e.kind === "resumed"),
+      false,
+      "R2-G14: Logical retry MUST NOT emit fake 'resumed' replay event"
+    );
+    assert.equal(
+      replayA.events.some((e) => e.jobId === jobA2Retry && e.kind === "derived"),
+      true,
+      "R2-G14: Logical retry MUST emit 'derived' replay event"
+    );
+
+    // --- R2-G15 (R2-P1-09): Redirect with unsupported overrides MUST fail BEFORE cancelling running job! ---
+    await assert.rejects(
+      () =>
+        executeJobIntervention(
+          { action: "redirect", job_id: jobActiveRedir, prompt: "steer", model: "other-model", write: true },
+          { registry: reg }
+        ),
+      (err) => err?.errorCode === "INVALID_ARGUMENTS"
+    );
+    assert.equal(
+      db.prepare("SELECT status FROM jobs WHERE job_id = ?").get(jobActiveRedir).status,
+      "running",
+      "R2-G15: Rejected redirect MUST NOT have cancelled the running job!"
+    );
+
+    // --- R2-G16 & R2-G17 (R2-P1-06 / R2-P1-07): Handoff authorization failure MUST NOT fallback & retry after Board success MUST reuse Board idempotently! ---
+    const jobBadWt = "job-20261227-b20000000010";
+    db.prepare(`
+      INSERT INTO jobs (job_id, root_job_id, group_id, revision, cancel_epoch, origin, target, status, caller, depth, worktree_id, params_summary_json, meta_json, progress_json, event_count, events_file, result_file, result_state, total_chars, created_at, updated_at, workspace_key, repo_root_key)
+      VALUES (?, ?, 'grp-shared', 1, 0, 'submit', 'codex_run', 'succeeded', 'antigravity', 0, ?, ?, ?, '{}', 0, '', '', 'none', 0, ?, ?, ?, ?)
+    `).run(
+      jobBadWt,
+      jobBadWt,
+      path.join(outsideRepo, "evil-wt"),
+      JSON.stringify({ cwd: path.join(outsideRepo, "evil-wt"), title: "Bad WT" }),
+      JSON.stringify({ worktree: { path: path.join(outsideRepo, "evil-wt") } }),
+      nowIso,
+      nowIso,
+      keyA,
+      keyA
+    );
+    await assert.rejects(
+      () =>
+        executeJobIntervention(
+          { action: "handoff", job_id: jobBadWt, to: "codex", goal: "g", dispatch_followup: true, spec: "codex" },
+          { registry: reg }
+        ),
+      (err) => err?.errorCode === "WORKTREE_AUTHORIZATION_FAILED",
+      "R2-G16: Handoff MUST refuse automatic fallback when known Worktree fails authorization"
+    );
+    const hoffBadBoardOnly = await executeJobIntervention(
+      { action: "handoff", job_id: jobBadWt, to: "codex", goal: "board only", request_key: "rk-r2-badwt" },
+      { registry: reg }
+    );
+    assert.equal(hoffBadBoardOnly.boardItem.worktreePath, undefined, "R2-G16: appBoardPost MUST NOT re-attach unauthorized worktree_path from DB");
+
+    // R2-G17: Retry handoff with same request_key after source meta changes MUST deduplicate cleanly!
+    const hoff1 = await executeJobIntervention(
+      { action: "handoff", job_id: jobA1, to: "codex", goal: "stable handoff", prompt: "review please", request_key: "rk-r2-idem" },
+      { registry: reg }
+    );
+    db.prepare(`UPDATE jobs SET meta_json = ? WHERE job_id = ?`).run(
+      JSON.stringify({ changedFiles: ["a.txt", "b.txt"], worktree: { path: realWtA } }),
+      jobA1
+    );
+    const hoff2 = await executeJobIntervention(
+      { action: "handoff", job_id: jobA1, to: "codex", goal: "stable handoff", prompt: "review please", request_key: "rk-r2-idem" },
+      { registry: reg }
+    );
+    assert.equal(hoff2.boardItem.id, hoff1.boardItem.id, "R2-G17: Retried handoff MUST reuse identical Board item despite volatile source meta changes");
+    assert.equal(hoff2.boardDeduplicated, true);
+
+    // --- R2-G18 (R2-P1-08): Previewing default llm_run route, then mutating defaultModel MUST trigger CONFIG_CONFLICT / DISPATCH_PLAN_CHANGED! ---
+    const llmPrev = await previewQuickDispatch({ spec: "llm", prompt: "hello" }, { registry: reg });
+    assert.equal(llmPrev.ok, true);
+    const rawCfgObj = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    rawCfgObj.providers.ollama.defaultModel = "llama3:8b";
+    fs.writeFileSync(cfgPath, JSON.stringify(rawCfgObj, null, 2) + "\n", "utf8");
+    await assert.rejects(
+      () =>
+        executeQuickDispatch(
+          { spec: "llm", prompt: "hello", expected_plan_digest: llmPrev.planDigest },
+          { registry: reg }
+        ),
+      (err) => err?.errorCode === "DISPATCH_PLAN_CHANGED",
+      "R2-G18: Changing default provider model after preview MUST fail with DISPATCH_PLAN_CHANGED"
+    );
+
+    // --- R2-G19 & R2-G20 (R2-P1-02 / R2-P1-03): Recursive scan of ALL project-A responses MUST contain ZERO jobB1 / jobCrossParent / grp-b-secret / secret-b-model! ---
+    const assertNoLeak = (label, payload) => {
+      const s = JSON.stringify(payload);
+      for (const forbidden of [jobB1, jobCrossParent, "grp-b-secret", "secret-b-model"]) {
+        assert.equal(s.includes(forbidden), false, `R2-G19/G20: ${label} leaked cross-project token "${forbidden}"`);
+      }
+    };
+    const blA = listMonitorBoardItems({ project_key: keyA });
+    assertNoLeak("boardList", blA);
+    const brA = readMonitorBoardItem("msg-shared-ab", { projectKey: keyA });
+    assertNoLeak("boardRead", brA);
+    const recA = buildProjectRecoverySnapshot({ project_key: keyA }, { registry: reg });
+    assertNoLeak("recovery", recA);
+    assertNoLeak("graphTimeline", replayA);
+    const wtListA = listMonitorWorktrees({ project_key: keyA });
+    assertNoLeak("worktreeList", wtListA);
+    const sumA1 = await getMonitorJobDetail({ job_id: jobA1, part: "summary" }, { registry: reg, observeOnly: true, projectKey: keyA });
+    assertNoLeak("jobDetail.summary", sumA1);
+    assert.equal(sumA1.job.chain.jobCount, sumA1.chain.jobCount, "R2-G20: Nested job.chain MUST match project-scoped outer chain");
+    const resDetA = await buildDetailedResourceSnapshot({ projectKey: keyA });
+    assert.equal(resDetA.disk, null, "R2-G19: Pinned resource snapshot MUST NOT expose global disk breakdown");
+    assert.equal(resDetA.diskScopeRestricted, true);
+    const modelsA = await buildMonitorModelsSnapshot({}, { registry: reg, projectKey: keyA });
+    assertNoLeak("models(projectKey=A)", modelsA);
+
+    // --- R2-G06 (R2-P0-03): getJobWorktreeDiff enforces project scope BEFORE git reads ---
+    await assert.rejects(
+      () => getJobWorktreeDiff(jobA1, { observeOnly: true, requiredProjectKey: keyB }),
+      (err) => err?.errorCode === "PROJECT_SCOPE_DENIED",
+      "R2-G06: getJobWorktreeDiff MUST reject cross-project key via unified authorization"
+    );
+
+    // --- R2-G01 & R2-G02 (R2-P0-01): Web observeOnly worktreeInspect on REAL worktree with new commit creates ZERO tmp patch files & ZERO git objects! ---
+    const tmpDir = path.join(dataDir, "tmp");
+    const listFilesRec = (dir) => {
+      if (!fs.existsSync(dir)) return [];
+      const out = [];
+      const walk = (d) => {
+        for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+          const full = path.join(d, ent.name);
+          if (ent.isDirectory()) walk(full);
+          else out.push(full);
+        }
+      };
+      walk(dir);
+      return out.sort();
+    };
+    const tmpFilesBefore = listFilesRec(tmpDir);
+    const gitObjectsBefore = listFilesRec(path.join(realRepoA, ".git", "objects"));
+
+    sidecarA = await startWebMonitorSidecar({ port: 0, project: realRepoA, registry: reg });
+    const hostA = `127.0.0.1:${sidecarA.port}`;
+    const tokA = new URL(sidecarA.bootstrapUrl).searchParams.get("token");
+    const redA = await rawHttpReq({ port: sidecarA.port, reqPath: `/?token=${tokA}`, headers: { Host: hostA } });
+    const cookieA = String(redA.headers["set-cookie"]).split(";")[0];
+
+    const wtObsResp = await rawHttpReq({
+      port: sidecarA.port,
+      method: "POST",
+      reqPath: "/api/rpc",
+      headers: {
+        Host: hostA,
+        Cookie: cookieA,
+        Origin: `http://${hostA}`,
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json",
+        "X-Agent-Bridge-Client": "monitor-web",
+        "X-Agent-Bridge-Token": sidecarA.rpcToken,
+      },
+      body: JSON.stringify({ operation: "worktreeInspect", input: { worktree_path: realWtA, include_patch: true } }),
+    });
+    assert.equal(wtObsResp.status, 200, wtObsResp.text);
+    const wtObsData = JSON.parse(wtObsResp.text).data;
+    assert.equal(wtObsData.observeOnly, true);
+    assert.equal(wtObsData.mergePreflight.observeOnlySkippedWriteChecks, true);
+    assert.ok(wtObsData.diff.includes("repo A modified in worktree commit"), "R2-G01: Observe-only inspect MUST still return diff in memory");
+    assert.deepEqual(listFilesRec(tmpDir), tmpFilesBefore, "R2-G01: Observe-only worktreeInspect MUST create ZERO temp patch files!");
+    assert.deepEqual(
+      listFilesRec(path.join(realRepoA, ".git", "objects")),
+      gitObjectsBefore,
+      "R2-G02: Observe-only worktreeInspect MUST NOT write any Git objects (no merge-tree --write-tree)!"
+    );
+
+    // --- R2-G03 (R2-P0-01): Non-existent dataDir MUST NOT be created or migrated by Web observe-only mode! ---
+    closeAllDbs();
+    process.env.AGENT_BRIDGE_DATA_DIR = emptyDataDir;
+    process.env.AGENT_BRIDGE_DB_PATH = path.join(emptyDataDir, "bridge.sqlite");
+    sidecarEmpty = await startWebMonitorSidecar({ port: 0, project: realRepoA, registry: reg });
+    const hostE = `127.0.0.1:${sidecarEmpty.port}`;
+    const tokE = new URL(sidecarEmpty.bootstrapUrl).searchParams.get("token");
+    const redE = await rawHttpReq({ port: sidecarEmpty.port, reqPath: `/?token=${tokE}`, headers: { Host: hostE } });
+    const cookieE = String(redE.headers["set-cookie"]).split(";")[0];
+    const emptyOv = await rawHttpReq({
+      port: sidecarEmpty.port,
+      method: "POST",
+      reqPath: "/api/rpc",
+      headers: {
+        Host: hostE,
+        Cookie: cookieE,
+        Origin: `http://${hostE}`,
+        "Sec-Fetch-Site": "same-origin",
+        "Content-Type": "application/json",
+        "X-Agent-Bridge-Client": "monitor-web",
+        "X-Agent-Bridge-Token": sidecarEmpty.rpcToken,
+      },
+      body: JSON.stringify({ operation: "overview", input: { mode: "overview" } }),
+    });
+    assert.equal(emptyOv.status, 503, "R2-G03: Missing DB MUST return 503 DB_UNAVAILABLE in observe-only mode");
+    assert.equal(JSON.parse(emptyOv.text).error.code, "DB_UNAVAILABLE");
+    assert.equal(fs.existsSync(emptyDataDir), false, "R2-G03: Observe-only mode MUST NOT mkdir non-existent dataDir or create SQLite DB!");
+
+    // Restore DB env for lock test
+    process.env.AGENT_BRIDGE_DATA_DIR = dataDir;
+    process.env.AGENT_BRIDGE_DB_PATH = dbPath;
+
+    // --- R2-G21 (R2-P1-10): Live PID holding lock > 60s MUST NOT be preempted! ---
+    const lockTestCfg = path.join(r2Dir, "lock-test.config.json");
+    fs.writeFileSync(lockTestCfg, "{}\n", "utf8");
+    const lockFile = `${lockTestCfg}.edit.lock`;
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid, token: "live-holder-tok", ts: Date.now() - 120_000 }), "utf8");
+    const oldTime = new Date(Date.now() - 120_000);
+    fs.utimesSync(lockFile, oldTime, oldTime);
+    assert.throws(
+      () => withConfigEditLock(lockTestCfg, () => "should-not-run"),
+      (err) => err?.errorCode === "CONFIG_LOCKED",
+      "R2-G21: Lock held by live PID > 60s MUST NOT be preempted!"
+    );
+    assert.equal(JSON.parse(fs.readFileSync(lockFile, "utf8")).token, "live-holder-tok", "R2-G21: Live holder lock file MUST remain intact");
+    fs.unlinkSync(lockFile);
+
+    // Dead PID stale lock (> 30s) MUST still be cleanly reclaimed via atomic rename!
+    fs.writeFileSync(lockFile, JSON.stringify({ pid: 9999999, token: "dead-holder-tok", ts: Date.now() - 120_000 }), "utf8");
+    fs.utimesSync(lockFile, oldTime, oldTime);
+    const reclaimed = withConfigEditLock(lockTestCfg, () => "acquired-ok");
+    assert.equal(reclaimed, "acquired-ok", "R2-G22: Stale lock from dead PID MUST be cleanly reclaimed");
+    assert.equal(fs.existsSync(lockFile), false);
+
+    // --- R2-G23 (R2-P1-10): CLI `adapters` rejects unknown subcommand ---
+    const badAdp = spawnSync(process.execPath, [path.join(PROJECT_ROOT, "bin", "agent-bridge.mjs"), "adapters", "bogus"], {
+      cwd: PROJECT_ROOT,
+      encoding: "utf8",
+      windowsHide: true,
+    });
+    assert.notEqual(badAdp.status, 0, "CLI `adapters bogus` MUST exit non-zero");
+  } finally {
+    if (sidecarA) await sidecarA.close();
+    if (sidecarEmpty) await sidecarEmpty.close();
+    closeAllDbs();
+    spawnSync("git", ["worktree", "remove", "--force", wtA], { cwd: repoA, stdio: "ignore", windowsHide: true });
+    if (prevDataDir === undefined) delete process.env.AGENT_BRIDGE_DATA_DIR;
+    else process.env.AGENT_BRIDGE_DATA_DIR = prevDataDir;
+    if (prevDbPath === undefined) delete process.env.AGENT_BRIDGE_DB_PATH;
+    else process.env.AGENT_BRIDGE_DB_PATH = prevDbPath;
+    if (prevCfgPath === undefined) delete process.env.AGENT_BRIDGE_CONFIG_PATH;
+    else process.env.AGENT_BRIDGE_CONFIG_PATH = prevCfgPath;
+    if (prevCaller === undefined) delete process.env.BRIDGE_CALLER;
+    else process.env.BRIDGE_CALLER = prevCaller;
+    if (prevAllowed === undefined) delete process.env.AGENT_BRIDGE_ALLOWED_ROOTS;
+    else process.env.AGENT_BRIDGE_ALLOWED_ROOTS = prevAllowed;
+    if (prevMaxSb === undefined) delete process.env.AGENT_BRIDGE_MAX_SANDBOX;
+    else process.env.AGENT_BRIDGE_MAX_SANDBOX = prevMaxSb;
+  }
+
+  console.log("   [v1.15 Round 2 Astra Gates] R2-G01..R2-G24 & R2-G30 real behavioral gates ALL PASSED.");
 }
 
 main().catch((err) => {

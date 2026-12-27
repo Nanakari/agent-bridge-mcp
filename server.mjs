@@ -48,6 +48,13 @@ import {
   returnMonitorWorktree,
   cleanupMonitorWorktree,
 } from "./lib/monitor/delivery.mjs";
+import {
+  buildMonitorModelsSnapshot,
+  previewQuickDispatch,
+  executeQuickDispatch,
+  managePresetsFromMonitor,
+  executeJobIntervention,
+} from "./lib/monitor/intervene.mjs";
 import { BUILTIN_ADAPTERS, getDefaultRegistry } from "./adapters/index.mjs";
 import {
   migrateLegacyJsonBoardToSqlite,
@@ -850,12 +857,32 @@ const UI_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
-        mode: { type: "string", enum: ["legacy", "overview", "resources", "recovery"], description: "Snapshot projection mode (default: legacy)." },
+        mode: {
+          type: "string",
+          enum: ["legacy", "overview", "resources", "recovery", "models", "dispatch_preview"],
+          description: "Snapshot projection mode (default: legacy).",
+        },
         group_id: { type: "string", pattern: GROUP_PATTERN, description: "Filter by exact case-sensitive group_id (overview mode)." },
         ungrouped: { type: "boolean", description: "Show only jobs without a group_id (mutually exclusive with group_id)." },
         project_key: { type: "string", description: "Optional canonical project/repo key filter (overview/recovery mode)." },
         workspace: { type: "string", description: "Optional workspace path filter (overview/recovery mode)." },
         force_disk_refresh: { type: "boolean", description: "Force fresh disk scan when mode='resources'." },
+        adapter: { type: "string", description: "Optional adapter filter when mode='models'." },
+        capability: { type: "string", description: "Optional capability filter when mode='models'." },
+        refresh: { type: "boolean", description: "Force live model catalog probe when mode='models'." },
+        include_unavailable: { type: "boolean", description: "Include unavailable models when mode='models'." },
+        spec: { type: "string", description: "Selector shortcut (@preset[:intensity]|runner[:intensity]|model) when mode='dispatch_preview'." },
+        prompt: { type: "string", description: "Draft prompt when mode='dispatch_preview'." },
+        target: { type: "string", description: "Explicit target tool when mode='dispatch_preview'." },
+        model: { type: "string", description: "Explicit model override when mode='dispatch_preview'." },
+        provider: { type: "string", description: "Explicit provider override when mode='dispatch_preview'." },
+        intensity: { type: "string", description: "Requested semantic or native intensity when mode='dispatch_preview'." },
+        explicit_auto_override: { type: "boolean", description: "Explicitly override spec/preset intensity back to runner default when intensity='auto'." },
+        write: { type: "boolean", description: "Preview isolated-write mode when mode='dispatch_preview'." },
+        cwd: { type: "string", description: "Target working directory when mode='dispatch_preview'." },
+        timeout_sec: { type: "integer", minimum: 5, maximum: 1800, description: "Optional timeout override when mode='dispatch_preview'." },
+        job_title: { type: "string", description: "Optional job title when mode='dispatch_preview'." },
+        allow_default_intensity: { type: "boolean", description: "Explicitly allow runner default fallback on unsupported intensity when mode='dispatch_preview'." },
         cursor: { type: "string", description: "Keyset pagination cursor returned by previous overview snapshot." },
         job_id: { type: "string", description: "Currently selected job ID." },
         after_seq: { type: "integer", minimum: 0, description: "Incremental event cursor (legacy mode)." },
@@ -1140,6 +1167,115 @@ const UI_TOOLS = [
         job_id: { type: "string", description: "Source job ID with captured session_id." },
         prompt: { type: "string", description: "Optional continuation prompt." },
         timeout_sec: { type: "integer", minimum: 5, maximum: 1800, description: "Optional timeout override." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_preset_manage",
+    description: "App-only locked, hash-checked preset and favorite editor for the Monitor UI.",
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+    inputSchema: {
+      type: "object",
+      required: ["action"],
+      properties: {
+        action: { type: "string", enum: ["upsert", "delete", "favorite"] },
+        name: { type: "string", description: "Preset name (without @) for upsert/delete." },
+        spec: {
+          type: "object",
+          properties: {
+            target: { type: "string" },
+            provider: { type: "string" },
+            model: { type: "string" },
+            intensity: { type: "string" },
+            reasoning_effort: { type: "string" },
+            effort: { type: "string" },
+            label: { type: "string" },
+            description: { type: "string" },
+            favorite: { type: "boolean" },
+          },
+          additionalProperties: false,
+        },
+        entry: { type: "string", description: "Favorite entry (@preset or canonicalId) for favorite action." },
+        enabled: { type: "boolean", description: "Set favorite on/off (default: true)." },
+        clear_inherited_presets: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of preset names/aliases whose favorite star should also be cleared when unstarring a model.",
+        },
+        expected_raw_hash: { type: "string", description: "Optimistic concurrency hash from latest models/presets read." },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_quick_dispatch",
+    description: "App-only Quick Dispatch endpoint using shared core/dispatch.mjs (default read-only, optional isolated-write).",
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+    inputSchema: {
+      type: "object",
+      required: ["prompt"],
+      properties: {
+        spec: { type: "string" },
+        prompt: { type: "string" },
+        target: { type: "string" },
+        model: { type: "string" },
+        provider: { type: "string" },
+        intensity: { type: "string" },
+        explicit_auto_override: { type: "boolean" },
+        reasoning_effort: { type: "string" },
+        effort: { type: "string" },
+        write: { type: "boolean" },
+        cwd: { type: "string" },
+        timeout_sec: { type: "integer", minimum: 5, maximum: 1800 },
+        group_id: { type: "string", pattern: GROUP_PATTERN },
+        job_title: { type: "string" },
+        allow_default_intensity: { type: "boolean" },
+        expected_raw_hash: { type: "string", description: "Optimistic config rawHash captured at preview time." },
+        expected_plan_digest: { type: "string", description: "Resolved dispatch plan digest captured at preview time." },
+        request_key: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "app_job_intervene",
+    description: "App-only 4-action real-time intervention endpoint (resume | redirect | retry | handoff).",
+    _meta: {
+      ui: { visibility: ["app"] },
+    },
+    inputSchema: {
+      type: "object",
+      required: ["action", "job_id"],
+      properties: {
+        action: { type: "string", enum: ["resume", "redirect", "retry", "handoff"] },
+        job_id: { type: "string" },
+        prompt: { type: "string" },
+        spec: { type: "string" },
+        target: { type: "string" },
+        model: { type: "string" },
+        provider: { type: "string" },
+        intensity: { type: "string" },
+        explicit_auto_override: { type: "boolean" },
+        reasoning_effort: { type: "string" },
+        effort: { type: "string" },
+        write: { type: "boolean" },
+        cwd: { type: "string" },
+        timeout_sec: { type: "integer", minimum: 5, maximum: 1800 },
+        group_id: { type: "string", pattern: GROUP_PATTERN },
+        job_title: { type: "string" },
+        to: { type: "string", enum: AGENT_RECIPIENTS },
+        goal: { type: "string" },
+        dispatch_followup: { type: "boolean" },
+        fallback_relaunch: { type: "boolean" },
+        allow_default_intensity: { type: "boolean" },
+        expected_raw_hash: { type: "string", description: "Optimistic config rawHash captured at preview time." },
+        expected_plan_digest: { type: "string", description: "Resolved dispatch plan digest captured at preview time." },
+        request_key: { type: "string" },
       },
       additionalProperties: false,
     },
@@ -1474,10 +1610,38 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
       };
     }
     case "app_monitor_snapshot": {
+      if (args.mode === "models") {
+        const out = await buildMonitorModelsSnapshot(args, { registry, signal });
+        return {
+          _mcpStructured: {
+            text: JSON.stringify({
+              returnedCount: out.returnedCount,
+              presetCount: out.presets?.length || 0,
+              rawHash: out.rawHash,
+            }),
+            structuredContent: out,
+          },
+        };
+      }
+      if (args.mode === "dispatch_preview") {
+        const out = await previewQuickDispatch(args, { registry, signal });
+        return {
+          _mcpStructured: {
+            text: JSON.stringify({
+              ok: out.ok,
+              target: out.target || null,
+              callable: out.callable ?? false,
+              errorCode: out.errorCode || null,
+            }),
+            structuredContent: out,
+          },
+        };
+      }
       if (args.mode === "resources") {
         const out = await buildDetailedResourceSnapshot({
           forceDiskRefresh: Boolean(args.force_disk_refresh),
           globalSummary: getJobsSummary(),
+          signal,
         });
         return {
           _mcpStructured: {
@@ -1485,7 +1649,7 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
               serverRssMB: out.serverRssMB,
               workerTotalRssMB: out.workers.totalRssMB,
               childTotalRssMB: out.children.totalRssMB,
-              diskTotalMB: out.disk.totalMB,
+              diskTotalMB: out.disk?.totalMB ?? null,
             }),
             structuredContent: out,
           },
@@ -1678,6 +1842,33 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
         },
       };
     }
+    case "app_preset_manage": {
+      const out = managePresetsFromMonitor(args);
+      return {
+        _mcpStructured: {
+          text: JSON.stringify({ ok: out.ok, rawHash: out.rawHash }),
+          structuredContent: out,
+        },
+      };
+    }
+    case "app_quick_dispatch": {
+      const out = await executeQuickDispatch(args, { registry, signal });
+      return {
+        _mcpStructured: {
+          text: JSON.stringify({ ok: out.ok, jobId: out.jobId, status: out.status }),
+          structuredContent: out,
+        },
+      };
+    }
+    case "app_job_intervene": {
+      const out = await executeJobIntervention(args, { registry, signal });
+      return {
+        _mcpStructured: {
+          text: JSON.stringify({ ok: out.ok, action: out.action, mode: out.mode, jobId: out.jobId || null }),
+          structuredContent: out,
+        },
+      };
+    }
     case "board_post":
       return postBoardItem(args);
     case "board_list":
@@ -1850,11 +2041,18 @@ async function handleRequest(msg) {
         }
         // Reserve at admission, before dispatch, including Wait-then-Promote
         // and any blocking plugin. Control calls may use all 16 slots.
-        // P1-12: `model_list` with `refresh=true` performs external HTTP/CLI probing -> route to general pool,
-        // never consume the 4 reserved control slots!
+        // P1-12 / P1-10: External network/CLI probes, Git write previews, and forced disk scans MUST use the general pool,
+        // NEVER consuming the 4 reserved control slots needed by `job_cancel` / `job_status`!
         const generalLimit = MAX_CONCURRENT_SYNC_CALLS - CONTROL_RESERVE;
+        const isHeavyMonitorOp =
+          toolName === "app_monitor_snapshot" &&
+          ((toolArgs?.mode === "models" && Boolean(toolArgs?.refresh)) ||
+            (toolArgs?.mode === "dispatch_preview" && Boolean(toolArgs?.write)) ||
+            (toolArgs?.mode === "resources" && Boolean(toolArgs?.force_disk_refresh)));
         const isControlCall =
-          CONTROL_TOOLS.has(toolName) && !(toolName === "model_list" && Boolean(toolArgs?.refresh));
+          CONTROL_TOOLS.has(toolName) &&
+          !(toolName === "model_list" && Boolean(toolArgs?.refresh)) &&
+          !isHeavyMonitorOp;
         const general = !isControlCall;
         if (general && activeGeneralSyncCount >= generalLimit) {
           sendError(id, -32000, `${toolName} overloaded: general sync capacity (${generalLimit}) reached. ${CONTROL_RESERVE} slots reserved for control requests. Retry later.`);

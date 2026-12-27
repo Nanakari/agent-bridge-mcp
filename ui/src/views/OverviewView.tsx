@@ -8,6 +8,7 @@ import {
   type DetailTab,
   type GroupStats,
   type MonitorJob,
+  type UnifiedActionItem,
 } from "../contracts/monitor.ts";
 import type { MonitorState } from "../state/store.ts";
 import { PixelBadge } from "../visual/PixelBadge.tsx";
@@ -15,6 +16,7 @@ import { PixelBadge } from "../visual/PixelBadge.tsx";
 export interface OverviewViewProps {
   state: MonitorState;
   effectiveTheme: "light" | "dark";
+  observeOnly?: boolean;
   onOpenJob: (jobId: string, tab?: DetailTab) => void;
   onFocusGroup: (groupId: string) => void;
   onToggleChain: (rootJobId: string) => void;
@@ -24,6 +26,8 @@ export interface OverviewViewProps {
   onRetryCancel: (jobId: string) => void;
   onRefreshResources: (forceDisk: boolean) => void;
   onCloseResources: () => void;
+  onOpenQuickDispatch?: () => void;
+  onShowConfigHelp?: () => void;
 }
 
 interface LineageGroup {
@@ -100,6 +104,7 @@ function BudgetMeter({ group }: { group: GroupStats }) {
 export function OverviewView({
   state,
   effectiveTheme,
+  observeOnly = false,
   onOpenJob,
   onFocusGroup,
   onToggleChain,
@@ -109,6 +114,8 @@ export function OverviewView({
   onRetryCancel,
   onRefreshResources,
   onCloseResources,
+  onOpenQuickDispatch,
+  onShowConfigHelp,
 }: OverviewViewProps) {
   const jobs = state.jobOrder.map((id) => state.jobsById.get(id)).filter((j): j is MonitorJob => Boolean(j));
   const activeAgents = state.activeJobIds
@@ -168,27 +175,109 @@ export function OverviewView({
 
   const lineages = groupByLineage(jobs);
 
-  const handleAttentionClick = (item: AttentionItem) => {
+  const handleUnifiedActionClick = (item: UnifiedActionItem) => {
+    if (item.action === "config_help") {
+      onShowConfigHelp?.();
+      return;
+    }
     if (item.action === "retry_cancel" && item.jobId) {
+      if (observeOnly) {
+        onOpenJob(item.jobId, "summary");
+        return;
+      }
       onRetryCancel(item.jobId);
+      return;
+    }
+    if (item.action === "open_delivery") {
+      onGoDelivery();
+      return;
+    }
+    if (item.action === "open_board") {
+      onGoBoard(item.boardItemId);
       return;
     }
     if (item.action === "focus_group" && item.groupId) {
       onFocusGroup(item.groupId);
       return;
     }
+    if (item.action === "open_diff" && item.jobId) {
+      onOpenJob(item.jobId, "diff");
+      return;
+    }
     if (item.jobId) {
-      const tab: DetailTab =
-        item.action === "open_diff"
-          ? "diff"
-          : item.action === "open_output"
-            ? "output"
-            : item.action === "resume"
-              ? "summary"
-              : "summary";
-      onOpenJob(item.jobId, tab);
+      onOpenJob(item.jobId, "summary");
     }
   };
+
+  const renderExecutionChips = (j: MonitorJob) => {
+    const ep = j.executionProfile;
+    const modelText = ep?.displayModel || j.meta?.model || j.progress?.model || j.paramsSummary?.model || null;
+    const effortText = ep?.reasoning?.supported
+      ? ep.reasoning.value
+        ? `强度:${ep.reasoning.value}`
+        : "强度:默认"
+      : null;
+    const sandboxText = ep?.sandbox || j.meta?.effectiveSandbox || j.paramsSummary?.sandbox || null;
+    // P2-02: Judge write capability strictly by effective sandbox — NEVER label a read-only Worktree inspection as write!
+    const isWrite =
+      ep?.isWriteCapable !== undefined
+        ? ep.isWriteCapable
+        : sandboxText === "workspace-write" || sandboxText === "danger-full-access";
+    if (!modelText && !effortText && !sandboxText) return null;
+    return (
+      <span class="exec-chips">
+        {ep?.preset ? <span class="mini-tag mono">{ep.preset}</span> : null}
+        {modelText ? (
+          <span
+            class="mini-tag mono"
+            title={
+              ep
+                ? `请求: ${ep.requestedModel || "-"} | 解析: ${ep.resolvedModel || "-"} | 实测: ${ep.observedModel || "未知"}`
+                : modelText
+            }
+          >
+            {modelText}
+          </span>
+        ) : null}
+        {effortText ? <span class="mini-tag">{effortText}</span> : null}
+        {sandboxText ? (
+          <span class={`mini-tag ${isWrite ? "warn" : ""}`}>
+            {isWrite ? (j.hasWorktree ? "Worktree写入" : sandboxText) : j.hasWorktree ? "只读 · Worktree" : "只读"}
+          </span>
+        ) : null}
+      </span>
+    );
+  };
+
+  const unifiedActions: UnifiedActionItem[] =
+    state.actionQueue && state.actionQueue.length > 0
+      ? state.actionQueue
+      : state.attention.map((a: AttentionItem) => ({
+          id: a.id,
+          entityKey: a.jobId ? `job:${a.jobId}` : a.boardItemId ? `board:${a.boardItemId}` : `global:${a.kind}`,
+          severity: a.severity,
+          source: "attention" as const,
+          kind: a.kind,
+          title: a.title,
+          detail: a.detail,
+          action:
+            a.action === "retry_cancel"
+              ? "retry_cancel"
+              : a.action === "open_diff"
+                ? "open_diff"
+                : a.action === "focus_group"
+                  ? "focus_group"
+                  : "open_job",
+          ctaLabel:
+            a.action === "retry_cancel"
+              ? "重试取消"
+              : a.action === "open_diff"
+                ? "查看变更"
+                : "查看详情",
+          ...(a.jobId ? { jobId: a.jobId } : {}),
+          ...(a.groupId ? { groupId: a.groupId } : {}),
+          ...(a.boardItemId ? { boardItemId: a.boardItemId } : {}),
+        }));
 
   return (
     <div class="view-stack">
@@ -304,6 +393,7 @@ export function OverviewView({
                         <span class="truncate muted">{j.displayTitle}</span>
                         {j.groupId ? <span class="mini-tag">{j.groupId}</span> : null}
                       </span>
+                      {renderExecutionChips(j)}
                       <span class={`active-agent-status ${freshActive ? "shimmer-text" : ""}`}>
                         {act?.label || j.progress?.lastEventTitle || statusLabel(j.status)}
                       </span>
@@ -329,12 +419,14 @@ export function OverviewView({
                     ) : null}
                     <button
                       type="button"
-                      class={`btn sm ${j.status === "cancel_failed" ? "btn-danger" : ""}`}
+                      class={`btn sm ${!observeOnly && j.status === "cancel_failed" ? "btn-danger" : ""}`}
                       onClick={() =>
-                        j.status === "cancel_failed" ? onRetryCancel(j.jobId) : onOpenJob(j.jobId, "summary")
+                        !observeOnly && j.status === "cancel_failed"
+                          ? onRetryCancel(j.jobId)
+                          : onOpenJob(j.jobId, "summary")
                       }
                     >
-                      {j.status === "cancel_failed" ? "重试取消" : "详情"}
+                      {!observeOnly && j.status === "cancel_failed" ? "重试取消" : "详情"}
                     </button>
                   </div>
                 </div>
@@ -344,79 +436,54 @@ export function OverviewView({
         </section>
       ) : null}
 
-      {/* P0-13: Cross-Session Project Recovery Card */}
-      {hasRecoveryItems && rec ? (
+      {/* V15-07: Unified Deduplicated "待我介入" Action Queue (merges Attention + Recovery + Delivery) */}
+      {unifiedActions.length > 0 || (hasRecoveryItems && rec) ? (
         <section class="panel-card recovery-card">
           <div class="section-head">
-            <h2>继续上次工作 · {rec.projectLabel}</h2>
-            <span class="mono muted">✓ {rec.counts.completedJobs} 已完成</span>
+            <h2>待我介入{hasRecoveryItems && rec ? ` · 继续上次工作 (${rec.projectLabel})` : rec ? ` · ${rec.projectLabel}` : ""}</h2>
+            <div class="inline-form-btns">
+              {rec ? <span class="mono muted">✓ {rec.counts.completedJobs} 已完成</span> : null}
+              {unifiedActions.length > 0 ? <span class="count-pill danger">{unifiedActions.length}</span> : null}
+            </div>
           </div>
-          <div class="stat-pills">
-            {rec.counts.activeJobs > 0 ? <span class="stat-pill">● 运行中 {rec.counts.activeJobs}</span> : null}
-            {rec.counts.resumableJobs > 0 ? (
-              <span class="stat-pill warn">⚠ 可续聊恢复 {rec.counts.resumableJobs}</span>
-            ) : null}
-            {rec.counts.pendingDeliveries > 0 ? (
-              <span class="stat-pill">○ 待交付 Worktree {rec.counts.pendingDeliveries}</span>
-            ) : null}
-            {rec.counts.blockedItems > 0 ? (
-              <span class="stat-pill danger">○ 受阻事项 {rec.counts.blockedItems}</span>
-            ) : null}
-            {rec.counts.pendingReviews > 0 ? (
-              <span class="stat-pill">○ 待处理评审 {rec.counts.pendingReviews}</span>
-            ) : null}
-          </div>
-          {rec.recommendedActions.length > 0 ? (
-            <div class="recovery-actions-list">
-              {rec.recommendedActions.slice(0, 4).map((act, idx) => (
+          {hasRecoveryItems && rec ? (
+            <div class="stat-pills">
+              {rec.counts.activeJobs > 0 ? <span class="stat-pill">● 运行中 {rec.counts.activeJobs}</span> : null}
+              {rec.counts.resumableJobs > 0 ? (
+                <span class="stat-pill warn">⚠ 可续聊恢复 {rec.counts.resumableJobs}</span>
+              ) : null}
+              {rec.counts.pendingDeliveries > 0 ? (
+                <span class="stat-pill">○ 待交付 Worktree {rec.counts.pendingDeliveries}</span>
+              ) : null}
+              {rec.counts.blockedItems > 0 ? (
+                <span class="stat-pill danger">○ 受阻事项 {rec.counts.blockedItems}</span>
+              ) : null}
+              {rec.counts.pendingReviews > 0 ? (
+                <span class="stat-pill">○ 待处理评审 {rec.counts.pendingReviews}</span>
+              ) : null}
+            </div>
+          ) : null}
+          {unifiedActions.length > 0 ? (
+            <div class="attention-list">
+              {unifiedActions.map((act) => (
                 <button
-                  key={`${act.kind}-${idx}`}
+                  key={act.id}
                   type="button"
-                  class={`attention-row sev-${act.priority}`}
-                  onClick={() => {
-                    if (act.action === "retry_cancel" && act.jobId) onRetryCancel(act.jobId);
-                    else if (act.action === "open_delivery") onGoDelivery();
-                    else if (act.action === "open_board") onGoBoard(act.boardItemId);
-                    else if (act.jobId) onOpenJob(act.jobId, "summary");
-                  }}
+                  class={`attention-row sev-${act.severity}`}
+                  onClick={() => handleUnifiedActionClick(act)}
                 >
-                  <span class={`sev-dot sev-${act.priority}`} />
+                  <span class={`sev-dot sev-${act.severity}`} />
                   <span class="attention-body">
                     <strong>{act.title}</strong>
                     <small>{act.detail}</small>
                   </span>
-                  <span class="row-arrow">→</span>
+                  <span class="mini-tag">
+                    {observeOnly && act.action === "retry_cancel" ? "查看详情" : act.ctaLabel}
+                  </span>
                 </button>
               ))}
             </div>
           ) : null}
-        </section>
-      ) : null}
-
-      {/* A. 需要关注 */}
-      {state.attention.length > 0 ? (
-        <section class="panel-card">
-          <div class="section-head">
-            <h2>需要关注</h2>
-            <span class="count-pill danger">{state.attention.length}</span>
-          </div>
-          <div class="attention-list">
-            {state.attention.map((a) => (
-              <button
-                key={a.id}
-                type="button"
-                class={`attention-row sev-${a.severity}`}
-                onClick={() => handleAttentionClick(a)}
-              >
-                <span class={`sev-dot sev-${a.severity}`} />
-                <span class="attention-body">
-                  <strong>{a.title}</strong>
-                  <small>{a.detail}</small>
-                </span>
-                <span class="row-arrow">→</span>
-              </button>
-            ))}
-          </div>
         </section>
       ) : null}
 
@@ -490,7 +557,12 @@ export function OverviewView({
         {lineages.length === 0 ? (
           <div class="empty-state">
             <strong>当前范围暂无任务</strong>
-            <p>可通过 `codex_run`、`dsh_run` 或 `job_submit` 派发任务，面板将自动实时同步。</p>
+            <p>可点击右上角「+ 派单」直选模型与思考强度，或通过 `/ask`、`/boost`、`/teamwork` 发起协作。</p>
+            {!observeOnly && onOpenQuickDispatch ? (
+              <button type="button" class="btn sm btn-primary" onClick={onOpenQuickDispatch}>
+                + 发起首个任务
+              </button>
+            ) : null}
           </div>
         ) : (
           <div class="task-list">
@@ -543,6 +615,7 @@ export function OverviewView({
                           ) : null}
                           <span class="mini-tag muted-tag">{p.groupId || "未分组"}</span>
                         </span>
+                        {renderExecutionChips(p)}
                         <span class={`task-row-sub ${freshRunning ? "shimmer-text" : ""}`}>
                           {p.activity?.label ||
                             p.progress?.lastEventTitle ||

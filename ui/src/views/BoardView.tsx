@@ -13,6 +13,7 @@ import { PixelBadge } from "../visual/PixelBadge.tsx";
 export interface BoardViewProps {
   state: MonitorState;
   effectiveTheme: "light" | "dark";
+  observeOnly?: boolean;
   onChangeFilters: (patch: Partial<BoardFilters>) => void;
   onSetFollow: (follow: boolean) => void;
   onToggleExpand: (id: string) => void;
@@ -46,6 +47,7 @@ function makeRequestKey(): string {
 export function BoardView({
   state,
   effectiveTheme,
+  observeOnly = false,
   onChangeFilters,
   onSetFollow,
   onToggleExpand,
@@ -158,13 +160,15 @@ export function BoardView({
             筛选
             {hasActiveFilter ? <span class="filter-dot" aria-hidden="true" /> : null}
           </button>
-          <button
-            type="button"
-            class="btn sm btn-primary"
-            onClick={() => setShowComposer((v) => !v)}
-          >
-            + 发帖
-          </button>
+          {!observeOnly ? (
+            <button
+              type="button"
+              class="btn sm btn-primary"
+              onClick={() => setShowComposer((v) => !v)}
+            >
+              + 发帖
+            </button>
+          ) : null}
         </div>
 
         {showFilters ? (
@@ -435,8 +439,10 @@ export function BoardView({
                           </div>
                         ) : null}
 
-                        {/* Action bar (optimistic lock via expected_revision) */}
-                        <div class="board-actions-bar">
+                        {/* Action bar (optimistic lock via expected_revision; hidden in observe-only mode) */}
+                        {!observeOnly ? (
+                          <>
+                            <div class="board-actions-bar">
                           {!detail.item.claimedBy && detail.item.status !== "done" ? (
                             <button
                               type="button"
@@ -520,6 +526,8 @@ export function BoardView({
                             发送批注
                           </button>
                         </div>
+                          </>
+                        ) : null}
                       </>
                     )}
                   </div>

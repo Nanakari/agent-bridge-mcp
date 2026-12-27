@@ -24,6 +24,11 @@ const TOGGLE_AUX_PANE_SCHEMA = z.object({ isError: z.boolean().optional() }).pas
 const OP_TO_TOOL: Record<keyof MonitorOperations, string> = {
   overview: "app_monitor_snapshot",
   resources: "app_monitor_snapshot",
+  models: "app_monitor_snapshot",
+  dispatchPreview: "app_monitor_snapshot",
+  presetManage: "app_preset_manage",
+  quickDispatch: "app_quick_dispatch",
+  jobIntervene: "app_job_intervene",
   groups: "app_group_list",
   jobDetail: "app_job_detail",
   cancelJob: "app_job_cancel",
@@ -212,11 +217,38 @@ export class McpAppTransport implements Transport, HostBridge {
     if (sensitiveToken) this.activeSecrets.add(sensitiveToken);
     const secrets = [...this.activeSecrets];
     try {
-      const res = await this.app.callServerTool({
-        name: toolName,
-        arguments: input as unknown as Record<string, unknown>,
-      });
-      if (options?.signal?.aborted) {
+      // R2-P2-07: Forward AbortSignal to `callServerTool` AND race with signal abort so cancellation
+      // propagates immediately to both the MCP SDK request and the waiting UI caller!
+      const signal = options?.signal;
+      const callPromise = this.app.callServerTool(
+        {
+          name: toolName,
+          arguments: input as unknown as Record<string, unknown>,
+        },
+        signal ? { signal } : undefined
+      );
+      let res: Awaited<typeof callPromise>;
+      if (signal) {
+        let onAbort: (() => void) | null = null;
+        try {
+          res = await Promise.race([
+            callPromise,
+            new Promise<never>((_, reject) => {
+              if (signal.aborted) {
+                reject(new TransportError("ABORTED", "Request aborted."));
+                return;
+              }
+              onAbort = () => reject(new TransportError("ABORTED", "Request aborted."));
+              signal.addEventListener("abort", onAbort, { once: true });
+            }),
+          ]);
+        } finally {
+          if (onAbort) signal.removeEventListener("abort", onAbort);
+        }
+      } else {
+        res = await callPromise;
+      }
+      if (signal?.aborted) {
         throw new TransportError("ABORTED", "Request aborted.");
       }
       return parseToolPayload(res, secrets) as MonitorOperations[K]["output"];

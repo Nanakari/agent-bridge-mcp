@@ -20,7 +20,7 @@ description: >-
    - **包含不可用项**：默认传 `include_unavailable: true` 以便透明告知为什么某些执行器不可选（例如当前主控禁止自调用、缺少 API Key、刷新 401/不可达或配置文件损坏）。
 2. 调用 `call_mcp_tool(ServerName="agent-bridge", ToolName="model_list", Arguments={ ... })`。
 3. 以紧凑清晰的中文表格呈现：
-   - 先列出匹配筛选条件的 **`@preset` 别名**（如有）。
-   - 再按状态分组列出 **可用模型**（标注收藏 `★`、默认、所属 Provider、主要能力、是否 `stale`、最近成功时间）与 **受限/不可用项及原因**。
+   - 先列出匹配筛选条件的 **`@preset` 别名**（如有），标明目标工具、模型、`reasoningControl` 支持情况与预设强度。
+   - 再按状态分组列出 **可用模型**（标注收藏 `★`、默认、所属 Provider、可信度 `trustLevel`（`verified`/`catalog`/`configured`/`unverified`）、`reasoningControl` 是否支持单次强度调节及可选档位、主要能力、是否 `stale`、最近成功时间）与 **受限/不可用项及原因**。
    - 若返回 `truncated: true`，提示用户按 `adapter` 或 `capability` 缩小范围。
-   - 最后附 1–2 条可直接复制使用的示例（如 `/dsh @别名 ...` 或 `/dsh 使用 provider + model ...`）。
+   - 最后附 1–2 条可直接复制使用的示例（如 `/ask @别名:deep ...`、`/boost ...` 或 CLI `agent-bridge presets set ...` / `agent-bridge ask ... --dry-run`）。

@@ -48,6 +48,9 @@ const CORE_RESERVED_LIST = Object.freeze([
   "app_worktree_cleanup",
   "app_job_cancel",
   "app_job_resume",
+  "app_preset_manage",
+  "app_quick_dispatch",
+  "app_job_intervene",
 ]);
 
 const FORBIDDEN_PLUGIN_LIST = Object.freeze(["app_worktree_approve"]);

@@ -24,6 +24,7 @@ import { getCallerInfo } from "./execution.mjs";
 import { validateProviderHttpPolicy, resolveProviderApiKey } from "./schema.mjs";
 import { inspectDshModelDefaults, resolveDshModelSelection } from "../adapters/dsh.mjs";
 import { getDb } from "../lib/db.mjs";
+import { normalizeWorkspaceKey } from "../lib/paths.mjs";
 import { BridgeError } from "../lib/errors.mjs";
 
 const DEFAULT_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -158,6 +159,105 @@ function sanitizeShortString(raw, maxLen = 128) {
   if (!cleaned) return null;
   const chars = Array.from(cleaned);
   return chars.length > maxLen ? chars.slice(0, maxLen).join("") : cleaned;
+}
+
+const TARGET_REASONING_CONTROL = Object.freeze({
+  codex_run: Object.freeze({
+    supported: true,
+    parameter: "reasoning_effort",
+    values: Object.freeze(["low", "medium", "high", "xhigh"]),
+    source: "adapter_cli",
+    resumeOverride: true,
+  }),
+  codex_review: Object.freeze({
+    supported: true,
+    parameter: "reasoning_effort",
+    values: Object.freeze(["low", "medium", "high", "xhigh"]),
+    source: "adapter_cli",
+    resumeOverride: false,
+  }),
+  agy_run: Object.freeze({
+    supported: true,
+    parameter: "effort",
+    values: Object.freeze(["none", "low", "medium", "high", "xhigh", "max"]),
+    source: "adapter_cli",
+    resumeOverride: true,
+  }),
+});
+
+/**
+ * Return honest single-call reasoning intensity control capability for a Bridge tool target.
+ * Distinguishes actual CLI/API override support from catalog-declared `reasoningEfforts`.
+ */
+export function getReasoningControlForTarget(target) {
+  const key = String(target || "").trim();
+  const entry = Object.hasOwn(TARGET_REASONING_CONTROL, key) ? TARGET_REASONING_CONTROL[key] : null;
+  if (entry) {
+    return {
+      supported: true,
+      parameter: entry.parameter,
+      values: [...entry.values],
+      source: entry.source,
+      resumeOverride: entry.resumeOverride,
+    };
+  }
+  return {
+    supported: false,
+    parameter: null,
+    values: [],
+    source: "unsupported",
+    resumeOverride: false,
+  };
+}
+
+const UNVERIFIED_PROBE_STATUSES = new Set([
+  "unreachable",
+  "auth_failed",
+  "missing_credentials",
+  "invalid_config",
+  "entry_not_found",
+  "probe_failed",
+]);
+
+const CATALOG_MODEL_SOURCES = new Set([
+  "openai-models-api",
+  "agy-models-cli",
+  "agy-cli",
+  "dsh-models-json",
+  "http-catalog",
+]);
+
+const CONFIGURED_MODEL_SOURCES = new Set([
+  "dsh-profile",
+  "dsh-default",
+  "dsh-config",
+  "config-default",
+  "codex-config",
+  "preset-config",
+  "claude-config",
+]);
+
+/**
+ * Derive an honest trust level for a catalog model entry (P2-01):
+ * - "verified": has succeeded in real local Bridge execution history (`lastSucceededAt`).
+ * - "catalog": model itself was discovered from a live CLI/HTTP catalog (never promoted solely by provider reachability!).
+ * - "configured": declared in local CLI/Bridge/DSH config or presets.
+ * - "unverified": placeholder (`(default)`), stale, failed probe, or unknown provenance.
+ */
+export function deriveModelTrustLevel(model) {
+  if (!model || typeof model !== "object") return "unverified";
+  if (model.lastSucceededAt) return "verified";
+  if (model.stale || UNVERIFIED_PROBE_STATUSES.has(model.lastProbeStatus)) {
+    return "unverified";
+  }
+  const src = String(model.source || "");
+  if (CATALOG_MODEL_SOURCES.has(src)) {
+    return "catalog";
+  }
+  if (CONFIGURED_MODEL_SOURCES.has(src)) {
+    return "configured";
+  }
+  return "unverified";
 }
 
 async function readBoundedText(resp, maxBytes) {
@@ -410,19 +510,29 @@ async function probeAgyModelsCliAsync(
   });
 }
 
-function queryRecentSuccessfulModels() {
+function queryRecentSuccessfulModels({ projectKey = null } = {}) {
   const byKey = new Map();
   try {
     const db = getDb();
+    let whereSql = "status = 'succeeded'";
+    const binds = [];
+    if (projectKey) {
+      const cleanKey = normalizeWorkspaceKey(projectKey);
+      if (!cleanKey) return byKey;
+      const sep = process.platform === "win32" ? "\\" : "/";
+      const prefix = cleanKey.endsWith(sep) ? cleanKey : cleanKey + sep;
+      whereSql += ` AND (repo_root_key = ? OR (repo_root_key = '' AND (workspace_key = ? OR substr(workspace_key, 1, length(?)) = ?)))`;
+      binds.push(cleanKey, cleanKey, prefix, prefix);
+    }
     const rows = db
       .prepare(
         `SELECT target, params_summary_json, meta_json, finished_at, updated_at
          FROM jobs
-         WHERE status = 'succeeded'
+         WHERE ${whereSql}
          ORDER BY COALESCE(finished_at, updated_at) DESC
          LIMIT 200`
       )
-      .all();
+      .all(...binds);
     for (const row of rows) {
       let summary = {};
       let meta = {};
@@ -623,6 +733,7 @@ export async function discoverModelsCatalog({
   include_unavailable = false,
   detail = "compact",
   configPath = null,
+  projectKey = null,
   signal = null,
   nowFn = Date.now,
 } = {}) {
@@ -668,7 +779,7 @@ export async function discoverModelsCatalog({
     });
   }
 
-  const recentMap = queryRecentSuccessfulModels();
+  const recentMap = queryRecentSuccessfulModels({ projectKey });
   const favoritesSet = new Set(
     (Array.isArray(cfg.favorites) ? cfg.favorites : []).map((f) => String(f).trim())
   );
@@ -1502,6 +1613,7 @@ export async function discoverModelsCatalog({
       model: def.model || null,
       reasoning_effort: def.reasoning_effort || null,
       effort: def.effort || null,
+      reasoningControl: getReasoningControlForTarget(def.target),
       favorite: Boolean(def.favorite || favoritesSet.has(name) || favoritesSet.has(`@${name}`)),
       callable: avail.callable,
       availability: avail.availability,
@@ -1558,10 +1670,24 @@ export async function discoverModelsCatalog({
     );
   }
 
+  const enrichedBoundedModels = boundedModels.map((m) => {
+    const directFavorite = favoritesSet.has(m.canonicalId);
+    const inheritedFavoriteFrom = (m.presets || [])
+      .filter((pn) => favoritesSet.has(pn) || favoritesSet.has(`@${pn}`) || Boolean(presetsObj[pn]?.favorite))
+      .map((pn) => `@${pn}`);
+    return {
+      ...m,
+      directFavorite,
+      inheritedFavoriteFrom,
+      reasoningControl: getReasoningControlForTarget(m.target),
+      trustLevel: deriveModelTrustLevel(m),
+    };
+  });
+
   const compactModels =
     detail === "full"
-      ? boundedModels
-      : boundedModels.map((m) => ({
+      ? enrichedBoundedModels
+      : enrichedBoundedModels.map((m) => ({
           canonicalId: m.canonicalId,
           adapter: m.adapter,
           target: m.target,
@@ -1571,15 +1697,19 @@ export async function discoverModelsCatalog({
           displayName: m.displayName,
           ...(m.isDefault ? { isDefault: true } : {}),
           ...(m.favorite ? { favorite: true } : {}),
+          ...(m.directFavorite ? { directFavorite: true } : {}),
+          ...(m.inheritedFavoriteFrom?.length > 0 ? { inheritedFavoriteFrom: m.inheritedFavoriteFrom } : {}),
           ...(m.presets.length > 0 ? { presets: m.presets.map((p) => `@${p}`) } : {}),
           callable: m.callable,
           availability: m.availability,
+          trustLevel: m.trustLevel,
           ...(m.stale ? { stale: true } : {}),
           ...(m.lastProbeStatus && m.lastProbeStatus !== "configured" && m.lastProbeStatus !== "unprobed"
             ? { lastProbeStatus: m.lastProbeStatus }
             : {}),
           ...(m.reason ? { reason: m.reason } : {}),
           capabilities: m.capabilities,
+          reasoningControl: m.reasoningControl,
           ...(m.contextWindow ? { contextWindow: m.contextWindow } : {}),
           ...(m.reasoningEfforts.length > 0 ? { reasoningEfforts: m.reasoningEfforts } : {}),
           ...(m.lastSucceededAt ? { lastSucceededAt: m.lastSucceededAt } : {}),

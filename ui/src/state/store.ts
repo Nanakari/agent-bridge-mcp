@@ -34,6 +34,7 @@ import {
   type ProjectRecoverySnapshot,
   type ProjectSummaryItem,
   type ScopeJobsSummary,
+  type UnifiedActionItem,
   type UserPreferences,
   type WorktreeDiffPayload,
 } from "../contracts/monitor.ts";
@@ -222,6 +223,7 @@ export interface MonitorState {
   groupDirectory: GroupListResult | null;
   members: MemberSummary[];
   attention: AttentionItem[];
+  actionQueue: UnifiedActionItem[];
   deliverySummary: DeliverySummary;
   globalSummary: GlobalJobsSummary;
   scopeSummary: ScopeJobsSummary;
@@ -306,6 +308,7 @@ export function mergeJobNonRegressing(prev: MonitorJob | undefined, incoming: Mo
     ...prev,
     ...incoming,
     diagnostic: "diagnostic" in incoming ? incoming.diagnostic : prev.diagnostic,
+    executionProfile: incoming.executionProfile || prev.executionProfile,
     displayTitle: incoming.displayTitle || prev.displayTitle,
     agentId: incoming.agentId || prev.agentId,
     agentDisplayName: incoming.agentDisplayName || prev.agentDisplayName,
@@ -336,6 +339,7 @@ export function createInitialState(prefs?: UserPreferences): MonitorState {
     groupDirectory: null,
     members: [],
     attention: [],
+    actionQueue: [],
     deliverySummary: { reviewPending: 0, active: 0, applied: 0, cleanupRequired: 0, cleaned: 0, total: 0 },
     globalSummary: { storage: "sqlite-wal", maxConcurrent: 8, total: 0, activeCount: 0, counts: {} },
     scopeSummary: { total: 0, activeCount: 0, counts: {} },
@@ -526,6 +530,7 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
         expandedChains: new Set(),
         members: [],
         attention: [],
+        actionQueue: [],
         recovery: null,
         deliverySummary: { reviewPending: 0, active: 0, applied: 0, cleanupRequired: 0, cleaned: 0, total: 0 },
         scopeSummary: { total: 0, activeCount: 0, counts: {} },
@@ -735,6 +740,7 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
         page,
         members: action.append ? state.members : (snap.members || []),
         attention: action.append ? state.attention : (snap.attention || []),
+        actionQueue: action.append ? state.actionQueue : (snap.actionQueue || []),
         deliverySummary: snap.deliverySummary || state.deliverySummary,
         globalSummary,
         scopeSummary,

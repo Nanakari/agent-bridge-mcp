@@ -1147,3 +1147,23 @@ button { font: inherit; color: inherit; cursor: pointer; }
   overflow-wrap: anywhere;
 }
 .source-proofs { margin-top: 4px; display: flex; flex-direction: column; gap: 2px; font-size: 0.84em; }
+
+/* v1.15 Step 2: Execution Profile Chips, Quick Dispatch & Model/Preset Studio Modal */
+.exec-chips { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 3px; }
+.modal-backdrop { position: fixed; inset: 0; z-index: 90; background: rgba(0, 0, 0, 0.56); display: flex; align-items: center; justify-content: center; padding: 14px; }
+.modal-sheet { width: min(680px, 100%); max-height: 90vh; background: var(--bridge-panel); border: 1px solid var(--bridge-border); border-radius: 10px; display: flex; flex-direction: column; overflow: hidden; box-shadow: 0 18px 48px rgba(0, 0, 0, 0.42); }
+.modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--bridge-border); background: var(--bridge-surface); }
+.modal-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+.modal-body { padding: 12px 14px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+.modal-foot { display: flex; justify-content: flex-end; gap: 8px; padding-top: 6px; border-top: 1px solid var(--bridge-border); }
+.studio-section { display: flex; flex-direction: column; gap: 6px; }
+.studio-label { font-size: 0.86em; font-weight: 600; color: var(--bridge-muted); }
+.pill-wrap { display: flex; flex-wrap: wrap; gap: 6px; }
+.inline-grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
+.field-col { display: flex; flex-direction: column; gap: 4px; font-size: 0.88em; }
+.field-col > span { color: var(--bridge-muted); font-size: 0.9em; }
+.text-input, .textarea-input { width: 100%; box-sizing: border-box; background: var(--bridge-surface); color: var(--bridge-text); border: 1px solid var(--bridge-border); border-radius: 6px; padding: 6px 8px; font: inherit; }
+.textarea-input { resize: vertical; min-height: 64px; }
+.check-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 0.88em; color: var(--bridge-text); cursor: pointer; }
+.preview-box { background: var(--bridge-fill); border: 1px solid var(--bridge-border); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+.preview-grid { display: flex; flex-wrap: wrap; gap: 8px 14px; font-size: 0.88em; }

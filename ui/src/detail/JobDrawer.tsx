@@ -9,8 +9,10 @@ import {
   kindLabel,
   statusLabel,
   type DetailTab,
+  type JobInterveneResult,
   type MonitorJob,
 } from "../contracts/monitor.ts";
+import type { JobInterveneRequest } from "../transport/types.ts";
 import type { MonitorState } from "../state/store.ts";
 import { PixelBadge } from "../visual/PixelBadge.tsx";
 import { buildJobQuoteText, resumeDraftSignature, type QuoteMode } from "./quote.ts";
@@ -18,6 +20,7 @@ import { buildJobQuoteText, resumeDraftSignature, type QuoteMode } from "./quote
 export interface JobDrawerProps {
   state: MonitorState;
   effectiveTheme: "light" | "dark";
+  observeOnly?: boolean;
   canAttachContext: boolean;
   canSendMessage: boolean;
   onClose: () => void;
@@ -26,6 +29,7 @@ export interface JobDrawerProps {
   onLoadMoreOutput: (jobId: string, nextOffset: number) => void;
   onCancelJob: (jobId: string) => void;
   onResumeJob: (jobId: string, prompt: string, timeoutSec: number, requestKey: string) => Promise<boolean>;
+  onInterveneJob?: (req: JobInterveneRequest) => Promise<JobInterveneResult | null>;
   onOpenFile: (absPath: string) => void;
   onAttachToChat: (text: string, job: MonitorJob) => Promise<boolean>;
   onSendToChat: (text: string, job: MonitorJob) => Promise<boolean>;
@@ -51,6 +55,7 @@ function defaultTimeoutFor(job: MonitorJob): number {
 export function JobDrawer({
   state,
   effectiveTheme,
+  observeOnly = false,
   canAttachContext,
   canSendMessage,
   onClose,
@@ -59,6 +64,7 @@ export function JobDrawer({
   onLoadMoreOutput,
   onCancelJob,
   onResumeJob,
+  onInterveneJob,
   onOpenFile,
   onAttachToChat,
   onSendToChat,
@@ -72,6 +78,39 @@ export function JobDrawer({
 
   const [expandedEvents, setExpandedEvents] = useState<Set<string>>(() => new Set());
   const [showResume, setShowResume] = useState(false);
+  const [intervenePanel, setIntervenePanel] = useState<"none" | "redirect" | "retry" | "handoff">("none");
+  const [redirectPrompt, setRedirectPrompt] = useState("");
+  const [redirectFallback, setRedirectFallback] = useState(false);
+  const [retrySpec, setRetrySpec] = useState("codex");
+  const [retryIntensity, setRetryIntensity] = useState("");
+  const [retryAllowFallback, setRetryAllowFallback] = useState(false);
+  const [retryWrite, setRetryWrite] = useState(false);
+  const [retryPrompt, setRetryPrompt] = useState("");
+  const [handoffTo, setHandoffTo] = useState("codex");
+  const [handoffGoal, setHandoffGoal] = useState("");
+  const [handoffNote, setHandoffNote] = useState("");
+  const [handoffDispatch, setHandoffDispatch] = useState(false);
+  const [handoffSpec, setHandoffSpec] = useState("codex");
+  const [interveneBusy, setInterveneBusy] = useState(false);
+  const interveneComposingRef = useRef(false);
+  // R2-P1-07: Key idempotency tokens by (jobId + action + draftSignature) so retrying the same failed payload
+  // reuses the exact key, while editing target/goal/prompt cleanly generates a fresh key!
+  const interveneReqKeysRef = useRef<Record<string, { sig: string; key: string }>>({});
+  const getInterveneKey = (kind: string, draftSignature: string) => {
+    const k = `${jobId || "job"}:${kind}`;
+    const prev = interveneReqKeysRef.current[k];
+    if (!prev || prev.sig !== draftSignature) {
+      interveneReqKeysRef.current[k] = {
+        sig: draftSignature,
+        key: makeResumeRequestKey(`${kind}-${jobId || "job"}`),
+      };
+    }
+    return interveneReqKeysRef.current[k].key;
+  };
+  const resetInterveneKey = (kind: string, targetJobId?: string) => {
+    const k = `${targetJobId || jobId || "job"}:${kind}`;
+    delete interveneReqKeysRef.current[k];
+  };
   const [showChatPreview, setShowChatPreview] = useState(false);
   const [quoteMode, setQuoteMode] = useState<QuoteMode>("excerpt");
   const [includeMetaIds, setIncludeMetaIds] = useState(false);
@@ -92,6 +131,16 @@ export function JobDrawer({
   useEffect(() => {
     quoteFetchGenRef.current += 1;
     setShowResume(false);
+    setIntervenePanel("none");
+    setRedirectPrompt("");
+    setRedirectFallback(false);
+    setRetryPrompt("");
+    setRetryAllowFallback(false);
+    setRetryWrite(false);
+    setHandoffGoal("");
+    setHandoffNote("");
+    setHandoffDispatch(false);
+    setInterveneBusy(false);
     setShowChatPreview(false);
     setQuoteMode("excerpt");
     setIncludeMetaIds(false);
@@ -223,25 +272,68 @@ export function JobDrawer({
         </div>
 
         <div class="drawer-actions">
-          {isActive ? (
+          {!observeOnly && isActive ? (
             <button
               type="button"
               class="btn sm btn-danger"
-              disabled={state.busyAction}
+              disabled={state.busyAction || interveneBusy}
               onClick={() => onCancelJob(job.jobId)}
             >
               {job.status === "cancel_failed" ? "重试取消" : "取消任务"}
             </button>
           ) : null}
-          {!isActive && job.resumable ? (
+          {!observeOnly && isActive && onInterveneJob ? (
             <button
               type="button"
-              class="btn sm btn-primary"
-              disabled={state.busyAction}
-              onClick={() => setShowResume((v) => !v)}
+              class={`btn sm ${intervenePanel === "redirect" ? "btn-primary" : ""}`}
+              disabled={state.busyAction || interveneBusy}
+              onClick={() => {
+                setShowResume(false);
+                setIntervenePanel((p) => (p === "redirect" ? "none" : "redirect"));
+              }}
             >
-              续聊会话
+              停止并纠偏
             </button>
+          ) : null}
+          {!observeOnly && !isActive && job.resumable ? (
+            <button
+              type="button"
+              class={`btn sm ${showResume ? "btn-primary" : ""}`}
+              disabled={state.busyAction || interveneBusy}
+              onClick={() => {
+                setIntervenePanel("none");
+                setShowResume((v) => !v);
+              }}
+            >
+              继续会话
+            </button>
+          ) : null}
+          {!observeOnly && onInterveneJob ? (
+            <>
+              <button
+                type="button"
+                class={`btn sm ${intervenePanel === "retry" ? "btn-primary" : ""}`}
+                disabled={state.busyAction || interveneBusy}
+                onClick={() => {
+                  setShowResume(false);
+                  setIntervenePanel((p) => (p === "retry" ? "none" : "retry"));
+                }}
+              >
+                换模型重试
+              </button>
+              <button
+                type="button"
+                class={`btn sm ${intervenePanel === "handoff" ? "btn-primary" : ""}`}
+                disabled={state.busyAction || interveneBusy}
+                onClick={() => {
+                  setShowResume(false);
+                  if (!handoffGoal) setHandoffGoal(`接续任务：${job.displayTitle || job.target}`);
+                  setIntervenePanel((p) => (p === "handoff" ? "none" : "handoff"));
+                }}
+              >
+                跨 Agent 交接
+              </button>
+            </>
           ) : null}
           <button type="button" class="btn sm" onClick={handleToggleChatPreview}>
             引用到对话
@@ -343,6 +435,307 @@ export function JobDrawer({
                   }}
                 >
                   确认续聊
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {/* V15-09: Real-time Intervention Inline Forms (Redirect / Retry / Handoff) with safe IME + draft-scoped idempotency */}
+        {!observeOnly && intervenePanel === "redirect" && onInterveneJob ? (
+          <div class="inline-form">
+            <label class="form-label">停止并纠偏（严格先取消并确认终止，再携带新指令续聊）</label>
+            <textarea
+              class="form-textarea"
+              rows={3}
+              value={redirectPrompt}
+              onCompositionStart={() => {
+                interveneComposingRef.current = true;
+              }}
+              onCompositionEnd={(e) => {
+                interveneComposingRef.current = false;
+                setRedirectPrompt((e.currentTarget as HTMLTextAreaElement).value);
+              }}
+              onInput={(e) => {
+                setRedirectPrompt((e.currentTarget as HTMLTextAreaElement).value);
+              }}
+              placeholder="输入纠偏指令，例如：停止改数据库层，改为只修复 API 校验逻辑并补充单测..."
+            />
+            <label class="check-inline">
+              <input
+                type="checkbox"
+                checked={redirectFallback}
+                onChange={(e) => setRedirectFallback((e.currentTarget as HTMLInputElement).checked)}
+              />
+              <span>若原任务尚未捕获会话，允许以全新会话重派（同组并保留谱系）</span>
+            </label>
+            <div class="inline-form-foot">
+              <span class="muted">若取消未确认终止将自动中止，绝不并发双跑</span>
+              <div class="inline-form-btns">
+                <button type="button" class="btn sm" onClick={() => setIntervenePanel("none")}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  class="btn sm btn-danger"
+                  disabled={interveneBusy || !redirectPrompt.trim()}
+                  onClick={() => {
+                    if (interveneComposingRef.current) return;
+                    const targetJobId = job.jobId;
+                    const draftSig = JSON.stringify({ prompt: redirectPrompt.trim(), fallback: redirectFallback });
+                    setInterveneBusy(true);
+                    void onInterveneJob({
+                      action: "redirect",
+                      job_id: targetJobId,
+                      prompt: redirectPrompt.trim(),
+                      fallback_relaunch: redirectFallback,
+                      request_key: getInterveneKey("redir", draftSig),
+                    })
+                      .then((res) => {
+                        if (res?.ok && activeJobIdRef.current === targetJobId) {
+                          resetInterveneKey("redir", targetJobId);
+                          setIntervenePanel("none");
+                          setRedirectPrompt("");
+                        }
+                      })
+                      .finally(() => {
+                        if (activeJobIdRef.current === targetJobId) {
+                          setInterveneBusy(false);
+                        }
+                      });
+                  }}
+                >
+                  {interveneBusy ? "执行中…" : "确认停止并纠偏"}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {!observeOnly && intervenePanel === "retry" && onInterveneJob ? (
+          <div class="inline-form">
+            <label class="form-label">换模型重试（保留原任务组、工作区与父子谱系）</label>
+            <div class="inline-grid-2">
+              <input
+                class="text-input"
+                value={retrySpec}
+                onInput={(e) => setRetrySpec((e.currentTarget as HTMLInputElement).value)}
+                placeholder="如 codex、codex:deep、dsh、agy 或 @preset"
+              />
+              <select
+                class="scope-select"
+                value={retryIntensity}
+                onChange={(e) => setRetryIntensity((e.currentTarget as HTMLSelectElement).value)}
+              >
+                <option value="">思考强度：跟随选择器/默认</option>
+                <option value="fast">快速 (fast)</option>
+                <option value="normal">标准 (normal)</option>
+                <option value="deep">深度 (deep)</option>
+                <option value="max">极限 (max)</option>
+              </select>
+            </div>
+            <textarea
+              class="form-textarea"
+              rows={3}
+              value={retryPrompt}
+              onCompositionStart={() => {
+                interveneComposingRef.current = true;
+              }}
+              onCompositionEnd={(e) => {
+                interveneComposingRef.current = false;
+                setRetryPrompt((e.currentTarget as HTMLTextAreaElement).value);
+              }}
+              onInput={(e) => {
+                setRetryPrompt((e.currentTarget as HTMLTextAreaElement).value);
+              }}
+              placeholder="输入重试任务指令（可附上需要规避的问题）..."
+            />
+            <div class="inline-form-foot">
+              <div class="inline-form-btns">
+                <label class="check-inline">
+                  <input
+                    type="checkbox"
+                    checked={retryWrite}
+                    onChange={(e) => setRetryWrite((e.currentTarget as HTMLInputElement).checked)}
+                  />
+                  <span>隔离 Worktree 写入</span>
+                </label>
+                <label class="check-inline">
+                  <input
+                    type="checkbox"
+                    checked={retryAllowFallback}
+                    onChange={(e) => setRetryAllowFallback((e.currentTarget as HTMLInputElement).checked)}
+                  />
+                  <span>不支持强度时按默认跑</span>
+                </label>
+              </div>
+              <div class="inline-form-btns">
+                <button type="button" class="btn sm" onClick={() => setIntervenePanel("none")}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  class="btn sm btn-primary"
+                  disabled={interveneBusy || !retryPrompt.trim() || !retrySpec.trim()}
+                  onClick={() => {
+                    if (interveneComposingRef.current) return;
+                    const targetJobId = job.jobId;
+                    const draftSig = JSON.stringify({
+                      spec: retrySpec.trim(),
+                      intensity: retryIntensity,
+                      write: retryWrite,
+                      fallback: retryAllowFallback,
+                      prompt: retryPrompt.trim(),
+                    });
+                    setInterveneBusy(true);
+                    void onInterveneJob({
+                      action: "retry",
+                      job_id: targetJobId,
+                      spec: retrySpec.trim(),
+                      ...(retryIntensity ? { intensity: retryIntensity } : {}),
+                      write: retryWrite,
+                      allow_default_intensity: retryAllowFallback,
+                      prompt: retryPrompt.trim(),
+                      request_key: getInterveneKey("retry", draftSig),
+                    })
+                      .then((res) => {
+                        if (res?.ok && activeJobIdRef.current === targetJobId) {
+                          resetInterveneKey("retry", targetJobId);
+                          setIntervenePanel("none");
+                          setRetryPrompt("");
+                        }
+                      })
+                      .finally(() => {
+                        if (activeJobIdRef.current === targetJobId) {
+                          setInterveneBusy(false);
+                        }
+                      });
+                  }}
+                >
+                  {interveneBusy ? "重试中…" : "确认换模型重试"}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        {!observeOnly && intervenePanel === "handoff" && onInterveneJob ? (
+          <div class="inline-form">
+            <label class="form-label">
+              跨 Agent 结构化交接{hasWt ? "（直接复用受管 Worktree，不截断 Diff）" : ""}
+            </label>
+            <div class="inline-grid-2">
+              <select
+                class="scope-select"
+                value={handoffTo}
+                onChange={(e) => {
+                  const v = (e.currentTarget as HTMLSelectElement).value;
+                  setHandoffTo(v);
+                  if (v !== "all") setHandoffSpec(v === "antigravity" ? "agy" : v);
+                }}
+              >
+                <option value="codex">交接给 Codex</option>
+                <option value="dsh">交接给 DSH</option>
+                <option value="antigravity">交接给 Antigravity</option>
+                <option value="claude">交接给 Claude</option>
+                <option value="all">广播给全部 Agent</option>
+              </select>
+              <input
+                class="text-input"
+                value={handoffGoal}
+                onCompositionStart={() => {
+                  interveneComposingRef.current = true;
+                }}
+                onCompositionEnd={(e) => {
+                  interveneComposingRef.current = false;
+                  setHandoffGoal((e.currentTarget as HTMLInputElement).value);
+                }}
+                onInput={(e) => {
+                  setHandoffGoal((e.currentTarget as HTMLInputElement).value);
+                }}
+                placeholder="交接目标"
+              />
+            </div>
+            <textarea
+              class="form-textarea"
+              rows={2}
+              value={handoffNote}
+              onCompositionStart={() => {
+                interveneComposingRef.current = true;
+              }}
+              onCompositionEnd={(e) => {
+                interveneComposingRef.current = false;
+                setHandoffNote((e.currentTarget as HTMLTextAreaElement).value);
+              }}
+              onInput={(e) => {
+                setHandoffNote((e.currentTarget as HTMLTextAreaElement).value);
+              }}
+              placeholder="剩余事项或给接手 Agent 的说明..."
+            />
+            <div class="inline-form-foot">
+              <div class="inline-form-btns">
+                <label class="check-inline">
+                  <input
+                    type="checkbox"
+                    checked={handoffDispatch}
+                    onChange={(e) => setHandoffDispatch((e.currentTarget as HTMLInputElement).checked)}
+                  />
+                  <span>同时派发只读跟进任务</span>
+                </label>
+                {handoffDispatch ? (
+                  <input
+                    class="text-input"
+                    style={{ width: "120px" }}
+                    value={handoffSpec}
+                    onInput={(e) => setHandoffSpec((e.currentTarget as HTMLInputElement).value)}
+                    placeholder="codex / dsh / @preset"
+                  />
+                ) : null}
+              </div>
+              <div class="inline-form-btns">
+                <button type="button" class="btn sm" onClick={() => setIntervenePanel("none")}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  class="btn sm btn-primary"
+                  disabled={interveneBusy || !handoffGoal.trim()}
+                  onClick={() => {
+                    if (interveneComposingRef.current) return;
+                    const targetJobId = job.jobId;
+                    const draftSig = JSON.stringify({
+                      to: handoffTo,
+                      goal: handoffGoal.trim(),
+                      note: handoffNote.trim(),
+                      dispatch: handoffDispatch,
+                      spec: handoffDispatch ? handoffSpec.trim() : "",
+                    });
+                    setInterveneBusy(true);
+                    void onInterveneJob({
+                      action: "handoff",
+                      job_id: targetJobId,
+                      to: handoffTo,
+                      goal: handoffGoal.trim(),
+                      prompt: handoffNote.trim(),
+                      dispatch_followup: handoffDispatch,
+                      ...(handoffDispatch && handoffSpec.trim() ? { spec: handoffSpec.trim() } : {}),
+                      request_key: getInterveneKey("hoff", draftSig),
+                    })
+                      .then((res) => {
+                        if (res?.ok && activeJobIdRef.current === targetJobId) {
+                          resetInterveneKey("hoff", targetJobId);
+                          setIntervenePanel("none");
+                          setHandoffNote("");
+                        }
+                      })
+                      .finally(() => {
+                        if (activeJobIdRef.current === targetJobId) {
+                          setInterveneBusy(false);
+                        }
+                      });
+                  }}
+                >
+                  {interveneBusy ? "交接中…" : "发布交接"}
                 </button>
               </div>
             </div>
@@ -823,6 +1216,27 @@ export function JobDrawer({
               <dd class="mono">{job.jobId}</dd>
               <dt>任务组</dt>
               <dd class="mono">{job.groupId || "未分组"}</dd>
+              {job.executionProfile ? (
+                <>
+                  <dt>模型（请求 / 解析 / 实测）</dt>
+                  <dd class="mono">
+                    {job.executionProfile.preset ? `${job.executionProfile.preset} · ` : ""}
+                    请求: {job.executionProfile.requestedModel || "-"} / 解析:{" "}
+                    {job.executionProfile.resolvedModel || "-"} / 实测:{" "}
+                    {job.executionProfile.observedModel || "-"}
+                    {job.executionProfile.provider ? ` [${job.executionProfile.provider}]` : ""}
+                  </dd>
+                  <dt>思考强度与权限</dt>
+                  <dd class="mono">
+                    强度：{job.executionProfile.reasoning.label}
+                    {job.executionProfile.reasoning.supported && job.executionProfile.reasoning.parameter
+                      ? ` (${job.executionProfile.reasoning.parameter})`
+                      : ""}{" "}
+                    · 沙箱：{job.executionProfile.sandbox}
+                    {job.executionProfile.worktree ? " + Worktree" : ""}
+                  </dd>
+                </>
+              ) : null}
               {job.activity ? (
                 <>
                   <dt>当前业务状态</dt>

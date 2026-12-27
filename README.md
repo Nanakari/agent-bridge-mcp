@@ -1,4 +1,4 @@
-# Agent Bridge MCP（本地优先插件化多智能体协作运行时 v1.13.0）
+# Agent Bridge MCP（本地优先插件化多智能体协作运行时 v1.14.0）
 
 本地零运行时外部依赖 MCP Server（Node.js 24+ ESM + 原生内置 `node:sqlite` WAL），采用**去中心化决策、单机共享事务状态 + 插件化 Adapter 架构 + 统一后台 Worker 执行层 + Antigravity 原生 MCP App 监视面板**，统一协调异构 AI 编程智能体与模型端点。
 
@@ -14,7 +14,7 @@
 | [docs/ROADMAP.md](./docs/ROADMAP.md) | `v1.9`（`Reliable Parallel Collaboration`）P0/P1 演进规划（`job_wait`、预算硬护栏、多 Worktree 集成交付、基线提示、`Job Group`）与 `v2.0` 展望 |
 | [docs/REFERENCE.md](./docs/REFERENCE.md) | 技术参考手册：工具面与推荐路径、Adapter 四层能力矩阵、默认配置与环境变量、业务错误码速查与 CLI 命令 |
 
-## 核心架构（v1.13.0）
+## 核心架构（v1.14.0）
 
 - **v1.13 统一模型发现、静态 `@preset` 别名与冻结模型身份（`core/models.mjs`、`core/schema.mjs`、`adapters/dsh.mjs`、`skills/`）**：
   - 新增 `model_list` 只读目录工具（默认 `refresh=false` 零网络延迟读取本地配置、缓存与 SQLite 最近成功历史；`refresh=true` 异步非阻塞探测已配置 OpenAI-compatible `/models` 与 `agy models`，不占控制面槽位、带 LRU 缓存、single-flight 并发合并与响应放大上限）；

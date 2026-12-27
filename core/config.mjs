@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { getConfigPath } from "../lib/paths.mjs";
+import { BridgeError } from "../lib/errors.mjs";
 
 const VALID_SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
 const VALID_LOG_MODES = new Set(["metadata-only", "redacted-preview", "full-debug"]);
@@ -244,7 +245,9 @@ function validateFileConfig(parsed) {
             errors.push(`Preset "${name}.effort" must be a string in: ${[...AGY_EFFORTS].join(", ")}.`);
           }
         }
-        const targetRule = BUILTIN_PRESET_TARGET_RULES[def.target];
+        const targetRule = Object.hasOwn(BUILTIN_PRESET_TARGET_RULES, def.target)
+          ? BUILTIN_PRESET_TARGET_RULES[def.target]
+          : null;
         if (targetRule) {
           for (const routedKey of ["provider", "model", "reasoning_effort", "effort"]) {
             if (def[routedKey] !== undefined && !targetRule.allowed.has(routedKey)) {
@@ -479,4 +482,423 @@ export function saveBridgeConfig(config, targetPath = null) {
   fs.writeFileSync(tmpPath, serialized, "utf8");
   fs.renameSync(tmpPath, dest);
   return { path: dest, backupPath };
+}
+
+// ── v1.15 V15-03: Restricted, Cross-Process Locked Preset & Favorite Editing Service ─────────
+// Invariants:
+// - NEVER flushes merged defaults or env-injected `AGENT_BRIDGE_EXTRA_ADAPTERS` into user config.
+// - Refuses to overwrite corrupt config (`CORRUPT_CONFIG`).
+// - Enforces optimistic concurrency via raw file content hash (`CONFIG_CONFLICT`).
+// - Strictly validates candidate config through `validateFileConfig()` (forbids `sandbox`, `base_url`, nested `@alias`).
+
+const CONFIG_LOCK_STALE_MS = 30_000;
+const CONFIG_LOCK_MAX_WAIT_MS = 1_500;
+
+export function computeConfigRawHash(customPath = null) {
+  const configPath = customPath ? path.resolve(customPath) : getConfigPath();
+  if (!fs.existsSync(configPath)) return "empty";
+  const buf = fs.readFileSync(configPath);
+  return crypto.createHash("sha256").update(buf).digest("hex").slice(0, 16);
+}
+
+function sleepSyncMs(ms) {
+  const sab = new SharedArrayBuffer(4);
+  const ia = new Int32Array(sab);
+  Atomics.wait(ia, 0, 0, Math.max(1, ms));
+}
+
+function isLocalPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+/**
+ * Owner-tokenized cross-process file lock (P1-14 / R2-P1-10):
+ * - Writes unique ownership token `{ pid, token, ts }` inside try/finally so failed write never leaks lock.
+ * - NEVER preempts a live holder PID merely because ageMs exceeded a threshold!
+ * - Reclaims stale locks ONLY when holder PID is confirmed dead, via atomic rename-then-verify-token-then-unlink
+ *   so two concurrent reclaimers NEVER unlink a newly acquired holder's lock!
+ * - Release verifies ownership token BEFORE unlinking.
+ */
+export function withConfigEditLock(configPath, fn) {
+  fs.mkdirSync(path.dirname(configPath), { recursive: true });
+  const lockPath = `${configPath}.edit.lock`;
+  const ownerToken = `${process.pid}:${Date.now()}:${crypto.randomBytes(8).toString("hex")}`;
+  const deadline = Date.now() + CONFIG_LOCK_MAX_WAIT_MS;
+  let acquired = false;
+
+  while (!acquired) {
+    let fd = null;
+    try {
+      fd = fs.openSync(lockPath, "wx");
+      try {
+        fs.writeSync(fd, JSON.stringify({ pid: process.pid, token: ownerToken, ts: Date.now() }));
+      } finally {
+        fs.closeSync(fd);
+      }
+      acquired = true;
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          fs.unlinkSync(lockPath);
+        } catch {}
+      }
+      if (err?.code !== "EEXIST") throw err;
+      try {
+        const st = fs.statSync(lockPath);
+        const ageMs = Date.now() - st.mtimeMs;
+        if (ageMs > CONFIG_LOCK_STALE_MS) {
+          let meta = null;
+          let holderAlive = false;
+          try {
+            meta = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+            if (meta && Number.isInteger(meta.pid) && meta.pid > 0) {
+              holderAlive = meta.pid === process.pid ? true : isLocalPidAlive(meta.pid);
+            }
+          } catch {}
+          // R2-P1-10: NEVER preempt an active live PID! Only reclaim confirmed-dead holders via atomic rename + token check!
+          if (!holderAlive) {
+            const observedToken = typeof meta?.token === "string" ? meta.token : null;
+            const reclaimPath = `${lockPath}.reclaim.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+            let moved = false;
+            try {
+              fs.renameSync(lockPath, reclaimPath);
+              moved = true;
+            } catch {}
+            if (moved) {
+              try {
+                let movedMeta = null;
+                try {
+                  movedMeta = JSON.parse(fs.readFileSync(reclaimPath, "utf8"));
+                } catch {}
+                const movedPidAlive =
+                  movedMeta && Number.isInteger(movedMeta.pid) && movedMeta.pid > 0
+                    ? movedMeta.pid === process.pid || isLocalPidAlive(movedMeta.pid)
+                    : false;
+                const tokenMatches =
+                  observedToken !== null
+                    ? movedMeta?.token === observedToken
+                    : !movedPidAlive;
+                if (!tokenMatches || movedPidAlive) {
+                  // A new live holder swapped in between stat and rename: restore it immediately!
+                  try {
+                    fs.renameSync(reclaimPath, lockPath);
+                  } catch {}
+                } else {
+                  try {
+                    fs.unlinkSync(reclaimPath);
+                  } catch {}
+                  continue;
+                }
+              } catch {
+                try {
+                  fs.unlinkSync(reclaimPath);
+                } catch {}
+              }
+            }
+          }
+        }
+      } catch {}
+      if (Date.now() >= deadline) {
+        throw new BridgeError(
+          "CONFIG_LOCKED",
+          `Config file "${configPath}" is currently locked by another process. Please retry.`,
+          { retryable: true }
+        );
+      }
+      sleepSyncMs(25);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      const current = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+      if (current?.token === ownerToken) {
+        fs.unlinkSync(lockPath);
+      }
+    } catch {}
+  }
+}
+
+function readEditableRawConfig(configPath, expectedRawHash = null) {
+  const exists = fs.existsSync(configPath);
+  let rawHash = "empty";
+  let raw = { schemaVersion: "1.13" };
+
+  if (exists) {
+    const buf = fs.readFileSync(configPath);
+    rawHash = crypto.createHash("sha256").update(buf).digest("hex").slice(0, 16);
+    let parsed;
+    try {
+      parsed = JSON.parse(buf.toString("utf8"));
+    } catch {
+      throw new BridgeError(
+        "CORRUPT_CONFIG",
+        `Refusing to modify corrupt config "${configPath}" (JSON syntax error). Fix or restore from backup first.`
+      );
+    }
+    const errs = validateFileConfig(parsed);
+    if (errs.length > 0) {
+      throw new BridgeError(
+        "CORRUPT_CONFIG",
+        `Refusing to modify invalid config "${configPath}": ${errs.join("; ")}`
+      );
+    }
+    raw = parsed;
+  }
+
+  if (expectedRawHash !== null && expectedRawHash !== undefined && expectedRawHash !== rawHash) {
+    throw new BridgeError(
+      "CONFIG_CONFLICT",
+      `Config changed concurrently (expected rawHash="${expectedRawHash}", actual="${rawHash}"). Reload and retry.`,
+      { retryable: true, details: { expectedRawHash, actualRawHash: rawHash } }
+    );
+  }
+
+  return { raw, rawHash, exists };
+}
+
+/**
+ * Single-read atomic snapshot of presets, favorites, and exact rawHash (P1-14):
+ * Computes `rawHash` and parses `presets`/`favorites` from the EXACT SAME buffer read so
+ * content and version hash can NEVER drift apart under concurrent writes!
+ */
+export function listPresets(customPath = null) {
+  const configPath = customPath ? path.resolve(customPath) : getConfigPath();
+  if (!fs.existsSync(configPath)) {
+    return {
+      ok: true,
+      configPath,
+      exists: false,
+      corruptConfig: false,
+      configRevision: "default",
+      rawHash: "empty",
+      presets: {},
+      favorites: [],
+    };
+  }
+  const buf = fs.readFileSync(configPath);
+  const rawHash = crypto.createHash("sha256").update(buf).digest("hex").slice(0, 16);
+  let parsed = null;
+  let loadError = null;
+  try {
+    parsed = JSON.parse(buf.toString("utf8"));
+  } catch (err) {
+    loadError = `JSON parse error: ${err?.message || String(err)}`;
+  }
+  if (!loadError) {
+    const errs = validateFileConfig(parsed);
+    if (errs.length > 0) {
+      loadError = errs.join("; ");
+    }
+  }
+  if (loadError) {
+    return {
+      ok: true,
+      configPath,
+      exists: true,
+      corruptConfig: true,
+      loadError,
+      configRevision: `corrupt:${rawHash}`,
+      rawHash,
+      presets: {},
+      favorites: [],
+    };
+  }
+  const presets = isPlainObject(parsed.presets) ? { ...parsed.presets } : {};
+  const favorites = Array.isArray(parsed.favorites)
+    ? parsed.favorites.filter((f) => typeof f === "string" && f.trim())
+    : [];
+  return {
+    ok: true,
+    configPath,
+    exists: true,
+    corruptConfig: false,
+    configRevision: rawHash,
+    rawHash,
+    presets,
+    favorites,
+  };
+}
+
+export function upsertPreset(
+  name,
+  spec,
+  { customPath = null, configPath: configPathOpt = null, expectedRawHash = null } = {}
+) {
+  const cleanName = typeof name === "string" ? name.trim().replace(/^@/, "") : "";
+  if (!cleanName || !PRESET_NAME_RE.test(cleanName) || isForbiddenPresetName(cleanName)) {
+    throw new BridgeError(
+      "INVALID_ARGUMENTS",
+      `Invalid preset name "${String(name)}": expected 1-48 alphanumeric, "_" or "-" chars.`
+    );
+  }
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+    throw new BridgeError("INVALID_ARGUMENTS", "Preset definition must be a plain object.");
+  }
+  const cleanSpec = {};
+  for (const [k, v] of Object.entries(spec)) {
+    if (v === undefined || v === null || v === "") continue;
+    if (!PRESET_ALLOWED_KEYS.has(k)) {
+      throw new BridgeError(
+        "INVALID_ARGUMENTS",
+        `Disallowed preset field "${k}". Presets may only set: ${[...PRESET_ALLOWED_KEYS].join(", ")}.`
+      );
+    }
+    cleanSpec[k] = typeof v === "string" ? v.trim() : v;
+  }
+
+  const effectivePath = customPath || configPathOpt || null;
+  const configPath = effectivePath ? path.resolve(effectivePath) : getConfigPath();
+  return withConfigEditLock(configPath, () => {
+    const { raw } = readEditableRawConfig(configPath, expectedRawHash);
+    const nextPresets = { ...(isPlainObject(raw.presets) ? raw.presets : {}), [cleanName]: cleanSpec };
+    const candidate = { ...raw, presets: nextPresets };
+    const errs = validateFileConfig(candidate);
+    if (errs.length > 0) {
+      throw new BridgeError("INVALID_ARGUMENTS", `Invalid preset "${cleanName}": ${errs.join("; ")}`);
+    }
+    const saved = saveBridgeConfig(candidate, configPath);
+    const reloaded = loadBridgeConfig(configPath);
+    const rawHash = computeConfigRawHash(configPath);
+    return {
+      ok: true,
+      name: cleanName,
+      alias: `@${cleanName}`,
+      preset: cleanSpec,
+      configPath,
+      backupPath: saved.backupPath,
+      rawHash,
+      configRevision: reloaded._meta.configRevision,
+      presets: { ...(reloaded.presets || {}) },
+      favorites: [...(reloaded.favorites || [])],
+    };
+  });
+}
+
+export function deletePreset(
+  name,
+  { customPath = null, configPath: configPathOpt = null, expectedRawHash = null } = {}
+) {
+  const cleanName = typeof name === "string" ? name.trim().replace(/^@/, "") : "";
+  if (!cleanName || !PRESET_NAME_RE.test(cleanName) || isForbiddenPresetName(cleanName)) {
+    throw new BridgeError("INVALID_ARGUMENTS", `Invalid preset name "${String(name)}".`);
+  }
+  const effectivePath = customPath || configPathOpt || null;
+  const configPath = effectivePath ? path.resolve(effectivePath) : getConfigPath();
+  return withConfigEditLock(configPath, () => {
+    const { raw } = readEditableRawConfig(configPath, expectedRawHash);
+    const curPresets = isPlainObject(raw.presets) ? { ...raw.presets } : {};
+    const existed = Object.prototype.hasOwnProperty.call(curPresets, cleanName);
+    if (!existed) {
+      throw new BridgeError("PRESET_NOT_FOUND", `Preset "@${cleanName}" does not exist.`);
+    }
+    delete curPresets[cleanName];
+    const candidate = { ...raw, presets: curPresets };
+    if (Array.isArray(raw.favorites)) {
+      candidate.favorites = raw.favorites.filter((f) => f !== `@${cleanName}` && f !== cleanName);
+    }
+    const errs = validateFileConfig(candidate);
+    if (errs.length > 0) {
+      throw new BridgeError("INVALID_ARGUMENTS", `Failed to delete preset: ${errs.join("; ")}`);
+    }
+    const saved = saveBridgeConfig(candidate, configPath);
+    const reloaded = loadBridgeConfig(configPath);
+    const rawHash = computeConfigRawHash(configPath);
+    return {
+      ok: true,
+      deleted: cleanName,
+      alias: `@${cleanName}`,
+      configPath,
+      backupPath: saved.backupPath,
+      rawHash,
+      configRevision: reloaded._meta.configRevision,
+      presets: { ...(reloaded.presets || {}) },
+      favorites: [...(reloaded.favorites || [])],
+    };
+  });
+}
+
+export function setFavorite(
+  entry,
+  enabled = true,
+  {
+    customPath = null,
+    configPath: configPathOpt = null,
+    expectedRawHash = null,
+    clearInheritedPresets = [],
+  } = {}
+) {
+  const cleanEntry = typeof entry === "string" ? entry.trim() : "";
+  if (!cleanEntry || cleanEntry.length > 256) {
+    throw new BridgeError("INVALID_ARGUMENTS", "Favorite entry must be a non-empty string (<= 256 chars).");
+  }
+  const effectivePath = customPath || configPathOpt || null;
+  const configPath = effectivePath ? path.resolve(effectivePath) : getConfigPath();
+  return withConfigEditLock(configPath, () => {
+    const { raw } = readEditableRawConfig(configPath, expectedRawHash);
+    const curFavs = Array.isArray(raw.favorites) ? raw.favorites.filter((f) => typeof f === "string" && f.trim()) : [];
+    const nextSet = new Set(curFavs);
+    const bareName = cleanEntry.startsWith("@") ? cleanEntry.slice(1) : cleanEntry;
+    const candidate = { ...raw };
+    let nextPresets = isPlainObject(raw.presets) ? { ...raw.presets } : null;
+    let presetsMutated = false;
+
+    const clearPresetFav = (presetName) => {
+      const pn = String(presetName || "").trim().replace(/^@/, "");
+      if (!pn) return;
+      nextSet.delete(pn);
+      nextSet.delete(`@${pn}`);
+      if (nextPresets && Object.hasOwn(nextPresets, pn) && isPlainObject(nextPresets[pn])) {
+        if (Object.hasOwn(nextPresets[pn], "favorite")) {
+          const updatedPreset = { ...nextPresets[pn] };
+          delete updatedPreset.favorite;
+          nextPresets[pn] = updatedPreset;
+          presetsMutated = true;
+        }
+      }
+    };
+
+    if (enabled) {
+      nextSet.add(cleanEntry);
+    } else {
+      nextSet.delete(cleanEntry);
+      clearPresetFav(bareName);
+      // R2-P2-04: When unstarring a model that inherited a star from presets, allow atomically clearing those presets too.
+      if (Array.isArray(clearInheritedPresets)) {
+        for (const p of clearInheritedPresets) {
+          clearPresetFav(p);
+        }
+      }
+      if (presetsMutated && nextPresets) {
+        candidate.presets = nextPresets;
+      }
+    }
+    candidate.favorites = [...nextSet];
+    const errs = validateFileConfig(candidate);
+    if (errs.length > 0) {
+      throw new BridgeError("INVALID_ARGUMENTS", `Invalid favorites update: ${errs.join("; ")}`);
+    }
+    const saved = saveBridgeConfig(candidate, configPath);
+    const reloaded = loadBridgeConfig(configPath);
+    const rawHash = computeConfigRawHash(configPath);
+    return {
+      ok: true,
+      entry: cleanEntry,
+      enabled: Boolean(enabled),
+      favorite: Boolean(enabled),
+      configPath,
+      backupPath: saved.backupPath,
+      rawHash,
+      configRevision: reloaded._meta.configRevision,
+      favorites: [...(reloaded.favorites || [])],
+    };
+  });
 }

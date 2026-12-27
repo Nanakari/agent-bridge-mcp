@@ -10,11 +10,12 @@ import { PixelBadge } from "../visual/PixelBadge.tsx";
 export interface MembersViewProps {
   state: MonitorState;
   effectiveTheme: "light" | "dark";
+  observeOnly?: boolean;
   onOpenJob: (jobId: string, tab?: DetailTab) => void;
   onCancelJob: (jobId: string) => void;
 }
 
-export function MembersView({ state, effectiveTheme, onOpenJob, onCancelJob }: MembersViewProps) {
+export function MembersView({ state, effectiveTheme, observeOnly = false, onOpenJob, onCancelJob }: MembersViewProps) {
   const { members, busyAction } = state;
 
   if (members.length === 0) {
@@ -114,7 +115,7 @@ export function MembersView({ state, effectiveTheme, onOpenJob, onCancelJob }: M
                           改动
                         </button>
                       ) : null}
-                      {isActive ? (
+                      {!observeOnly && isActive ? (
                         <button
                           type="button"
                           class="btn sm btn-danger"

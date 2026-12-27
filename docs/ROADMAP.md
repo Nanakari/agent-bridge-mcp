@@ -1,7 +1,7 @@
-# Agent Bridge MCP 演进路线图（Roadmap: v1.8 → v1.9 → v1.13 → v1.14 → v2.0）
+# Agent Bridge MCP 演进路线图（Roadmap: v1.8 → v1.9 → v1.13 → v1.14 → v1.15 → v2.0）
 
-- **当前基线**：`v1.14.0`（SQLite Schema v15，配置 Schema `1.13`，27 套后端离线测试 + 23 项前端类型检查/行为单测与 G36 字节一致性门禁；维持 27 非 UI / 44 UI 零工具数膨胀），已完成 `v1.14` 全部三阶段（性能与正确性修复、Monitor 协作工作台与跨会话恢复、自然语言默认协作与 Skill 套件）。
-- **下一阶段重点（`v1.15`）**：Worker 受限权限与最小工具集、完整 Verification Gate 与 Tool Profile；按需扩展 `HttpSidecarTransport` 复用同一套前端作为常驻 Sidecar UI 插件。
+- **当前基线**：`v1.14.0`（commit `a7e8024`，SQLite Schema v15，配置 Schema `1.13`，28 套后端离线测试 + 24 项前端单测与 G36 字节一致性门禁，经 GPT-6.3-Astra 8 轮严审正式 **GO**；维持 27 非 UI / 44 UI 零工具数膨胀）。
+- **当前版本重心（`v1.15` — 协作工作台与快捷委派）**：围绕“**一句话派单、直选模型与思考强度、开箱即用协作编排、随时看见工作状态、随时安全纠偏**”分阶段演进，坚持新增 **0 个模型可见 MCP 工具**、预设不夹带写/审批权、严守既有安全不变量。
 
 ---
 
@@ -176,17 +176,44 @@
 
 ---
 
-## 5. v1.15 与后续可选演进
+## 5. v1.15：`协作工作台与快捷委派`（经主控与 GPT-6.3-Astra 联合评审冻结）
 
-### v1.15 候选重心
-- **Worker 受限权限与最小工具集**：三档角色（`orchestrator` / `worker` / `human`），Worker 仅按需获得受限 Board/Status 读写能力，禁止递归派发与正式交付。
-- **完整 Verification Gate**：项目级可信验证命令、验证快照绑定、联合集成验证与变更后自动失效。
-- **Tool Profile 与上下文优化**：按需收敛暴露工具面（反对过早重构成 `bridge(action, payload)` 万能工具）。
+> 目标：把 v1.14 已经成熟的底层能力转化为“**想调用谁一句话就能调用、想让它想多久直接能选、多模型协作无需手动建组、打开工作台就能看清状态、跑偏能够安全立刻纠偏**”的日常体验。
+>
+> **红线约束**：新增 **0 个模型可见 MCP 工具**；预设严禁夹带 `sandbox`/`base_url`/审批权；思考强度严分“目录声明”与“实际可控”（禁止静默忽略）；不默认持久化全量原始 Prompt；独立 Web Monitor 严守本机鉴权、Origin/CSRF 与服务端项目归属校验。
 
-### 已确认后续可选演进项
-- **Sidecar UI 插件载体（`HttpSidecarTransport`）**：复用 `ui/src/` 同一套核心组件，按需封装为 Antigravity 辅助侧栏常驻插件。
-- **显式 opt-in 未提交基线带入**：允许主控显式传参将指定的未提交改动快照带入新 Worktree。
-- **生态与隐私增强**：Adapter 契约兼容性测试工具、单任务彻底擦除、思考过程最小化留存配置。
+### 5.1 Step 1：极简调用 + 模型控制能力 + 受限预设管理 + `/boost`（`Implemented`，Suite 29）
+
+| 编号 | 内容 | 关键约束 |
+|---|---|---|
+| **V15-01** | **模型控制能力元信息（`reasoningControl`）** | `core/models.mjs` 明确区分目录声明 `reasoningEfforts` 与 Bridge 实际单次控制能力 `reasoningControl`（`codex_run`/`codex_review`/`agy_run` 可控；`dsh_run`/`claude_run`/`llm_run` 如实标注 `supported: false`），并补充来源可信度标识 |
+| **V15-02** | **统一调用解析层（`core/dispatch.mjs`）** | 统一解析 `@preset`、`@preset:deep`、`codex:high`、语义强度（`auto/fast/normal/deep/max`）与原生档位；禁止误切模型 ID 内冒号；不支持强度覆盖时明确告警/拒绝而非静默忽略；为 CLI / Monitor / Skill 提供共享派单预览（含写任务 `baselinePrecheck` 提醒） |
+| **V15-03** | **受限预设与收藏编辑服务（`core/config.mjs`）** | 提供 `listPresets / upsertPreset / deletePreset / setFavorite`，跨进程锁 + 原始内容 SHA-256 并发冲突检测 + 损坏配置拒绝覆盖 + 仅改 `presets/favorites` 绝不写回合并默认值或 env 插件 |
+| **V15-04** | **日常高频 CLI 与 Skill 体检（`bin/agent-bridge.mjs`）** | 新增 `agent-bridge models`、`agent-bridge presets list/set/delete/favorite`、`agent-bridge ask [--dry-run] [--write] [--intensity ...]`；`doctor` 增加内置 Skill 安装状态检查 |
+| **V15-05** | **`/ask` 与 `/boost` Skill 套件** | `/ask` 统一自然语言与快捷语法委派；`/boost` 双异构模型并行独立分析 + 主控核实汇总（仅关键分歧或用户要求时追加最多 1 轮交叉质询） |
+
+### 5.2 Step 2：Monitor 可控工作台 + 实时干预闭环 + `/teamwork`（`Implemented`，Suite 30）
+
+| 编号 | 内容 | 关键约束 |
+|---|---|---|
+| **V15-06** | **Monitor 展示实际模型、思考强度与权限** | 首页与详情清晰区分请求模型 / 解析模型 / 观测模型、思考档位与读写沙箱 |
+| **V15-07** | **统一「待我介入」行动清单与模型选择器** | 合并去重 Attention / Recovery / Delivery 行动项；内嵌模型浏览器 + 收藏/预设编辑 UI |
+| **V15-08** | **Quick Dispatch 快捷派单台** | 复用 `core/dispatch.mjs` 提供单次委派输入、模型/预设/强度选择器与派单前基线预览，默认只读 |
+| **V15-09** | **实时干预四动作闭环** | 清晰拆分 `继续会话 Resume` / `停止并纠偏 Redirect`（严格 `cancel` 确认终止后再 `resume`，无会话明确降级重派）/ `换模型重试 Retry` / `跨 Agent 交接 Handoff`（复用受管 Worktree 而非截断 Diff） |
+| **V15-10** | **`/teamwork` 交付型协作 Skill** | 主控规划 → 隔离 Worktree 编码 → 异构只读实审 Worktree 产物 → 最多 1 次受限自动返工 → 严分实现/评审/验证三态 → 默认停在 Delivery 等人工确认 |
+
+### 5.3 Step 3：跨宿主常驻观察（CLI + 独立 Web Monitor 观察版）（`Implemented`，Suite 31）
+
+| 编号 | 内容 | 关键约束 |
+|---|---|---|
+| **V15-11** | **终端实时盯盘（`agent-bridge jobs --watch`）** | 零端口开销解决 Codex / DSH / 终端宿主随时看状态需求 |
+| **V15-12** | **独立本地 Web Monitor 观察版（`agent-bridge ui`）** | 复用 `ui/dist/monitor.html` + `HttpSidecarTransport`，仅绑定 `127.0.0.1` 随机端口 + 一次性启动凭据 + 严格 Host/Origin/CSP/no-store + 服务端项目归属校验；先上线观察版，安全验收后再逐步开放受控写操作 |
+
+### 5.4 Step 4（后续按真实使用验证再推进）
+- DSH / Claude 单次思考强度实机适配与同会话强度覆盖验证；
+- `/workflow` 固定阶段模板（`review / feature / research / bugfix`）；
+- Worker 受限实例身份 + 资源级授权（作为真正自主 `/swarm` 的前提）；
+- 完整 Verification Gate（项目级可信验证命令、快照绑定、漂移失效）。
 
 ---
 

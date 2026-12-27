@@ -14,6 +14,7 @@ import { TransportError, type Transport } from "../transport/types.ts";
 export interface DeliveryViewProps {
   state: MonitorState;
   transport: Transport;
+  observeOnly?: boolean;
   onChangeFilter: (sf: DeliveryStatusFilter) => void;
   onRefreshDelivery: () => void;
   onLoadMoreDelivery?: () => void;
@@ -29,6 +30,7 @@ function makeReturnKey(jobId: string): string {
 export function DeliveryView({
   state,
   transport,
+  observeOnly = false,
   onChangeFilter,
   onRefreshDelivery,
   onLoadMoreDelivery,
@@ -494,7 +496,7 @@ export function DeliveryView({
           const pf = preflightByPath[item.path];
           const appliedRes = lastApplyResult[item.path];
           const isActive = activePath === item.path;
-          const canSelectForIntegrate = item.status === "preserved" || item.status === "reviewing";
+          const canSelectForIntegrate = !observeOnly && (item.status === "preserved" || item.status === "reviewing");
           const targetJobId = item.currentJobId || item.ownerJobId;
           const boardTarget = item.returnableBoard !== undefined ? item.returnableBoard : item.linkedBoard;
           const returnDraft = returnDraftsByPath[item.path] || { comment: "", key: "" };
@@ -545,9 +547,9 @@ export function DeliveryView({
 
               <div class="board-actions-bar">
                 <button type="button" class="btn sm" disabled={opBusy} onClick={() => void handleInspect(item)}>
-                  审阅改动
+                  {observeOnly ? "只读审阅改动" : "审阅改动"}
                 </button>
-                {item.status !== "applied" && item.status !== "cleaned" ? (
+                {!observeOnly && item.status !== "applied" && item.status !== "cleaned" ? (
                   <>
                     <select
                       class="scope-select sm speed-select"
@@ -573,7 +575,7 @@ export function DeliveryView({
                     <button type="button" class="btn sm" onClick={() => onOpenJob(targetJobId, "diff")}>
                       查看任务{item.currentAttempt && item.currentAttempt > 1 ? ` #${item.currentAttempt}` : ""}
                     </button>
-                    {item.status !== "applied" && item.status !== "cleaned" ? (
+                    {!observeOnly && item.status !== "applied" && item.status !== "cleaned" ? (
                       <button
                         type="button"
                         class="btn sm"
@@ -596,9 +598,11 @@ export function DeliveryView({
                     ) : null}
                   </>
                 ) : null}
-                <button type="button" class="btn sm" disabled={opBusy} onClick={() => void handleSafeCleanup(item)}>
-                  安全清理
-                </button>
+                {!observeOnly ? (
+                  <button type="button" class="btn sm" disabled={opBusy} onClick={() => void handleSafeCleanup(item)}>
+                    安全清理
+                  </button>
+                ) : null}
                 {item.status !== "applied" && item.status !== "cleaned" ? (
                   <button
                     type="button"

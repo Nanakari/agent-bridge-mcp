@@ -21,7 +21,17 @@ import {
   getAdapterConfig,
   isAdapterEnabledInConfig,
   saveBridgeConfig,
+  withConfigEditLock,
+  listPresets,
+  upsertPreset,
+  deletePreset,
+  setFavorite,
 } from "../core/config.mjs";
+import { discoverModelsCatalog } from "../core/models.mjs";
+import { resolveDispatchPlan, translateIntensityForTarget } from "../core/dispatch.mjs";
+import { captureJobsWatchSnapshot, formatJobsWatchFrame, resolveWatchProjectKey } from "../lib/monitor/cli_watch.mjs";
+import { GROUP_PATTERN } from "../lib/job_budget.mjs";
+import { startWebMonitorSidecar } from "../lib/monitor/web_sidecar.mjs";
 import { validateAdapterContract } from "../core/registry.mjs";
 import { createDefaultRegistry } from "../adapters/index.mjs";
 
@@ -68,8 +78,56 @@ function parseStrictNonNegativeInt(raw, flagName) {
   return n;
 }
 
+export function assertAllowedCommandFlags(
+  cmdLabel,
+  flags,
+  allowedKeys,
+  { minPositional = 1, maxPositional = Infinity } = {}
+) {
+  if (flags.unknownFlags && flags.unknownFlags.length > 0) {
+    throw new Error(`Unknown flag(s) for ${cmdLabel}: ${flags.unknownFlags.join(", ")}`);
+  }
+  const allowed = new Set(["_", "unknownFlags", "help", ...allowedKeys]);
+  const disallowed = Object.keys(flags).filter((k) => !allowed.has(k));
+  if (disallowed.length > 0) {
+    throw new Error(`Unsupported flag(s) for ${cmdLabel}: ${disallowed.join(", ")}. See --help.`);
+  }
+  if (flags._.length < minPositional) {
+    throw new Error(`Missing required argument(s) for ${cmdLabel}. See --help.`);
+  }
+  if (flags._.length > maxPositional) {
+    throw new Error(`Unexpected positional argument(s) for ${cmdLabel}: ${flags._.slice(maxPositional).join(", ")}`);
+  }
+}
+
 export function parseFlags(argv) {
   const flags = { _: [], unknownFlags: [] };
+  const valueFlags = {
+    "--adapter": "adapter",
+    "--capability": "capability",
+    "--target": "target",
+    "--model": "model",
+    "--provider": "provider",
+    "--intensity": "intensity",
+    "--reasoning-effort": "reasoningEffort",
+    "--effort": "effort",
+    "--label": "label",
+    "--description": "description",
+    "--expected-hash": "expectedHash",
+    "--cwd": "cwd",
+    "--group": "group",
+    "--title": "title",
+    "--project": "project",
+  };
+  const intFlags = {
+    "--timeout": "timeout",
+    "--interval": "interval",
+    "--limit": "limit",
+    "--max-ticks": "maxTicks",
+    "--port": "port",
+    "--keep": "keep",
+    "--min-age-hours": "minAgeHours",
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--json") flags.json = true;
@@ -78,23 +136,41 @@ export function parseFlags(argv) {
     else if (a === "--approve-exec") flags.approveExec = true;
     else if (a === "--no-network") flags.noNetwork = true;
     else if (a === "--reprobe") flags.reprobe = true;
+    else if (a === "--refresh") flags.refresh = true;
+    else if (a === "--all" || a === "--include-unavailable") flags.includeUnavailable = true;
+    else if (a === "--favorite") flags.favorite = true;
+    else if (a === "--off") flags.off = true;
+    else if (a === "--write") flags.write = true;
+    else if (a === "--async") flags.async = true;
+    else if (a === "--allow-default-intensity") flags.allowDefaultIntensity = true;
+    else if (a === "--watch") flags.watch = true;
+    else if (a === "--no-open") flags.noOpen = true;
     else if (["--job", "--worktree", "--ttl-sec", "--strategy"].includes(a)) {
       if (!argv[i + 1] || argv[i + 1].startsWith("-") || flags[a] !== undefined) {
         throw new Error(`Missing or duplicate value for ${a}.`);
       }
       flags[a] = argv[++i];
+    } else if (Object.prototype.hasOwnProperty.call(valueFlags, a)) {
+      const key = valueFlags[a];
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-") || flags[key] !== undefined) {
+        throw new Error(`Missing or duplicate value for ${a}.`);
+      }
+      flags[key] = next;
+      i++;
     } else if (a === "--config") {
       const next = argv[i + 1];
-      if (!next || next.startsWith("-")) {
-        throw new Error("Missing path value for --config.");
+      if (!next || next.startsWith("-") || flags.config !== undefined) {
+        throw new Error("Missing or duplicate path value for --config.");
       }
       flags.config = next;
       i++;
-    } else if (a === "--keep") {
-      flags.keep = parseStrictNonNegativeInt(argv[i + 1], "--keep");
-      i++;
-    } else if (a === "--min-age-hours") {
-      flags.minAgeHours = parseStrictNonNegativeInt(argv[i + 1], "--min-age-hours");
+    } else if (Object.prototype.hasOwnProperty.call(intFlags, a)) {
+      const key = intFlags[a];
+      if (flags[key] !== undefined) {
+        throw new Error(`Duplicate value for ${a}.`);
+      }
+      flags[key] = parseStrictNonNegativeInt(argv[i + 1], a);
       i++;
     } else if (a === "-h" || a === "--help") {
       flags.help = true;
@@ -111,6 +187,24 @@ function printHelp() {
   console.log(`Agent Bridge CLI v${PKG_VERSION} — Local-first Multi-Agent MCP Runtime
 
 Usage:
+  agent-bridge models [--adapter <id>] [--capability <cap>] [--refresh] [--all] [--config <path>] [--json]
+      Browse callable models, @presets, trust levels, and real reasoning intensity controls.
+
+  agent-bridge presets list [--config <path>] [--json]
+  agent-bridge presets set <name> --target <tool> [--model <id>] [--provider <p>] [--intensity <tier>] [--reasoning-effort <e>] [--effort <e>] [--label <text>] [--description <text>] [--favorite] [--expected-hash <sha>] [--config <path>] [--json]
+  agent-bridge presets delete <name> [--expected-hash <sha>] [--config <path>] [--json]
+  agent-bridge presets favorite <entry> [--off] [--expected-hash <sha>] [--config <path>] [--json]
+      Safely manage @presets and favorites in bridge.config.json (locked, hash-checked, raw-config preserving).
+
+  agent-bridge ask <@preset[:intensity]|runner[:intensity]|model> <prompt...> [--write] [--intensity <auto|fast|normal|deep|max>] [--target <tool>] [--model <id>] [--provider <p>] [--cwd <dir>] [--timeout <sec>] [--group <id>] [--title <text>] [--allow-default-intensity] [--dry-run] [--async] [--config <path>] [--json]
+      Unified one-liner to preview (--dry-run) or invoke any configured agent/model with honest reasoning control.
+
+  agent-bridge jobs [--watch] [--interval <ms>] [--group <id>] [--project <path>] [--limit <N>] [--config <path>] [--json]
+      Zero-port terminal live job & activity dashboard (great for Codex CLI / DSH / terminal workflows).
+
+  agent-bridge ui [--port <N>] [--project <path>] [--no-open] [--config <path>] [--json]
+      Start standalone local Web Monitor (Observe-Only Edition, loopback 127.0.0.1 + one-time token auth).
+
   agent-bridge init [--dry-run] [--write-clients] [--approve-exec] [--no-network] [--reprobe] [--config <path>] [--json]
       Auto-discover installed CLIs (Codex, Antigravity, DSH, Claude Code, Ollama),
       safely create/update bridge.config.json (preserving disabled adapters & custom plugin settings),
@@ -412,6 +506,12 @@ export function patchCodexToml(
 }
 
 async function cmdInit(flags) {
+  assertAllowedCommandFlags(
+    "init",
+    flags,
+    ["dryRun", "writeClients", "approveExec", "noNetwork", "reprobe", "config", "json"],
+    { minPositional: 1, maxPositional: 1 }
+  );
   // FIX-03 / AB16-014: Load existing config from target `--config` path, NOT default path!
   const targetConfigPath = flags.config ? path.resolve(flags.config) : getConfigPath();
   const existing = loadBridgeConfig(targetConfigPath);
@@ -438,75 +538,87 @@ async function cmdInit(flags) {
     ? { reachable: false, models: [], skipped: true }
     : await checkOllamaReachable(existing.providers?.ollama?.baseUrl);
 
-  // P0-08 + P1-H03: Preserve ALL existing external plugin adapter entries from raw file config
-  // (including `enabled: false` and custom fields), and distinguish explicit user values from defaults!
-  const rawAdapters =
-    existing._rawFileConfig?.adapters &&
-    typeof existing._rawFileConfig.adapters === "object" &&
-    !Array.isArray(existing._rawFileConfig.adapters)
-      ? existing._rawFileConfig.adapters
-      : {};
-  const adaptersSection = {};
-  for (const [k, v] of Object.entries(rawAdapters)) {
-    if (v && typeof v === "object" && !Array.isArray(v)) {
-      adaptersSection[k] = { ...v };
-    }
-  }
-  for (const item of probed) {
-    const rawPrev =
-      rawAdapters[item.id] && typeof rawAdapters[item.id] === "object" && !Array.isArray(rawAdapters[item.id])
-        ? rawAdapters[item.id]
+  const buildInitConfigFromBase = (baseCfg) => {
+    const rawAdapters =
+      baseCfg._rawFileConfig?.adapters &&
+      typeof baseCfg._rawFileConfig.adapters === "object" &&
+      !Array.isArray(baseCfg._rawFileConfig.adapters)
+        ? baseCfg._rawFileConfig.adapters
         : {};
-    const prev = existing.adapters?.[item.id] || {};
-    const hadExplicitEnabled = existing._meta.exists && typeof rawPrev.enabled === "boolean";
-    // Preserve administrator's explicit disabled choice unless `--reprobe` is passed (AB16-014)
-    const enabled =
-      hadExplicitEnabled && !flags.reprobe
-        ? rawPrev.enabled
-        : item.id === "openai-compatible"
-          ? true
-          : Boolean(item.probe?.ok);
-
-    const entry = { ...prev, ...rawPrev, enabled };
-    if (item.probe?.ok) {
-      if (item.probe.script && !entry.script) entry.script = item.probe.script;
-      if (item.probe.executable && item.probe.mode !== "node-js" && !entry.executable) {
-        entry.executable = item.probe.executable;
+    const adaptersSection = {};
+    for (const [k, v] of Object.entries(rawAdapters)) {
+      if (v && typeof v === "object" && !Array.isArray(v)) {
+        adaptersSection[k] = { ...v };
       }
-      if (item.probe.dshHome && !entry.home) entry.home = item.probe.dshHome;
     }
-    adaptersSection[item.id] = entry;
-  }
+    for (const item of probed) {
+      const rawPrev =
+        rawAdapters[item.id] && typeof rawAdapters[item.id] === "object" && !Array.isArray(rawAdapters[item.id])
+          ? rawAdapters[item.id]
+          : {};
+      const prev = baseCfg.adapters?.[item.id] || {};
+      const hadExplicitEnabled = baseCfg._meta.exists && typeof rawPrev.enabled === "boolean";
+      // Preserve administrator's explicit disabled choice unless `--reprobe` is passed (AB16-014)
+      const enabled =
+        hadExplicitEnabled && !flags.reprobe
+          ? rawPrev.enabled
+          : item.id === "openai-compatible"
+            ? true
+            : Boolean(item.probe?.ok);
 
-  const rawOllama = existing._rawFileConfig?.providers?.ollama || {};
-  const prevOllama = existing.providers?.ollama || {};
-  const nextConfig = {
-    schemaVersion: "1.13",
-    policy: existing.policy,
-    adapters: adaptersSection,
-    providers: {
-      ...(existing.providers || {}),
-      ollama: {
-        ...prevOllama,
-        baseUrl: rawOllama.baseUrl || prevOllama.baseUrl || "http://localhost:11434/v1",
-        apiKeyEnv: rawOllama.apiKeyEnv ?? prevOllama.apiKeyEnv ?? "",
-        defaultModel:
-          rawOllama.defaultModel || ollama.models[0] || prevOllama.defaultModel || "qwen3:8b",
+      const entry = { ...prev, ...rawPrev, enabled };
+      if (item.probe?.ok) {
+        if (item.probe.script && !entry.script) entry.script = item.probe.script;
+        if (item.probe.executable && item.probe.mode !== "node-js" && !entry.executable) {
+          entry.executable = item.probe.executable;
+        }
+        if (item.probe.dshHome && !entry.home) entry.home = item.probe.dshHome;
+      }
+      adaptersSection[item.id] = entry;
+    }
+
+    const rawOllama = baseCfg._rawFileConfig?.providers?.ollama || {};
+    const prevOllama = baseCfg.providers?.ollama || {};
+    return {
+      schemaVersion: "1.13",
+      policy: baseCfg.policy,
+      adapters: adaptersSection,
+      providers: {
+        ...(baseCfg.providers || {}),
+        ollama: {
+          ...prevOllama,
+          baseUrl: rawOllama.baseUrl || prevOllama.baseUrl || "http://localhost:11434/v1",
+          apiKeyEnv: rawOllama.apiKeyEnv ?? prevOllama.apiKeyEnv ?? "",
+          defaultModel:
+            rawOllama.defaultModel || ollama.models[0] || prevOllama.defaultModel || "qwen3:8b",
+        },
       },
-    },
-    presets: existing._rawFileConfig?.presets || existing.presets || {},
-    favorites: Array.isArray(existing._rawFileConfig?.favorites)
-      ? existing._rawFileConfig.favorites
-      : Array.isArray(existing.favorites)
-        ? existing.favorites
-        : [],
-    // Only persist file-declared pluginAdapters, never env-injected AGENT_BRIDGE_EXTRA_ADAPTERS (AB16-014)
-    pluginAdapters: existing._filePluginAdapters || [],
+      presets: baseCfg._rawFileConfig?.presets || baseCfg.presets || {},
+      favorites: Array.isArray(baseCfg._rawFileConfig?.favorites)
+        ? baseCfg._rawFileConfig.favorites
+        : Array.isArray(baseCfg.favorites)
+          ? baseCfg.favorites
+          : [],
+      // Only persist file-declared pluginAdapters, never env-injected AGENT_BRIDGE_EXTRA_ADAPTERS (AB16-014)
+      pluginAdapters: baseCfg._filePluginAdapters || [],
+    };
   };
 
+  let nextConfig = buildInitConfigFromBase(existing);
   let savedMeta = null;
   if (!flags.dryRun) {
-    savedMeta = saveBridgeConfig(nextConfig, targetConfigPath);
+    // R2-P1-10: Re-read latest config INSIDE `withConfigEditLock` and merge probe results so concurrent
+    // preset/favorite/plugin edits made during async probing are NEVER lost!
+    savedMeta = withConfigEditLock(targetConfigPath, () => {
+      const latest = loadBridgeConfig(targetConfigPath);
+      if (latest._meta.corruptConfig) {
+        throw new Error(
+          `Refusing to overwrite corrupt config at "${targetConfigPath}": ${latest._meta.loadError}. Fix or move it first.`
+        );
+      }
+      nextConfig = buildInitConfigFromBase(latest);
+      return saveBridgeConfig(nextConfig, targetConfigPath);
+    });
   }
 
   const clientActions = [];
@@ -533,7 +645,7 @@ async function cmdInit(flags) {
       "board_list",
       "board_read",
       "board_update",
-      ...probed.filter((p) => adaptersSection[p.id]?.enabled && p.probe?.ok).flatMap((p) => p.tools),
+      ...probed.filter((p) => nextConfig.adapters[p.id]?.enabled && p.probe?.ok).flatMap((p) => p.tools),
     ];
     clientActions.push(
       patchCodexToml(codexCfg, enabledTools, Boolean(flags.dryRun), clientExtraEnv, {
@@ -555,7 +667,7 @@ async function cmdInit(flags) {
       id: p.id,
       kind: p.kind,
       ok: Boolean(p.probe?.ok),
-      enabled: adaptersSection[p.id].enabled,
+      enabled: nextConfig.adapters[p.id].enabled,
       tools: p.tools,
     })),
     ollama,
@@ -594,6 +706,7 @@ async function cmdInit(flags) {
 }
 
 async function cmdDoctor(flags) {
+  assertAllowedCommandFlags("doctor", flags, ["config", "json"], { minPositional: 1, maxPositional: 1 });
   if (flags.config) {
     process.env.AGENT_BRIDGE_CONFIG_PATH = path.resolve(flags.config);
   }
@@ -719,6 +832,51 @@ async function cmdDoctor(flags) {
       : `Missing ${monitorHtmlPath} (run \`npm run build:ui\`)`,
   });
 
+  // Read-only Skill installation check (v1.15 V15-04): verifies repo skills are synced to user skills dir.
+  const repoSkillsDir = path.join(PROJECT_ROOT, "skills");
+  const userSkillsDir = process.env.AGENT_BRIDGE_SKILLS_DIR
+    ? path.resolve(process.env.AGENT_BRIDGE_SKILLS_DIR)
+    : path.join(os.homedir(), ".gemini", "config", "skills");
+  try {
+    const bundledSkills = fs.existsSync(repoSkillsDir)
+      ? fs
+          .readdirSync(repoSkillsDir, { withFileTypes: true })
+          .filter((d) => d.isDirectory() && fs.existsSync(path.join(repoSkillsDir, d.name, "SKILL.md")))
+          .map((d) => d.name)
+          .sort()
+      : [];
+    const missingSkills = [];
+    const driftedSkills = [];
+    for (const sk of bundledSkills) {
+      const srcFile = path.join(repoSkillsDir, sk, "SKILL.md");
+      const dstFile = path.join(userSkillsDir, sk, "SKILL.md");
+      if (!fs.existsSync(dstFile)) {
+        missingSkills.push(sk);
+      } else {
+        const srcHash = crypto.createHash("sha256").update(fs.readFileSync(srcFile)).digest("hex");
+        const dstHash = crypto.createHash("sha256").update(fs.readFileSync(dstFile)).digest("hex");
+        if (srcHash !== dstHash) driftedSkills.push(sk);
+      }
+    }
+    const skillHealthy = bundledSkills.length > 0 && missingSkills.length === 0 && driftedSkills.length === 0;
+    const parts = [];
+    if (missingSkills.length > 0) parts.push(`missing: ${missingSkills.join(", ")}`);
+    if (driftedSkills.length > 0) parts.push(`outdated: ${driftedSkills.join(", ")}`);
+    checks.push({
+      name: "skills_install",
+      status: skillHealthy ? "ok" : "warn",
+      detail: skillHealthy
+        ? `${bundledSkills.length}/${bundledSkills.length} bundled skills synced in ${userSkillsDir}`
+        : `${bundledSkills.length - missingSkills.length}/${bundledSkills.length} installed in ${userSkillsDir} (${parts.join("; ")})`,
+    });
+  } catch (err) {
+    checks.push({
+      name: "skills_install",
+      status: "warn",
+      detail: `Unable to inspect skills directory "${userSkillsDir}": ${err?.message || String(err)}`,
+    });
+  }
+
   const hasFail = checks.some((c) => c.status === "fail");
   const report = {
     ok: !hasFail,
@@ -744,6 +902,10 @@ async function cmdDoctor(flags) {
 }
 
 async function cmdAdapters(subcmd, flags) {
+  assertAllowedCommandFlags("adapters", flags, ["config", "json"], { minPositional: 1, maxPositional: 2 });
+  if (subcmd && subcmd !== "list" && subcmd !== "verify") {
+    throw new Error(`Unknown \`adapters\` subcommand "${subcmd}". Expected: list | verify.`);
+  }
   const cfg = loadBridgeConfig(flags.config || null);
   const registry = await createDefaultRegistry({ configPath: flags.config || null });
   const probed = registry.probeAll((id) => getAdapterConfig(id, flags.config || null), {
@@ -800,6 +962,7 @@ async function cmdAdapters(subcmd, flags) {
 }
 
 async function cmdStatus(flags) {
+  assertAllowedCommandFlags("status", flags, ["config", "json"], { minPositional: 1, maxPositional: 1 });
   const cfg = loadBridgeConfig(flags.config || null);
   const registry = await createDefaultRegistry({ configPath: flags.config || null });
   const summary = {
@@ -845,14 +1008,593 @@ async function cmdStatus(flags) {
   }
 }
 
+async function cmdModels(flags) {
+  assertAllowedCommandFlags(
+    "models",
+    flags,
+    ["adapter", "capability", "refresh", "includeUnavailable", "config", "json"],
+    { minPositional: 1, maxPositional: 1 }
+  );
+  const registry = await createDefaultRegistry({ configPath: flags.config || null });
+  const catalog = await discoverModelsCatalog({
+    registry,
+    adapter: flags.adapter || null,
+    capability: flags.capability || null,
+    refresh: Boolean(flags.refresh),
+    include_unavailable: Boolean(flags.includeUnavailable),
+    detail: "compact",
+    configPath: flags.config || null,
+  });
+  closeAllDbs();
+
+  if (flags.json) {
+    console.log(JSON.stringify(catalog, null, 2));
+    return;
+  }
+
+  console.log(
+    `Agent Bridge Models (matched=${catalog.totalMatched}, returned=${catalog.returnedCount}, refreshed=${catalog.refreshed})`
+  );
+  if (catalog.presets.length > 0) {
+    console.log("\nPresets:");
+    for (const p of catalog.presets) {
+      const star = p.favorite ? "*" : " ";
+      const rc = p.reasoningControl?.supported
+        ? `${p.reasoningControl.parameter}=${p.reasoning_effort || p.effort || "auto"} (${p.reasoningControl.values.join("|")})`
+        : "default-only";
+      console.log(
+        `  ${star} ${p.alias.padEnd(18)} ${String(p.target).padEnd(13)} ${String(p.model || "(default)").padEnd(28)} reasoning=${rc} callable=${p.callable}`
+      );
+    }
+  }
+  console.log("\nModels:");
+  for (const m of catalog.models) {
+    const star = m.favorite ? "*" : " ";
+    const rc = m.reasoningControl?.supported
+      ? `${m.reasoningControl.parameter}(${m.reasoningControl.values.join("|")})`
+      : "unsupported";
+    const presetTag = Array.isArray(m.presets) && m.presets.length > 0 ? ` [${m.presets.join(", ")}]` : "";
+    console.log(
+      `  ${star} ${m.canonicalId.padEnd(36)} trust=${String(m.trustLevel || "unverified").padEnd(10)} reasoning=${rc.padEnd(38)} callable=${m.callable}${presetTag}`
+    );
+  }
+  if (Array.isArray(catalog.warnings) && catalog.warnings.length > 0) {
+    console.log("\nWarnings:");
+    for (const w of catalog.warnings) console.log(`  - ${w}`);
+  }
+}
+
+async function cmdPresets(subcmd, flags) {
+  const action = subcmd || "list";
+  const configPath = flags.config || null;
+
+  if (action === "list") {
+    assertAllowedCommandFlags("presets list", flags, ["config", "json"], { minPositional: 1, maxPositional: 2 });
+    const res = listPresets(configPath);
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    const entries = Object.entries(res.presets || {});
+    const favSet = new Set(res.favorites || []);
+    console.log(`Presets (${entries.length}) in ${res.configPath} [rawHash=${res.rawHash}]:`);
+    if (entries.length === 0) {
+      console.log("  (none configured — create one with `agent-bridge presets set <name> --target <tool> ...`)");
+    } else {
+      for (const [pName, p] of entries) {
+        const alias = `@${pName}`;
+        const star = p.favorite || favSet.has(pName) || favSet.has(alias) ? "*" : " ";
+        const eff = p.reasoning_effort || p.effort || "auto";
+        console.log(
+          `  ${star} ${alias.padEnd(18)} target=${String(p.target).padEnd(13)} model=${String(p.model || "(default)").padEnd(26)} intensity=${eff}${p.provider ? ` provider=${p.provider}` : ""}`
+        );
+      }
+    }
+    if (res.favorites.length > 0) {
+      console.log(`\nFavorites: ${res.favorites.join(", ")}`);
+    }
+    return;
+  }
+
+  if (action === "set") {
+    assertAllowedCommandFlags(
+      "presets set",
+      flags,
+      ["target", "model", "provider", "intensity", "reasoningEffort", "effort", "label", "description", "favorite", "expectedHash", "config", "json"],
+      { minPositional: 3, maxPositional: 3 }
+    );
+    const name = flags._[2];
+    if (!name) {
+      throw new Error("Usage: agent-bridge presets set <name> --target <tool> [--model <id>] [--provider <p>] [--intensity <tier>]");
+    }
+    if (!flags.target) {
+      throw new Error("`--target <tool>` is required when setting a preset (e.g. codex_run, dsh_run, agy_run, claude_run, llm_run).");
+    }
+    let reasoning_effort = flags.reasoningEffort;
+    let effort = flags.effort;
+    if (flags.intensity && !reasoning_effort && !effort) {
+      const tr = translateIntensityForTarget(flags.target, flags.intensity);
+      if (!tr.ok) {
+        throw new Error(`[${tr.errorCode}] ${tr.reason}`);
+      }
+      if (tr.applied && tr.parameter === "reasoning_effort") reasoning_effort = tr.value;
+      if (tr.applied && tr.parameter === "effort") effort = tr.value;
+    }
+    const def = {
+      target: flags.target,
+      ...(flags.provider ? { provider: flags.provider } : {}),
+      ...(flags.model ? { model: flags.model } : {}),
+      ...(reasoning_effort ? { reasoning_effort } : {}),
+      ...(effort ? { effort } : {}),
+      ...(flags.label ? { label: flags.label } : {}),
+      ...(flags.description ? { description: flags.description } : {}),
+      ...(flags.favorite ? { favorite: true } : {}),
+    };
+    const res = await upsertPreset(name, def, {
+      configPath,
+      expectedRawHash: flags.expectedHash || null,
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    console.log(
+      `[OK] Saved preset ${res.alias} -> target=${res.preset.target}${res.preset.model ? ` model=${res.preset.model}` : ""} (rawHash=${res.rawHash.slice(0, 12)})`
+    );
+    return;
+  }
+
+  if (action === "delete" || action === "rm") {
+    assertAllowedCommandFlags("presets delete", flags, ["expectedHash", "config", "json"], {
+      minPositional: 3,
+      maxPositional: 3,
+    });
+    const name = flags._[2];
+    if (!name) {
+      throw new Error("Usage: agent-bridge presets delete <name>");
+    }
+    const res = await deletePreset(name, {
+      configPath,
+      expectedRawHash: flags.expectedHash || null,
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    console.log(
+      res.deleted
+        ? `[OK] Deleted preset ${res.alias} (rawHash=${res.rawHash.slice(0, 12)})`
+        : `[INFO] Preset ${res.alias} was not found.`
+    );
+    return;
+  }
+
+  if (action === "favorite" || action === "fav") {
+    assertAllowedCommandFlags("presets favorite", flags, ["off", "expectedHash", "config", "json"], {
+      minPositional: 3,
+      maxPositional: 3,
+    });
+    const entry = flags._[2];
+    if (!entry) {
+      throw new Error("Usage: agent-bridge presets favorite <@preset|canonicalId> [--off]");
+    }
+    const res = await setFavorite(entry, !flags.off, {
+      configPath,
+      expectedRawHash: flags.expectedHash || null,
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    console.log(
+      `[OK] ${res.favorite ? "Starred" : "Unstarred"} ${res.entry} (favorites=${res.favorites.length}, rawHash=${res.rawHash.slice(0, 12)})`
+    );
+    return;
+  }
+
+  throw new Error(`Unknown presets subcommand "${action}". Expected one of: list, set, delete, favorite.`);
+}
+
+async function cmdAsk(flags) {
+  assertAllowedCommandFlags(
+    "ask",
+    flags,
+    [
+      "write",
+      "intensity",
+      "reasoningEffort",
+      "effort",
+      "target",
+      "model",
+      "provider",
+      "cwd",
+      "timeout",
+      "group",
+      "title",
+      "allowDefaultIntensity",
+      "dryRun",
+      "async",
+      "config",
+      "json",
+    ],
+    { minPositional: 2 }
+  );
+  const spec = flags._[1];
+  const prompt = flags._.slice(2).join(" ").trim();
+
+  const plan = resolveDispatchPlan({
+    spec,
+    prompt,
+    target: flags.target || null,
+    model: flags.model || null,
+    provider: flags.provider || null,
+    intensity: flags.intensity || null,
+    explicitAutoOverride:
+      flags.intensity !== undefined && String(flags.intensity).trim().toLowerCase() === "auto",
+    reasoning_effort: flags.reasoningEffort || null,
+    effort: flags.effort || null,
+    write: Boolean(flags.write),
+    cwd: flags.cwd || process.cwd(),
+    timeout_sec: flags.timeout ?? null,
+    group_id: flags.group || null,
+    job_title: flags.title || null,
+    allowDefaultIntensityFallback: Boolean(flags.allowDefaultIntensity),
+    allowEmptyPrompt: Boolean(flags.dryRun && !prompt),
+    configPath: flags.config || null,
+  });
+
+  if (!plan.ok) {
+    if (flags.json) {
+      console.log(JSON.stringify(plan, null, 2));
+      process.exitCode = 1;
+      return;
+    }
+    throw new Error(`[${plan.errorCode}] ${plan.reason}`);
+  }
+
+  if (flags.dryRun) {
+    if (flags.json) {
+      console.log(JSON.stringify({ dryRun: true, ...plan }, null, 2));
+      return;
+    }
+    const pv = plan.preview;
+    console.log("[DRY-RUN] Agent Bridge Dispatch Preview:");
+    console.log(`  Target:     ${pv.target}${pv.preset ? ` (via ${pv.preset})` : ""}`);
+    console.log(`  Model:      ${pv.model}${pv.provider ? ` [provider=${pv.provider}]` : ""}`);
+    console.log(`  Access:     ${pv.access} (sandbox=${pv.sandbox}, worktree=${pv.worktree})`);
+    console.log(
+      `  Intensity:  requested=${pv.intensity.requested} -> ${
+        pv.intensity.applied
+          ? `${pv.intensity.parameter}=${pv.intensity.value}`
+          : pv.intensity.supported
+            ? "runner default"
+            : "runner default (single-call override unsupported)"
+      }`
+    );
+    if (pv.cwd) console.log(`  Workspace:  ${pv.cwd}`);
+    if (pv.baselinePrecheck) {
+      console.log(
+        `  Git status: ${pv.baselinePrecheck.status}${
+          pv.baselinePrecheck.dirty ? ` (${pv.baselinePrecheck.dirtyCount} uncommitted)` : ""
+        }`
+      );
+    }
+    for (const w of plan.warnings) {
+      console.log(`  [WARN] ${w}`);
+    }
+    return;
+  }
+
+  const { submitJob, waitForJobs, getJobResult } = await import("../lib/jobs.mjs");
+  let sub;
+  try {
+    sub = await submitJob({
+      target: plan.target,
+      params: plan.params,
+      group_id: plan.group_id || undefined,
+      job_title: plan.job_title || undefined,
+    });
+
+    if (flags.async) {
+      const out = { submitted: true, ...sub, preview: plan.preview, warnings: plan.warnings };
+      if (flags.json) {
+        console.log(JSON.stringify(out, null, 2));
+      } else {
+        console.log(`[OK] Submitted async job ${sub.jobId} (target=${plan.target}, status=${sub.status})`);
+        for (const w of plan.warnings) console.log(`  [WARN] ${w}`);
+      }
+      return;
+    }
+
+    // P1-03: Loop waitForJobs in bounded slices <= 150s (matching job_wait's strict 1..150 contract),
+    // inspect `finished`/`pending`/`missing` properly, and `await getJobResult()`!
+    const totalWaitSec = Math.max(5, Math.min(1800, Number(flags.timeout || 600)));
+    const deadlineMs = Date.now() + totalWaitSec * 1000;
+    let finalJob = null;
+    let missingJob = false;
+
+    while (true) {
+      const remSec = Math.ceil((deadlineMs - Date.now()) / 1000);
+      if (remSec <= 0) break;
+      const sliceSec = Math.max(1, Math.min(150, remSec));
+      const waited = await waitForJobs({ job_ids: [sub.jobId], mode: "all", wait_sec: sliceSec });
+      if (Array.isArray(waited.missing) && waited.missing.includes(sub.jobId)) {
+        missingJob = true;
+        break;
+      }
+      if (Array.isArray(waited.finished) && waited.finished.length > 0) {
+        finalJob = waited.finished[0];
+        break;
+      }
+      if (Array.isArray(waited.pending) && waited.pending.length > 0) {
+        finalJob = waited.pending[0];
+      }
+      if (!waited.waitExpired) break;
+    }
+
+    // R2-P2-02: Paginate full result output (bounded at 2 MiB) and check integrity before returning exit code 0!
+    const MAX_CLI_RESULT_CHARS = 2 * 1024 * 1024;
+    let resultPayload = null;
+    let resultIntegrityOk = true;
+    let cliOutputTruncated = false;
+    let cliResumeOffset = null;
+
+    if (finalJob && ["succeeded", "failed", "timed_out", "cancelled", "interrupted"].includes(finalJob.status)) {
+      try {
+        const firstPage = await getJobResult(sub.jobId, { offset: 0, limit: 48000 });
+        if (
+          !firstPage ||
+          firstPage.ok === false ||
+          firstPage.resultState === "missing" ||
+          firstPage.resultState === "corrupt" ||
+          firstPage.resultState === "expired"
+        ) {
+          resultIntegrityOk = false;
+          resultPayload = firstPage || { ok: false, error: "Result unavailable." };
+        } else {
+          let fullContent = typeof firstPage.content === "string" ? firstPage.content : "";
+          let hasMore = Boolean(firstPage.hasMore);
+          let nextOff = firstPage.nextOffset;
+          while (hasMore && Number.isInteger(nextOff) && fullContent.length < MAX_CLI_RESULT_CHARS) {
+            const page = await getJobResult(sub.jobId, {
+              offset: nextOff,
+              limit: Math.min(48000, MAX_CLI_RESULT_CHARS - fullContent.length),
+            });
+            if (!page || page.ok === false) {
+              resultIntegrityOk = false;
+              break;
+            }
+            fullContent += typeof page.content === "string" ? page.content : "";
+            hasMore = Boolean(page.hasMore);
+            nextOff = page.nextOffset;
+          }
+          if (hasMore && Number.isInteger(nextOff)) {
+            cliOutputTruncated = true;
+            cliResumeOffset = nextOff;
+          }
+          resultPayload = {
+            ...firstPage,
+            content: fullContent,
+            returnedChars: fullContent.length,
+            hasMore: cliOutputTruncated,
+            nextOffset: cliResumeOffset,
+          };
+        }
+      } catch (err) {
+        resultIntegrityOk = false;
+        resultPayload = { ok: false, error: err?.message || String(err) };
+      }
+    }
+
+    const finalStatus = missingJob ? "missing" : finalJob?.status || sub.status;
+    const out = {
+      jobId: sub.jobId,
+      groupId: sub.groupId || null,
+      target: plan.target,
+      status: finalStatus,
+      ...(missingJob ? { missing: true } : {}),
+      ...(cliOutputTruncated ? { outputTruncated: true, nextOffset: cliResumeOffset } : {}),
+      ...(!resultIntegrityOk ? { resultIntegrityError: true } : {}),
+      preview: plan.preview,
+      warnings: plan.warnings,
+      result: resultPayload,
+    };
+    if (flags.json) {
+      console.log(JSON.stringify(out, null, 2));
+    } else {
+      console.log(`Job ${out.jobId} [${out.target}] -> ${out.status}`);
+      for (const w of plan.warnings) console.log(`  [WARN] ${w}`);
+      const text =
+        (typeof resultPayload?.content === "string" && resultPayload.content.trim()) ||
+        resultPayload?.error ||
+        finalJob?.error ||
+        null;
+      if (text) console.log(`\n${text}`);
+      else if (["queued", "running", "cancelling", "cancel_failed"].includes(finalStatus)) {
+        console.log(`\nJob is still ${finalStatus}. Inspect with \`agent-bridge jobs\` or \`job_status("${sub.jobId}")\`.`);
+      }
+      if (cliOutputTruncated) {
+        console.log(
+          `\n[TRUNCATED] Output exceeded ${MAX_CLI_RESULT_CHARS} chars; continue with \`job_result("${sub.jobId}", { offset: ${cliResumeOffset} })\`.`
+        );
+      }
+      if (!resultIntegrityOk) {
+        console.error(
+          `\n[ERROR] Job reported "${finalStatus}" but result artifact could not be read cleanly (${resultPayload?.error || resultPayload?.resultState || "integrity error"}).`
+        );
+      }
+    }
+    if (finalStatus !== "succeeded" || !resultIntegrityOk) {
+      process.exitCode = 1;
+    }
+  } finally {
+    closeAllDbs();
+  }
+}
+
+async function cmdJobs(flags) {
+  assertAllowedCommandFlags(
+    "jobs",
+    flags,
+    ["watch", "interval", "group", "project", "limit", "maxTicks", "config", "json"],
+    { minPositional: 1, maxPositional: 1 }
+  );
+  // P2-08: Pre-validate group and project arguments BEFORE entering watch loop!
+  if (flags.group !== undefined && !new RegExp(GROUP_PATTERN).test(String(flags.group))) {
+    throw new Error(`Invalid --group "${flags.group}": expected pattern ${GROUP_PATTERN}.`);
+  }
+  if (flags.project !== undefined) {
+    resolveWatchProjectKey(flags.project);
+  }
+  const registry = await createDefaultRegistry({ configPath: flags.config || null });
+  const serverInfo = { name: "agent-bridge", version: PKG_VERSION };
+  const limit = flags.limit !== undefined ? flags.limit : 15;
+  const intervalMs = Math.max(500, Math.min(30_000, flags.interval !== undefined ? flags.interval : 2000));
+  const maxTicks = flags.maxTicks !== undefined ? Math.max(1, flags.maxTicks) : Infinity;
+
+  const renderOnce = () => {
+    const snap = captureJobsWatchSnapshot({
+      groupId: flags.group || null,
+      project: flags.project || null,
+      limit,
+      registry,
+      serverInfo,
+    });
+    if (flags.json) {
+      console.log(JSON.stringify(snap));
+    } else {
+      if (flags.watch && process.stdout.isTTY) {
+        process.stdout.write("\x1b[2J\x1b[H");
+      }
+      console.log(formatJobsWatchFrame(snap, { watch: Boolean(flags.watch), intervalMs }));
+    }
+  };
+
+  if (!flags.watch) {
+    try {
+      renderOnce();
+    } finally {
+      closeAllDbs();
+    }
+    return;
+  }
+
+  let ticks = 0;
+  let failedTicks = 0;
+  let lastTickFailed = false;
+  let stopped = false;
+  let timer = null;
+
+  await new Promise((resolve) => {
+    const finish = () => {
+      if (stopped) return;
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      process.off("SIGINT", finish);
+      process.off("SIGTERM", finish);
+      closeAllDbs();
+      if (lastTickFailed || (ticks > 0 && failedTicks === ticks)) {
+        process.exitCode = 1;
+      }
+      resolve();
+    };
+    process.on("SIGINT", finish);
+    process.on("SIGTERM", finish);
+
+    const step = () => {
+      if (stopped) return;
+      try {
+        renderOnce();
+        lastTickFailed = false;
+      } catch (err) {
+        failedTicks++;
+        lastTickFailed = true;
+        console.error(`watch tick error: ${err?.message || err}`);
+      }
+      ticks++;
+      if (ticks >= maxTicks) {
+        finish();
+        return;
+      }
+      timer = setTimeout(step, intervalMs);
+    };
+    step();
+  });
+}
+
+function tryOpenBrowser(url) {
+  try {
+    if (process.platform === "win32") {
+      spawnSync("cmd", ["/c", "start", "", url], { stdio: "ignore", windowsHide: true, timeout: 3000 });
+    } else if (process.platform === "darwin") {
+      spawnSync("open", [url], { stdio: "ignore", timeout: 3000 });
+    } else {
+      spawnSync("xdg-open", [url], { stdio: "ignore", timeout: 3000 });
+    }
+  } catch {}
+}
+
+async function cmdUi(flags) {
+  assertAllowedCommandFlags("ui", flags, ["port", "project", "noOpen", "config", "json"], {
+    minPositional: 1,
+    maxPositional: 1,
+  });
+  const registry = await createDefaultRegistry({ configPath: flags.config || null });
+  const sidecar = await startWebMonitorSidecar({
+    port: flags.port ?? 0,
+    project: flags.project || null,
+    registry,
+    serverInfo: { name: "agent-bridge", version: PKG_VERSION },
+  });
+
+  if (flags.json) {
+    console.log(
+      JSON.stringify({
+        ok: true,
+        mode: "observe-only",
+        host: sidecar.host,
+        port: sidecar.port,
+        baseUrl: sidecar.baseUrl,
+        bootstrapUrl: sidecar.bootstrapUrl,
+        pinnedProjectKey: sidecar.pinnedProjectKey,
+      })
+    );
+  } else {
+    console.log(`Agent Bridge Standalone Web Monitor v${PKG_VERSION} (Observe-Only Edition)`);
+    console.log(`  Loopback: ${sidecar.baseUrl}`);
+    if (sidecar.pinnedProjectKey) {
+      console.log(`  Pinned project: ${sidecar.pinnedProjectKey}`);
+    }
+    console.log(`  One-time startup URL (do not share):`);
+    console.log(`    ${sidecar.bootstrapUrl}`);
+    console.log("  Press Ctrl+C to stop.");
+    if (!flags.noOpen) {
+      tryOpenBrowser(sidecar.bootstrapUrl);
+    }
+  }
+
+  await new Promise((resolve) => {
+    let closing = false;
+    const shutdown = async () => {
+      if (closing) return;
+      closing = true;
+      process.off("SIGINT", shutdown);
+      process.off("SIGTERM", shutdown);
+      await sidecar.close();
+      closeAllDbs();
+      resolve();
+    };
+    process.on("SIGINT", shutdown);
+    process.on("SIGTERM", shutdown);
+  });
+}
+
 async function cmdGc(flags) {
-  // P1-01: Destructive command strictly rejects ANY unknown flag before touching files!
-  if (flags.unknownFlags && flags.unknownFlags.length > 0) {
-    throw new Error(`Unknown flag(s) for gc: ${flags.unknownFlags.join(", ")}`);
-  }
-  if (flags._.length > 1) {
-    throw new Error(`Unexpected positional argument(s) for gc: ${flags._.slice(1).join(", ")}`);
-  }
+  // P0-05 / P1-01: Destructive command strictly rejects ANY flag outside gc's own allowlist!
+  assertAllowedCommandFlags("gc", flags, ["keep", "minAgeHours", "dryRun", "json", "config"], {
+    minPositional: 1,
+    maxPositional: 1,
+  });
   const report = gcOldJobArtifacts({
     keepRecent: flags.keep !== undefined ? flags.keep : 200,
     minAgeHours: flags.minAgeHours !== undefined ? flags.minAgeHours : 24,
@@ -909,6 +1651,21 @@ async function main() {
         `Approved ${approval.worktreePath} until ${new Date(approval.expiresAt).toISOString()}\napproval_token: ${approval.approval_token}`);
       break;
     }
+    case "models":
+      await cmdModels(flags);
+      break;
+    case "presets":
+      await cmdPresets(sub || "list", flags);
+      break;
+    case "ask":
+      await cmdAsk(flags);
+      break;
+    case "jobs":
+      await cmdJobs(flags);
+      break;
+    case "ui":
+      await cmdUi(flags);
+      break;
     case "init":
       await cmdInit(flags);
       break;
@@ -925,6 +1682,7 @@ async function main() {
       await cmdStatus(flags);
       break;
     case "serve":
+      assertAllowedCommandFlags("serve", flags, ["config"], { minPositional: 1, maxPositional: 1 });
       if (flags.config) {
         process.env.AGENT_BRIDGE_CONFIG_PATH = path.resolve(flags.config);
       }

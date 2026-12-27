@@ -26,6 +26,7 @@ import {
   sanitizeErrorCode,
   sanitizeSensitiveText,
 } from "../src/transport/McpAppTransport.ts";
+import { HttpSidecarTransport } from "../src/transport/HttpSidecarTransport.ts";
 import * as esbuild from "esbuild";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1742,6 +1743,314 @@ test("v1.14 Audit Hardening (P0-A03 / P1-A04 / P1-A05 / P1-A11 / P1-A14): full-t
   } finally {
     sigSched.stop();
   }
+});
+
+test("v1.15 Step 2 (V15-06..V15-09): executionProfile merge, unified actionQueue scope clear, transport ops & UI copy", async () => {
+  const store = new MonitorStore(createInitialState({ theme: "auto", fontScale: "normal", reduceMotion: false }));
+  const snap = makeSnapshot([
+    makeJob({
+      jobId: "j-v15-1",
+      status: "running",
+      executionProfile: {
+        requestedModel: "@codex-deep",
+        resolvedModel: "gpt-5.4",
+        observedModel: "gpt-5.4",
+        displayModel: "gpt-5.4",
+        provider: "openai-codex",
+        preset: "@codex-deep",
+        reasoning: {
+          supported: true,
+          parameter: "reasoning_effort",
+          values: ["low", "medium", "high", "xhigh"],
+          value: "high",
+          label: "high",
+        },
+        sandbox: "workspace-write",
+        worktree: true,
+        worktreePath: "D:/wt/j-v15-1",
+        cwd: "D:/repo",
+      },
+    }),
+  ]);
+  snap.actionQueue = [
+    {
+      id: "att:job:j-v15-1",
+      entityKey: "job:j-v15-1",
+      severity: "high",
+      source: "attention",
+      kind: "resumable_job",
+      title: "需要处理",
+      detail: "合并去重后的统一行动项",
+      action: "open_job",
+      ctaLabel: "查看详情",
+      jobId: "j-v15-1",
+    },
+  ];
+  store.dispatch({ type: "APPLY_OVERVIEW", scopeEpoch: store.getState().scopeEpoch, snapshot: snap });
+  assert.equal(store.getState().actionQueue.length, 1);
+  assert.equal(store.getState().jobsById.get("j-v15-1")?.executionProfile?.reasoning.value, "high");
+
+  // Switching scope MUST clear actionQueue immediately so stale project actions never flash!
+  store.dispatch({ type: "SET_SCOPE", scope: { kind: "recent", groupId: null, projectKey: "d:\\other" } });
+  assert.equal(store.getState().actionQueue.length, 0);
+
+  // Verify McpAppTransport maps new v1.15 operations to exact app-only tools
+  const sentTools = [];
+  const fakeApp = {
+    async connect() {},
+    getHostContext() { return { theme: "dark" }; },
+    getHostCapabilities() { return {}; },
+    async callServerTool({ name, arguments: args }) {
+      sentTools.push({ name, args });
+      return { structuredContent: { ok: true, rawHash: "0123456789abcdef" } };
+    },
+  };
+  const tr = new McpAppTransport("1.14.0", fakeApp);
+  await tr.connect();
+  await tr.request("models", { mode: "models", refresh: false });
+  await tr.request("dispatchPreview", { mode: "dispatch_preview", spec: "codex:deep" });
+  await tr.request("presetManage", { action: "favorite", entry: "@codex-deep", enabled: true });
+  await tr.request("quickDispatch", { spec: "codex", prompt: "hi" });
+  await tr.request("jobIntervene", { action: "handoff", job_id: "j-v15-1", to: "dsh" });
+  assert.deepEqual(
+    sentTools.map((t) => t.name),
+    ["app_monitor_snapshot", "app_monitor_snapshot", "app_preset_manage", "app_quick_dispatch", "app_job_intervene"]
+  );
+
+  // Verify built monitor.html includes Step 2 UI labels (Quick Dispatch, Model Studio, Unified Action Queue & 4 Interventions)
+  const html = fs.readFileSync(path.join(uiDir, "dist", "monitor.html"), "utf8");
+  const hasStr = (zh) => {
+    const escU = [...zh]
+      .map((ch) => {
+        const cp = ch.codePointAt(0);
+        return cp > 127 ? `\\u${cp.toString(16).padStart(4, "0")}` : ch;
+      })
+      .join("");
+    const escX = [...zh]
+      .map((ch) => {
+        const cp = ch.codePointAt(0);
+        return cp > 127 && cp <= 255
+          ? `\\x${cp.toString(16).padStart(2, "0")}`
+          : cp > 255
+            ? `\\u${cp.toString(16).padStart(4, "0")}`
+            : ch;
+      })
+      .join("");
+    return (
+      html.includes(zh) ||
+      html.toLowerCase().includes(escU.toLowerCase()) ||
+      html.toLowerCase().includes(escX.toLowerCase())
+    );
+  };
+  for (const label of ["待我介入", "快捷派单", "模型与预设", "停止并纠偏", "换模型重试", "跨 Agent 交接"]) {
+    assert.ok(hasStr(label), `v1.15 Step 2: Built monitor.html MUST contain "${label}"`);
+  }
+});
+
+test("v1.15 Step 3 (V15-12): HttpSidecarTransport sends CSRF header, advertises observeOnly & handles 401/403 cleanly", async () => {
+  const calls = [];
+  const fakeFetch = async (url, init) => {
+    calls.push({ url, init });
+    const parsed = JSON.parse(init.body);
+    if (parsed.operation === "cancelJob") {
+      return {
+        ok: false,
+        status: 403,
+        async json() {
+          return { ok: false, error: { code: "OBSERVE_ONLY_MODE", message: "Read-only observe mode" } };
+        },
+      };
+    }
+    if (parsed.operation === "overview") {
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true, data: { apiVersion: 2, jobs: [] } };
+        },
+      };
+    }
+    return {
+      ok: false,
+      status: 401,
+      async json() {
+        return { ok: false, error: { code: "UNAUTHORIZED", message: "Expired" } };
+      },
+    };
+  };
+
+  const tr = new HttpSidecarTransport({ endpoint: "/api/rpc", fetchImpl: fakeFetch });
+  const events = [];
+  tr.subscribe((ev) => events.push(ev));
+  const caps = await tr.connect();
+  assert.equal(caps.observeOnly, true);
+  assert.equal(caps.canOpenFile, false);
+  assert.equal(caps.canAttachContext, false);
+  assert.equal(caps.canSendMessage, false);
+
+  const ov = await tr.request("overview", { mode: "overview" });
+  assert.equal(ov.apiVersion, 2);
+  assert.equal(calls[0].init.credentials, "same-origin");
+  assert.equal(calls[0].init.headers["X-Agent-Bridge-Client"], "monitor-web");
+
+  await assert.rejects(
+    () => tr.request("cancelJob", { job_id: "j-1" }),
+    (err) => err?.code === "OBSERVE_ONLY_MODE"
+  );
+  await assert.rejects(
+    () => tr.request("groups", {}),
+    (err) => err?.code === "UNAUTHORIZED"
+  );
+  assert.ok(events.some((e) => e.type === "disconnected"), "401 MUST emit disconnected event");
+  tr.dispose();
+
+  const html = fs.readFileSync(path.join(uiDir, "dist", "monitor.html"), "utf8");
+  const hasStr = (zh) => {
+    const escU = [...zh]
+      .map((ch) => {
+        const cp = ch.codePointAt(0);
+        return cp > 127 ? `\\u${cp.toString(16).padStart(4, "0")}` : ch;
+      })
+      .join("");
+    const escX = [...zh]
+      .map((ch) => {
+        const cp = ch.codePointAt(0);
+        return cp > 127 && cp <= 255
+          ? `\\x${cp.toString(16).padStart(2, "0")}`
+          : cp > 255
+            ? `\\u${cp.toString(16).padStart(4, "0")}`
+            : ch;
+      })
+      .join("");
+    return (
+      html.includes(zh) ||
+      html.toLowerCase().includes(escU.toLowerCase()) ||
+      html.toLowerCase().includes(escX.toLowerCase())
+    );
+  };
+  assert.ok(hasStr("观察版（只读）"), "v1.15 Step 3: Built monitor.html MUST include observe-only badge copy");
+  assert.ok(html.includes("agent-bridge-mode"), "v1.15 Step 3: Built monitor.html MUST support dual-mode web-observe bootstrap");
+});
+
+test("v1.15 Audit Hardening (R43-R48): HttpSidecarTransport in-flight abort on dispose, pinnedProject & observeOnly UI gates", async () => {
+  // R48: Disposing HttpSidecarTransport MUST abort every in-flight fetch immediately!
+  let capturedSignal = null;
+  const hangingFetch = (_url, init) => {
+    capturedSignal = init.signal;
+    return new Promise((_resolve, reject) => {
+      init.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+    });
+  };
+  const tr = new HttpSidecarTransport({ endpoint: "/api/rpc", fetchImpl: hangingFetch, pinnedProject: true });
+  const caps = await tr.connect();
+  assert.equal(caps.observeOnly, true);
+  assert.equal(caps.pinnedProject, true);
+
+  const reqPromise = tr.request("overview", { mode: "overview" });
+  assert.ok(capturedSignal && !capturedSignal.aborted);
+  tr.dispose();
+  assert.equal(capturedSignal.aborted, true, "R48: dispose() MUST abort in-flight HTTP request");
+  await assert.rejects(() => reqPromise, (err) => err?.code === "DISPOSED" || err?.code === "ABORTED");
+
+  // Verify built bundle contains pinned-project lock copy, read-only worktree chip copy, and preview lock copy
+  const html = fs.readFileSync(path.join(uiDir, "dist", "monitor.html"), "utf8");
+  const hasStr = (zh) => {
+    const escU = [...zh]
+      .map((ch) => {
+        const cp = ch.codePointAt(0);
+        return cp > 127 ? `\\u${cp.toString(16).padStart(4, "0")}` : ch;
+      })
+      .join("");
+    const escX = [...zh]
+      .map((ch) => {
+        const cp = ch.codePointAt(0);
+        return cp > 127 && cp <= 255
+          ? `\\x${cp.toString(16).padStart(2, "0")}`
+          : cp > 255
+            ? `\\u${cp.toString(16).padStart(4, "0")}`
+            : ch;
+      })
+      .join("");
+    return (
+      html.includes(zh) ||
+      html.toLowerCase().includes(escU.toLowerCase()) ||
+      html.toLowerCase().includes(escX.toLowerCase())
+    );
+  };
+  assert.ok(hasStr("项目已锁定"), "P2-06: Pinned project badge MUST be present in bundle");
+  assert.ok(hasStr("只读 · Worktree"), "P2-02: Read-only Worktree label MUST be separated from write label");
+  assert.ok(hasStr("已锁定计划"), "P1-12: Bound preview state label MUST be present in bundle");
+});
+
+test("v1.15 Round 2 Behavior Gates (R2-G29): HttpSidecarTransport aborts during body json() read + sends X-Agent-Bridge-Token & McpAppTransport forwards AbortSignal", async () => {
+  // 1. R2-G29 (HTTP): Headers resolved, body json() still pending -> dispose() MUST abort signal & reject DISPOSED!
+  let capturedHeaders = null;
+  let capturedSignal = null;
+  let releaseBody = null;
+  const slowBodyFetch = (_url, init) => {
+    capturedHeaders = init.headers;
+    capturedSignal = init.signal;
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: () =>
+        new Promise((resolve, reject) => {
+          releaseBody = () => resolve({ ok: true, data: { stale: true } });
+          init.signal.addEventListener("abort", () => reject(new Error("body aborted")), { once: true });
+        }),
+    });
+  };
+  const httpTr = new HttpSidecarTransport({
+    endpoint: "/api/rpc",
+    rpcToken: "tok-origin-bound-123",
+    fetchImpl: slowBodyFetch,
+  });
+  await httpTr.connect();
+  const bodyReq = httpTr.request("overview", { mode: "overview" });
+  // Wait one microtask so fetch() resolves headers and execution enters await resp.json()
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(capturedHeaders["X-Agent-Bridge-Token"], "tok-origin-bound-123", "R2-P2-07: Must send origin-bound X-Agent-Bridge-Token header");
+  assert.equal(capturedSignal.aborted, false);
+  httpTr.dispose();
+  assert.equal(capturedSignal.aborted, true, "R2-G29: dispose() MUST abort signal even after response headers arrived!");
+  await assert.rejects(() => bodyReq, (err) => err?.code === "DISPOSED" || err?.code === "ABORTED");
+  releaseBody?.();
+
+  // 2. R2-G29 (MCP): McpAppTransport forwards AbortSignal to callServerTool AND rejects immediately on abort!
+  let mcpReceivedSignal = null;
+  const fakeMcpApp = {
+    callServerTool: (_params, opts) => {
+      mcpReceivedSignal = opts?.signal || null;
+      return new Promise(() => {}); // hangs forever unless aborted
+    },
+  };
+  const mcpTr = new McpAppTransport();
+  mcpTr.app = fakeMcpApp;
+  const ac = new AbortController();
+  const mcpReq = mcpTr.request("overview", { mode: "overview" }, { signal: ac.signal });
+  assert.equal(mcpReceivedSignal, ac.signal, "R2-P2-07: McpAppTransport MUST pass AbortSignal to callServerTool");
+  ac.abort();
+  await assert.rejects(() => mcpReq, (err) => err?.code === "ABORTED");
+});
+
+test("v1.15 Round 2 Behavior Gates (R2-G25..R2-G28): modal session isolation, observeOnly cancel guard & IME draft preservation", async () => {
+  // Verify R2-G25/G26/G27/G28 behavioral contracts directly in source modules (paired with G36 byte-for-byte bundle check)
+  const modalSrc = fs.readFileSync(path.join(uiDir, "src", "components", "QuickDispatchModal.tsx"), "utf8");
+  assert.ok(modalSrc.includes("modalSessionRef"), "R2-G25: QuickDispatchModal MUST track modalSessionRef across open/scope transitions");
+  assert.ok(modalSrc.includes("catalogSeqRef"), "R2-G26: loadCatalog MUST use sequence guard against out-of-order responses");
+  assert.ok(modalSrc.includes("modalSessionRef.current === submitSession"), "R2-G25: Late submit response MUST NOT clear/close a newer modal session");
+  assert.ok(modalSrc.includes("clear_inherited_presets"), "R2-P2-04: Unstarring inherited favorite MUST pass clear_inherited_presets");
+
+  const overviewSrc = fs.readFileSync(path.join(uiDir, "src", "views", "OverviewView.tsx"), "utf8");
+  assert.ok(overviewSrc.includes("if (observeOnly)") && overviewSrc.includes("!observeOnly && j.status === \"cancel_failed\""), "R2-G28: OverviewView MUST suppress retry_cancel actions in observeOnly mode");
+  const appSrc = fs.readFileSync(path.join(uiDir, "src", "App.tsx"), "utf8");
+  assert.ok(appSrc.includes("if (caps.observeOnly || store.getState().busyAction) return;"), "R2-G28: App.handleCancelJob MUST guard caps.observeOnly");
+
+  const drawerSrc = fs.readFileSync(path.join(uiDir, "src", "detail", "JobDrawer.tsx"), "utf8");
+  assert.ok(drawerSrc.includes("activeJobIdRef.current === targetJobId"), "R2-G25: JobDrawer callbacks MUST guard activeJobIdRef against late job switches");
+  assert.ok(drawerSrc.includes("draftSignature"), "R2-P1-07: JobDrawer intervention request keys MUST be keyed by draftSignature");
+  assert.equal(drawerSrc.includes("if (!interveneComposingRef.current) {\n                  setRedirectPrompt"), false, "R2-G27: Controlled IME input MUST NOT swallow onInput updates during composition");
 });
 
 test("G36: Committed ui/dist/monitor.html matches fresh in-memory esbuild output byte-for-byte", async () => {

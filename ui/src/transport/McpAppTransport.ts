@@ -100,7 +100,7 @@ export class McpAppTransport implements Transport, HostBridge {
   };
   private disposed = false;
 
-  constructor(version = "1.13.0", appInstance?: App) {
+  constructor(version = "1.15.0", appInstance?: App) {
     this.app = appInstance || new App({ name: "Agent Bridge Monitor", version }, {});
   }
 

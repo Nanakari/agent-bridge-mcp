@@ -317,7 +317,7 @@ export function mergeJobNonRegressing(prev: MonitorJob | undefined, incoming: Mo
 
 export function createInitialState(prefs?: UserPreferences): MonitorState {
   return {
-    server: { name: "agent-bridge", version: "1.14.0" },
+    server: { name: "agent-bridge", version: "1.15.0" },
     scopeEpoch: 0,
     selectionEpoch: 0,
     boardFilterEpoch: 0,

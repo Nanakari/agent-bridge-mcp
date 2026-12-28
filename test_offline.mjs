@@ -3344,7 +3344,7 @@ async function main() {
   try {
     console.log("1. [AB-015 / v1.8.0] Testing Node engine, MCP connection state machine, tools, agent_list & protocol error codes...");
     const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
-    assert.equal(pkg.version, "1.14.0");
+    assert.equal(pkg.version, "1.15.0");
     assert.equal(pkg.engines.node, ">=24.0.0");
 
     const client = new McpTestClient({
@@ -8865,7 +8865,7 @@ async function testV114Phase3CollabSkillsAndHandoff(tmpRoot) {
       const statusRes = await client.callTool("bridge_status", { workspace: p3Repo, include_recovery: true });
       assert.equal(statusRes.isError, undefined, statusRes.text);
       const statusJson = statusRes.json;
-      assert.equal(statusJson.server.version, "1.14.0");
+      assert.equal(statusJson.server.version, "1.15.0");
       assert.equal(statusJson.recovery?.counts?.recentHandoffs, 1);
       assert.equal(statusJson.recovery?.recentHandoffs?.[0]?.structuredHandoff?.suggested_next_agent, "codex");
     } finally {

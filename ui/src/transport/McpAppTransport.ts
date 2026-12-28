@@ -99,6 +99,7 @@ export class McpAppTransport implements Transport, HostBridge {
     canSendMessage: false,
   };
   private disposed = false;
+  private displayModes: string[] = [];
 
   constructor(version = "1.15.0", appInstance?: App) {
     this.app = appInstance || new App({ name: "Agent Bridge Monitor", version }, {});
@@ -126,7 +127,14 @@ export class McpAppTransport implements Transport, HostBridge {
         applyHostStyleVariables(styles.variables as Parameters<typeof applyHostStyleVariables>[0]);
       } catch {}
     }
-    this.currentTheme = { theme: rawTheme, variables: styles?.variables };
+    if (Array.isArray(ctx.availableDisplayModes)) this.displayModes = ctx.availableDisplayModes;
+    const canExpand = this.displayModes.includes("fullscreen") && this.displayModes.includes("inline");
+    const fullscreen = ctx.displayMode === undefined ? Boolean(this.capabilities.fullscreen) : ctx.displayMode === "fullscreen";
+    if (this.capabilities.canExpand !== canExpand || this.capabilities.fullscreen !== fullscreen) {
+      this.capabilities = { ...this.capabilities, canExpand, fullscreen };
+      this.emit({ type: "display_mode", canExpand, fullscreen });
+    }
+    this.currentTheme = { theme: rawTheme, variables: styles?.variables ?? this.currentTheme.variables };
     for (const fn of this.themeListeners) {
       try {
         fn(this.currentTheme);
@@ -138,17 +146,17 @@ export class McpAppTransport implements Transport, HostBridge {
     this.app.onhostcontextchanged = (ctx: Record<string, unknown>) => {
       this.handleHostContext(ctx);
     };
-    this.app.ontoolinput = (params: { arguments?: { job_id?: string } }) => {
-      const focusId = params?.arguments?.job_id;
-      if (focusId) this.emit({ type: "focus_job", jobId: focusId });
+    this.app.ontoolinput = (params: { arguments?: { job_id?: string; group_id?: string } }) => {
+      this.focusTask(params?.arguments?.job_id, params?.arguments?.group_id, true);
     };
     this.app.ontoolresult = (result: unknown) => {
       try {
-        const sc = (result as { structuredContent?: OverviewSnapshot & { jobId?: string } })?.structuredContent;
+        const sc = (result as { structuredContent?: OverviewSnapshot & { jobId?: string; groupId?: string } })?.structuredContent;
         if (sc && sc.apiVersion === 2 && Array.isArray(sc.jobs)) {
           this.emit({ type: "initial_snapshot", snapshot: sc });
-        } else if (typeof sc?.jobId === "string" && /^job-\d{8}-[0-9a-f]{10,16}$/.test(sc.jobId)) {
-          this.emit({ type: "focus_job", jobId: sc.jobId });
+          if (!sc.scope?.scopeConflict) this.focusTask(sc.selectedJobId, sc.scope?.groupId);
+        } else if (sc?.jobId) {
+          this.focusTask(sc.jobId, sc.groupId);
         }
       } catch {}
     };
@@ -189,6 +197,7 @@ export class McpAppTransport implements Transport, HostBridge {
       Boolean(ctx && Object.keys(ctx).some((k) => k.toLowerCase().startsWith("com.google.antigravity/")));
     const openFileSupport: OpenFileSupport = hasAgyHint ? "supported" : "unknown";
     this.capabilities = {
+      ...this.capabilities,
       canOpenFile: openFileSupport === "supported",
       openFileSupport,
       canAttachContext: Boolean(caps.updateModelContext),
@@ -196,6 +205,27 @@ export class McpAppTransport implements Transport, HostBridge {
     };
     this.emit({ type: "connected", capabilities: this.capabilities });
     return this.capabilities;
+  }
+
+  private focusTask(jobId: unknown, groupId: unknown, fromInput = false): void {
+    const group = typeof groupId === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(groupId) ? groupId : undefined;
+    if (typeof jobId === "string" && /^job-\d{8}-[0-9a-f]{10,16}$/.test(jobId)) {
+      this.emit({ type: "focus_job", jobId, ...(group ? { groupId: group } : {}), fromInput });
+    } else if (group) {
+      this.emit({ type: "focus_group", groupId: group, fromInput });
+    }
+  }
+
+  async setFullscreen(enabled: boolean): Promise<boolean> {
+    if (!this.capabilities.canExpand || this.disposed) return false;
+    try {
+      const { mode } = await this.app.requestDisplayMode({ mode: enabled ? "fullscreen" : "inline" });
+      if (this.disposed) return false;
+      this.handleHostContext({ displayMode: mode });
+      return (mode === "fullscreen") === enabled;
+    } catch {
+      return false;
+    }
   }
 
   async request<K extends keyof MonitorOperations>(

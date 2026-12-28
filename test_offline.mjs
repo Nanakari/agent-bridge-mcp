@@ -4482,6 +4482,11 @@ if (outFile) fs.writeFileSync(outFile, finalMsg, "utf8");
       const monTool = uiTools.tools.find((t) => t.name === "bridge_monitor");
       assert.equal(monTool?._meta?.ui?.resourceUri, "ui://agent-bridge/monitor.html");
       assert.ok(monTool?._meta?.["com.google.antigravity/ui"]?.entrypoints?.some((e) => e.type === "aux_pane"));
+      assert.deepEqual(monTool._meta["openai/ui"].entrypoints, [{ type: "thread" }]);
+      assert.ok(monTool.inputSchema.properties.group_id);
+      for (const name of ["job_submit", "codex_run", "agy_run", "job_resume"]) {
+        assert.equal(uiTools.tools.find((t) => t.name === name)?._meta?.ui?.resourceUri, monTool._meta.ui.resourceUri);
+      }
       for (const appToolName of ["app_monitor_snapshot", "app_group_list", "app_job_detail", "app_job_cancel", "app_job_resume"]) {
         const t = uiTools.tools.find((x) => x.name === appToolName);
         assert.deepEqual(t?._meta?.ui?.visibility, ["app"], `${appToolName} MUST have app-only visibility`);
@@ -4496,12 +4501,14 @@ if (outFile) fs.writeFileSync(outFile, finalMsg, "utf8");
         uri: "ui://agent-bridge/monitor.html",
       });
       assert.equal(resRead.contents[0].mimeType, "text/html;profile=mcp-app");
+      assert.deepEqual(resRead.contents[0]._meta["openai/ui"].availableDisplayModes, ["inline", "fullscreen"]);
       assert.match(resRead.contents[0].text, /<!doctype html>/i);
       assert.match(resRead.contents[0].text, /Agent Bridge Monitor/);
 
       // 11b: Wait-then-Promote! codex_run with wait_sec=1 promotes without killing slow worker
       const promoted = await agyUiClient.callTool("codex_run", {
         prompt: "SLOW_TASK",
+        group_id: "grp-task-view",
         cwd: tmpRoot,
         sandbox: "read-only",
         wait_sec: 1,
@@ -4512,6 +4519,7 @@ if (outFile) fs.writeFileSync(outFile, finalMsg, "utf8");
       assert.equal(promoted.json.promoted, true);
       assert.ok(promoted.json.jobId);
       const slowJobId = promoted.json.jobId;
+      assert.deepEqual(promoted.structuredContent, { jobId: slowJobId, groupId: "grp-task-view" });
 
       // P1-02: Resuming a STILL-RUNNING job MUST be rejected!
       const resumeWhileActive = await agyUiClient.callTool("app_job_resume", {
@@ -4608,6 +4616,15 @@ if (outFile) fs.writeFileSync(outFile, finalMsg, "utf8");
       const monRes = await agyUiClient.callTool("bridge_monitor", {});
       assert.equal(monRes.isError, undefined, monRes.text);
       assert.ok(monRes.structuredContent?.jobs?.length >= 2);
+      const groupView = await agyUiClient.callTool("bridge_monitor", { group_id: "grp-task-view" });
+      assert.equal(groupView.structuredContent.scope.groupId, "grp-task-view");
+      assert.equal(groupView.structuredContent.selectedJobId, null);
+      assert.ok(groupView.structuredContent.jobs.some((job) => job.jobId === slowJobId));
+      assert.ok(groupView.structuredContent.jobs.every((job) => job.groupId === "grp-task-view"));
+      const outside = await agyUiClient.callTool("bridge_monitor", { group_id: "grp-other", job_id: slowJobId });
+      assert.equal(outside.structuredContent.selectedJobId, null);
+      assert.equal(outside.structuredContent.scope.scopeConflict, true);
+      assert.equal(outside.structuredContent.jobs.length, 0);
       const snapRes = await agyUiClient.callTool("app_monitor_snapshot", {
         job_id: slowJobId,
         after_seq: 0,

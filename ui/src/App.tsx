@@ -64,6 +64,8 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
   );
 
   useEffect(() => {
+    let hostScopeEpoch = 0;
+    let focusSequence = 0;
     const unsub = transport.subscribe((ev) => {
       if (ev.type === "connected") {
         setCaps(ev.capabilities);
@@ -71,12 +73,38 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
       } else if (ev.type === "initial_snapshot") {
         // P0-N04: Guarded via APPLY_HOST_SNAPSHOT (drops late snapshots after scope switch or scope mismatch)
         store.dispatch({ type: "APPLY_HOST_SNAPSHOT", snapshot: ev.snapshot });
-      } else if (ev.type === "focus_job") {
-        if (store.getState().scopeEpoch === 0) {
-          store.dispatch({ type: "OPEN_DRAWER", jobId: ev.jobId, drawerTab: "timeline" });
-          void scheduler.fetchJobDetail(ev.jobId, "summary");
-          void scheduler.fetchJobDetail(ev.jobId, "timeline");
+      } else if (ev.type === "display_mode") {
+        setCaps(current => ({ ...current, canExpand: ev.canExpand, fullscreen: ev.fullscreen }));
+      } else if (ev.type === "focus_job" || ev.type === "focus_group") {
+        // A fresh host input may open another task after navigation. A late result may not.
+        const current = store.getState();
+        if (!ev.fromInput && current.scopeEpoch !== hostScopeEpoch) return;
+        const sequence = ++focusSequence;
+        const groupId = ev.groupId || null;
+        const scope = current.navigation.scope;
+        if (groupId !== scope.groupId || scope.kind === "ungrouped") {
+          store.dispatch({ type: "SET_SCOPE", scope: { kind: groupId ? "group" : "recent", groupId, projectKey: scope.projectKey } });
         }
+        hostScopeEpoch = store.getState().scopeEpoch;
+        if (ev.type === "focus_group") {
+          store.dispatch({ type: "CLOSE_DRAWER" });
+          void scheduler.pollOverview({ interactive: true });
+          return;
+        }
+        const jobId = ev.jobId;
+        const selected = store.getState();
+        if (selected.jobsById.has(jobId)) {
+          handleOpenJob(jobId);
+          return;
+        }
+        const selectionEpoch = selected.selectionEpoch;
+        store.dispatch({ type: "CLOSE_DRAWER" });
+        void scheduler.pollOverview({ interactive: true, focusJobId: jobId }).then(() => {
+          const latest = store.getState();
+          if (sequence !== focusSequence || latest.scopeEpoch !== hostScopeEpoch ||
+            latest.selectionEpoch !== selectionEpoch || !latest.jobsById.has(jobId)) return;
+          handleOpenJob(jobId);
+        });
       } else if (ev.type === "disconnected") {
         store.dispatch({
           type: "SET_CONNECTION",
@@ -102,6 +130,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
     document.addEventListener("visibilitychange", onVis);
     window.addEventListener("keydown", onKey);
     return () => {
+      focusSequence++;
       unsub();
       scheduler.stop();
       transport.dispose();
@@ -447,7 +476,22 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
           scheduler={scheduler}
           observeOnly={Boolean(caps.observeOnly)}
           onOpenJob={handleOpenJob}
-          onBack={() => store.dispatch({ type: "CLOSE_DRAWER" })}
+          onBack={() => {
+            const id = state.navigation.selectedJobId;
+            const groupId = id ? state.jobsById.get(id)?.groupId : null;
+            if (groupId && state.navigation.scope.kind === "recent") {
+              handleSelectScope({ kind: "group", groupId, projectKey: state.navigation.scope.projectKey });
+            } else {
+              store.dispatch({ type: "CLOSE_DRAWER" });
+            }
+          }}
+          onAllTasks={state.navigation.scope.kind === "group" ? () => {
+            handleSelectScope({ kind: "recent", groupId: null, projectKey: state.navigation.scope.projectKey });
+          } : undefined}
+          fullscreen={Boolean(caps.fullscreen)}
+          onToggleFullscreen={caps.canExpand && hostBridge.setFullscreen ? async () => {
+            if (!await hostBridge.setFullscreen?.(!caps.fullscreen)) showToast("当前宿主无法切换显示模式");
+          } : undefined}
           onLoadMore={() => {
             if (state.page.nextCursor) void scheduler.pollOverview({ append: true, cursor: state.page.nextCursor });
           }}

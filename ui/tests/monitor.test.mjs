@@ -109,6 +109,35 @@ test("Conversation shortens CLI paths and renders code, emphasis and file labels
   assert.deepEqual(replyParts("<script>alert(1)</script>"), [{ kind: "text", value: "<script>alert(1)</script>" }]);
 });
 
+test("MCP task entrypoints bind their job and group and respect host display modes", async () => {
+  const calls = [];
+  const events = [];
+  const host = {
+    async connect() {},
+    getHostContext() { return { displayMode: "inline", availableDisplayModes: ["inline", "fullscreen"] }; },
+    getHostCapabilities() { return {}; },
+    async requestDisplayMode({ mode }) { calls.push(mode); return { mode }; },
+  };
+  const transport = new McpAppTransport("1.15.0", host);
+  transport.subscribe(event => events.push(event));
+  const caps = await transport.connect();
+  assert.equal(caps.canExpand, true);
+  const jobId = "job-20261226-aaaaaaaa1111";
+  host.ontoolinput({ arguments: { group_id: "grp-a" } });
+  assert.deepEqual(events.at(-1), { type: "focus_group", groupId: "grp-a", fromInput: true });
+  host.ontoolresult({ structuredContent: { jobId, groupId: "grp-a" } });
+  assert.deepEqual(events.at(-1), { type: "focus_job", jobId, groupId: "grp-a", fromInput: false });
+  const count = events.length;
+  host.ontoolresult({ structuredContent: { jobId: "invalid", groupId: "../private" } });
+  assert.equal(events.length, count);
+  assert.equal(await transport.setFullscreen(true), true);
+  assert.deepEqual(events.at(-1), { type: "display_mode", canExpand: true, fullscreen: true });
+  host.onhostcontextchanged({ availableDisplayModes: ["inline"], displayMode: "inline" });
+  assert.equal(await transport.setFullscreen(true), false);
+  assert.deepEqual(calls, ["fullscreen"]);
+  transport.dispose();
+});
+
 test("store drops stale APPLY_OVERVIEW from previous scopeEpoch", () => {
   let state = createInitialState({ theme: "auto", fontScale: "normal", reduceMotion: false });
   state = monitorReducer(state, { type: "SET_SCOPE", scope: { kind: "group", groupId: "grp-a" } });

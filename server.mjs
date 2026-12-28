@@ -105,6 +105,10 @@ const SERVER_INFO = {
 
 const MONITOR_APP_URI = "ui://agent-bridge/monitor.html";
 const MONITOR_APP_MIME = "text/html;profile=mcp-app";
+const MONITOR_RESOURCE_META = {
+  ui: { prefersBorder: false },
+  "openai/ui": { availableDisplayModes: ["inline", "fullscreen"], preferredDisplayMode: "inline" },
+};
 
 // P1-08 + P2-R13: Negotiate MCP Apps UI support once during initial `initialize`
 // from `capabilities.extensions["io.modelcontextprotocol/ui"]` (verifying mimeTypes if present).
@@ -817,11 +821,13 @@ const CORE_TOOLS = [
 const UI_TOOLS = [
   {
     name: "bridge_monitor",
+    title: "Agent Bridge · 任务动态",
     description:
-      "Open the live Agent Bridge Monitor side panel (MCP App) to watch cross-agent thinking, tool/command steps, final outputs, worktree diffs, cancel running jobs, or resume timed-out sessions in real time.",
+      "Open a live task view in an MCP App. Pass group_id once after submitting related jobs to show just that group. Pass job_id to focus a specific task. View published summaries, tool steps and results, or open the workbench for delivery and intervention.",
     annotations: { readOnlyHint: true, openWorldHint: false },
     _meta: {
       ui: { resourceUri: MONITOR_APP_URI },
+      "openai/ui": { entrypoints: [{ type: "thread" }] },
       "com.google.antigravity/ui": {
         entrypoints: [
           { type: "aux_pane", title: "Agent Bridge", hideFloatingComposer: true },
@@ -832,9 +838,10 @@ const UI_TOOLS = [
     inputSchema: {
       type: "object",
       properties: {
+        group_id: { type: "string", pattern: GROUP_PATTERN, description: "Show only the tasks in this group." },
         job_id: {
           type: "string",
-          description: "Optional job_id to focus immediately in the monitor panel.",
+          description: "Focus a single task. With group_id, the task must belong to that group.",
         },
         limit: {
           type: "integer",
@@ -1311,7 +1318,7 @@ function getActiveTool(name) {
 const SERVER_INSTRUCTIONS = [
   `Local Agent Bridge v${SERVER_VERSION} (SQLite WAL + plugin Adapter Registry + Wait-then-Promote + job_resume + Worktree delivery loop + Board linkage) exposing ${ASYNC_TARGETS.join(", ")}.`,
   "Discovery: call `model_list` (unified model catalog, DSH third-party subscriptions, `@preset` aliases & caller-aware availability) or `agent_list` / `bridge_status` to inspect adapters and health.",
-  "Wait-then-Promote & Live Visibility: all adapter calls run in detached workers with 15s heartbeats and JSONL event streaming. Direct calls wait up to ~110s (`wait_sec`), support `request_key` idempotency, and seamlessly promote to background returning `jobId` without killing the worker. Use `job_events(job_id, after_seq, byte_offset)` or `bridge_monitor` to inspect progress.",
+  "Wait-then-Promote & Live Visibility: all adapter calls run in detached workers with 15s heartbeats and JSONL event streaming. Direct calls wait up to ~110s (`wait_sec`), support `request_key` idempotency, and seamlessly promote to background returning `jobId` without killing the worker. Use `job_events(job_id, after_seq, byte_offset)` to inspect progress.",
   "Autonomous Recovery: call `job_resume(job_id, prompt)` to safely resume timed-out or completed sessions while automatically restoring adapter, managed worktree, sandbox, model, lineage, and linked board items.",
   "Worktree Delivery Closed-Loop: after delegating parallel edits with `sandbox='workspace-write'` and `worktree=true`, use `worktree_list`, `worktree_inspect` and `worktree_apply(dry_run=true/false)` for sequential commits. For parallel patches use `worktree_integrate`, verify the combined worktree, then apply it before `worktree_cleanup`.",
   "Board Linkage: pass `board_item_id`, `on_success`, `on_failure` to `job_submit`/`job_resume`, and use `board_update(claim=true)` for atomic multi-agent task claiming.",
@@ -1602,19 +1609,18 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
     case "bridge_monitor": {
       const snap = buildOverviewSnapshot(
         {
+          group_id: args.group_id,
           job_id: args.job_id,
           limit: args.limit ?? 30,
         },
         { serverInfo: SERVER_INFO, registry }
       );
-      const activeCnt = snap.jobs.filter((j) =>
-        ["queued", "running", "cancelling", "cancel_failed"].includes(j.status)
-      ).length;
+      const activeCnt = snap.scopeSummary.activeCount;
+      const total = snap.scopeSummary.total;
+      const label = snap.scope.groupId ? `任务组 ${snap.scope.groupId}` : "任务动态";
       return {
         _mcpStructured: {
-          text: `Agent Bridge Monitor opened (${snap.jobs.length} recent job(s), ${activeCnt} active${
-            snap.selectedJobId ? `, focused: ${snap.selectedJobId}` : ""
-          }).`,
+          text: `${label} · ${total} 项，${activeCnt} 项进行中${snap.selectedJobId ? ` · ${snap.selectedJobId}` : ""}`,
           structuredContent: snap,
         },
       };
@@ -1965,7 +1971,9 @@ async function handleRequest(msg) {
             ...(isUiAppEnabled() ? { resources: { subscribe: false, listChanged: false } } : {}),
           },
           serverInfo: SERVER_INFO,
-          instructions: SERVER_INSTRUCTIONS,
+          instructions: isUiAppEnabled()
+            ? SERVER_INSTRUCTIONS + " For parallel jobs with a shared group_id, call bridge_monitor(group_id=...) once after dispatch to show the live task list, then wait for results. Use bridge_monitor(job_id=...) for a single task."
+            : SERVER_INSTRUCTIONS,
         });
         return;
       }
@@ -1992,9 +2000,9 @@ async function handleRequest(msg) {
                 uri: MONITOR_APP_URI,
                 name: "Agent Bridge Monitor",
                 description:
-                  "Live side-pane monitor for Agent Bridge jobs: real-time thinking, command/tool execution steps, final output, worktree diffs, cancel, and session resume.",
+                  "Live task activity: published summaries, tool steps, results and a workbench for intervention and review.",
                 mimeType: MONITOR_APP_MIME,
-                _meta: { ui: { prefersBorder: false } },
+                _meta: MONITOR_RESOURCE_META,
               },
             ]
           : [];
@@ -2019,7 +2027,7 @@ async function handleRequest(msg) {
               uri: MONITOR_APP_URI,
               mimeType: MONITOR_APP_MIME,
               text: html,
-              _meta: { ui: { prefersBorder: false } },
+              _meta: MONITOR_RESOURCE_META,
             },
           ],
         });
@@ -2143,7 +2151,7 @@ async function handleRequest(msg) {
             ],
             ...(structuredErrPayload ? { structuredContent: structuredErrPayload } :
               isUiAppEnabled() && TASK_VIEW_TOOLS.has(toolName) && typeof data?.jobId === "string"
-                ? { structuredContent: { jobId: data.jobId } }
+                ? { structuredContent: { jobId: data.jobId, groupId: data.groupId ?? null } }
                 : {}),
             ...(isError ? { isError: true } : {}),
           });

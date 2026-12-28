@@ -18,6 +18,9 @@ interface Props {
   observeOnly: boolean;
   onOpenJob: (jobId: string) => void;
   onBack: () => void;
+  onAllTasks?: () => void;
+  fullscreen: boolean;
+  onToggleFullscreen?: () => void;
   onLoadMore: () => void;
   onOpenWorkbench: () => void;
   onDispatch: () => void;
@@ -36,6 +39,7 @@ function Reply({ text }: { text: string }) {
     })}</p>
   );
 }
+
 function EventLine({ event }: { event: JobEventItem }) {
   const time = fmtClock(event.ts);
   if (event.kind === "message" || event.kind === "reasoning") {
@@ -152,15 +156,20 @@ function TaskRow({ job, onOpenJob }: { job: MonitorJob; onOpenJob: Props["onOpen
   );
 }
 
-export function ConversationView({ state, scheduler, observeOnly, onOpenJob, onBack, onLoadMore, onOpenWorkbench, onDispatch }: Props) {
+export function ConversationView({
+  state, scheduler, observeOnly, onOpenJob, onBack, onAllTasks, onLoadMore, onOpenWorkbench,
+  onDispatch, fullscreen, onToggleFullscreen,
+}: Props) {
   const ids = [...new Set([...state.activeJobIds, ...state.jobOrder])];
   const selected = state.navigation.drawerOpen && state.navigation.selectedJobId;
   const job = selected && state.jobsById.get(selected);
+  const groupId = state.navigation.scope.groupId;
+  const { total, activeCount, counts } = state.scopeSummary;
   const groups = new Map<string, MonitorJob[]>();
   for (const id of ids) {
     const item = state.jobsById.get(id);
     if (!item) continue;
-    const group = item.groupId || id;
+    const group = item.groupId ? `group:${item.groupId}` : `job:${id}`;
     if (!groups.has(group)) groups.set(group, []);
     groups.get(group)!.push(item);
   }
@@ -176,7 +185,13 @@ export function ConversationView({ state, scheduler, observeOnly, onOpenJob, onB
     <section class="conversation-view">
       <header class="conversation-header">
         {selected && <button type="button" class="btn sm" onClick={onBack}>返回</button>}
+        {!selected && onAllTasks && <button type="button" class="btn sm" onClick={onAllTasks}>全部任务</button>}
         <strong class="conversation-title">{job ? job.displayTitle || agentName(job) : "任务动态"}</strong>
+        {onToggleFullscreen && (
+          <button type="button" class="btn sm" onClick={onToggleFullscreen}>
+            {fullscreen ? "还原" : "展开"}
+          </button>
+        )}
         {!selected && observeOnly && <span class="muted">只读</span>}
         {!selected && !observeOnly && <button type="button" class="btn sm" onClick={onDispatch}>+ 派单</button>}
         <button type="button" class="btn sm" onClick={onOpenWorkbench}>工作台</button>
@@ -199,13 +214,19 @@ export function ConversationView({ state, scheduler, observeOnly, onOpenJob, onB
         <div class="empty-state">{state.connection.lastError ? "无法读取任务" : "正在读取任务…"}</div>
       ) : (
         <div class="conversation-list">
+          {groupId && (
+            <div class="conversation-group-heading">
+              <strong>{groupId}</strong>
+              <span>{total} 个任务 · {counts.succeeded || 0} 个已完成 · {activeCount} 个进行中</span>
+            </div>
+          )}
           {Array.from(groups, ([key, jobs]) => {
             const rows = jobs.map(item => <TaskRow key={item.jobId} job={item} onOpenJob={onOpenJob} />);
-            if (jobs.length === 1) return rows;
+            if (groupId || jobs.length === 1) return rows;
             const active = jobs.filter(item => ACTIVE_STATUSES.has(item.status)).length;
             return (
               <details key={key} open>
-                <summary>{key} · {jobs.length} 项{active ? " · " + active + " 项进行中" : ""}</summary>
+                <summary>{jobs[0].groupId} · {jobs.length} 项{active ? " · " + active + " 项进行中" : ""}</summary>
                 {rows}
               </details>
             );

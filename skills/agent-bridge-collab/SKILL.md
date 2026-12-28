@@ -68,7 +68,7 @@ When handing off work between agents via `board_post(kind="handoff", to=..., wor
 ## 5. Wait-then-Promote, Monitoring & Session Resume
 - Direct adapter calls wait up to `wait_sec` (default `110s`) and seamlessly promote to background (`promoted: true`) without killing the worker.
 - For multi-task or long runs, prefer `job_submit` + `job_wait(group_id=..., mode="all")`, then `job_result` / `job_status` / `job_events`.
-- In Antigravity, call `bridge_monitor` to open the live workbench (active agents with real business activity, stale-output vs heartbeat alerts, on-demand resource details, structured error diagnostics, and Worktree delivery console).
+- When `bridge_monitor` is available, call it once with the shared `group_id` after dispatch and before `job_wait` to show a single live list of the delegated tasks. Use `job_id` for one task. Keep the main conversation to a short progress update and final synthesis. In the task view, select a task to read its output and expand the elapsed time to see the published steps. Open the workbench for review or intervention.
 - Use `job_resume(job_id, prompt)` to continue timed-out or interrupted sessions while preserving frozen model identity, worktree, group, and lineage.
 
 ## 6. Available Slash-Command Skills

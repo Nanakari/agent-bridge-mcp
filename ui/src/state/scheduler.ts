@@ -213,11 +213,12 @@ export class QueryScheduler {
     append = false,
     cursor,
     interactive = false,
-  }: { append?: boolean; cursor?: string; interactive?: boolean } = {}): Promise<void> {
+    focusJobId,
+  }: { append?: boolean; cursor?: string; interactive?: boolean; focusJobId?: string } = {}): Promise<void> {
     const st = this.store.getState();
     const scope = st.navigation.scope;
     const scopeEpoch = st.scopeEpoch;
-    const key = `overview:${scopeEpoch}:${append ? cursor || "next" : "head"}`;
+    const key = `overview:${scopeEpoch}:${append ? cursor || "next" : "head"}:${focusJobId || ""}`;
     const headLimit = append ? 30 : Math.min(100, Math.max(30, st.jobOrder.length));
 
     try {
@@ -230,14 +231,18 @@ export class QueryScheduler {
             ...(scope.kind === "ungrouped" ? { ungrouped: true } : {}),
             ...(scope.projectKey ? { project_key: scope.projectKey } : {}),
             ...(cursor ? { cursor } : {}),
+            ...(focusJobId ? { job_id: focusJobId } : {}),
             limit: headLimit,
           }),
         { interactive: interactive || append }
       );
-      if (snap) {
-        this.store.dispatch({ type: "APPLY_OVERVIEW", snapshot: snap, scopeEpoch, append });
+      if (!snap || this.store.getState().scopeEpoch !== scopeEpoch) return;
+      this.store.dispatch({ type: "APPLY_OVERVIEW", snapshot: snap, scopeEpoch, append });
+      if (focusJobId && (snap.scope.scopeConflict || snap.selectedJobId !== focusJobId)) {
+        this.store.dispatch({ type: "SET_CONNECTION", patch: { lastError: "该任务不在当前范围内，或已不可用。" } });
       }
     } catch (err) {
+      if (this.store.getState().scopeEpoch !== scopeEpoch) return;
       const curErr = this.store.getState().connection.errorCount + 1;
       this.store.dispatch({
         type: "SET_CONNECTION",

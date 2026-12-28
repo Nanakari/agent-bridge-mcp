@@ -230,13 +230,17 @@ export interface TransportCapabilities {
   canSendMessage: boolean;
   observeOnly?: boolean;
   pinnedProject?: boolean;
+  canExpand?: boolean;
+  fullscreen?: boolean;
 }
 
 export type TransportEvent =
   | { type: "connected"; capabilities: TransportCapabilities }
   | { type: "disconnected"; reason?: string }
+  | { type: "display_mode"; fullscreen: boolean; canExpand: boolean }
   | { type: "initial_snapshot"; snapshot: OverviewSnapshot }
-  | { type: "focus_job"; jobId: string };
+  | { type: "focus_group"; groupId: string; fromInput?: boolean }
+  | { type: "focus_job"; jobId: string; groupId?: string; fromInput?: boolean };
 
 export interface Transport {
   connect(): Promise<TransportCapabilities>;
@@ -256,6 +260,7 @@ export interface HostTheme {
 
 export interface HostBridge {
   getTheme(): HostTheme;
+  setFullscreen?(enabled: boolean): Promise<boolean>;
   onThemeChanged(listener: (theme: HostTheme) => void): () => void;
   openFile?(absPath: string): Promise<boolean | OpenFileResult>;
   attachContext?(text: string, label: string, description: string): Promise<boolean>;

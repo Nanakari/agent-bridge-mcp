@@ -26,7 +26,7 @@ description: >-
    - 每个任务配备可读 `job_title`（例如 `Boost · Codex 架构与风险分析`、`Boost · DSH 独立视角分析`）。
    - 提示词要求每个模型独立给出：核心结论、引用的具体文件/行号证据、主要风险与边界条件、隐含假设。
    - **不要**把模型 A 的结论提前喂给模型 B，保持第一轮视角独立。
-2. 调用 `job_wait({ group_id, mode: "all" })` 等待完成，并严格核查返回的 `conditionMet`、`finished`、`pending` 与 `missing`：
+2. 若当前客户端提供 `bridge_monitor`，派单后调用一次 `bridge_monitor({ group_id })` 展示整组动态。调用 `job_wait({ group_id, mode: "all" })` 等待完成，并严格核查返回的 `conditionMet`、`finished`、`pending` 与 `missing`：
    - 若 `waitExpired: true` 或 `pending` 非空，**严禁**把超时等待当成任务已完成，必须用剩余 `pending` 的 `job_ids` 继续循环调用 `job_wait`（或明确向用户报告仍在运行的任务 ID 与进度，待其进入终态后再汇总）；
    - 确认进入终态后，再调用 `job_result` 读取各任务完整输出。
 3. 若其中一个模型超时/失败：

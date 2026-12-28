@@ -24,6 +24,7 @@ import {
   type TransportCapabilities,
 } from "./transport/types.ts";
 import { BoardView } from "./views/BoardView.tsx";
+import { ConversationView } from "./views/ConversationView.tsx";
 import { DeliveryView } from "./views/DeliveryView.tsx";
 import { GraphView } from "./views/GraphView.tsx";
 import { MembersView } from "./views/MembersView.tsx";
@@ -41,6 +42,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
   const [state, setState] = useState<MonitorState>(() => store.getState());
   const [hostTheme, setHostTheme] = useState<"light" | "dark">(() => hostBridge.getTheme().theme);
   const [studioOpen, setStudioOpen] = useState(false);
+  const [conversation, setConversation] = useState(true);
   const [studioTab, setStudioTab] = useState<StudioTab>("dispatch");
   const [caps, setCaps] = useState<TransportCapabilities>({
     canOpenFile: false,
@@ -93,7 +95,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
     const onVis = () => scheduler.setHidden(document.hidden);
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Escape" && store.getState().navigation.drawerOpen) {
+      if (e.key === "Escape" && store.getState().navigation.drawerOpen && document.querySelector(".job-drawer")) {
         store.dispatch({ type: "CLOSE_DRAWER" });
       }
     };
@@ -439,7 +441,29 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
 
   return (
     <div class={`app-shell ${state.navigation.drawerOpen ? "drawer-open" : ""}`}>
-      <TopBar
+      {conversation ? (
+        <ConversationView
+          state={state}
+          scheduler={scheduler}
+          observeOnly={Boolean(caps.observeOnly)}
+          onOpenJob={handleOpenJob}
+          onOpenWorkbench={() => {
+            setConversation(false);
+            store.dispatch({ type: "CLOSE_DRAWER" });
+          }}
+          onDispatch={() => {
+            setStudioTab("dispatch");
+            setStudioOpen(true);
+          }}
+        />
+      ) : null}
+      {!conversation && <TopBar
+        onConversation={() => {
+          scheduler.onTabChanged("overview");
+          setConversation(true);
+          const selected = store.getState().navigation.selectedJobId;
+          if (selected) handleOpenJob(selected);
+        }}
         state={state}
         observeOnly={Boolean(caps.observeOnly)}
         pinnedProject={Boolean(caps.pinnedProject)}
@@ -466,9 +490,9 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
         onRefresh={handleRefresh}
         onCycleTheme={(theme: ThemePreference) => store.dispatch({ type: "SET_PREFERENCES", patch: { theme } })}
         onCycleFontScale={(fontScale: FontScale) => store.dispatch({ type: "SET_PREFERENCES", patch: { fontScale } })}
-      />
+      />}
 
-      <div class="workspace-grid">
+      {!conversation && <div class="workspace-grid">
         <main class="main-pane">
           {state.navigation.tab === "overview" ? (
             <OverviewView
@@ -596,7 +620,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
           onJumpBoardItem={handleJumpBoardItem}
           onShowToast={showToast}
         />
-      </div>
+      </div>}
 
       <QuickDispatchModal
         open={studioOpen}

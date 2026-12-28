@@ -823,6 +823,76 @@ button { font: inherit; color: inherit; cursor: pointer; }
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28);
 }
 
+/* Task conversation */
+.conversation-view {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--bridge-panel);
+}
+.conversation-header, .conversation-meta {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding: 12px clamp(12px, 4vw, 36px);
+}
+.conversation-header { border-bottom: 1px solid var(--bridge-border); }
+.conversation-header select {
+  min-width: 0;
+  flex: 1;
+  background: var(--bridge-panel);
+  color: var(--bridge-text);
+  border: 1px solid var(--bridge-border);
+  border-radius: 8px;
+  font: inherit;
+  padding: 7px;
+}
+.conversation-header button { flex: none; }
+.conversation-meta {
+  flex-wrap: wrap;
+  color: var(--bridge-muted);
+  font-size: 0.94em;
+  overflow-wrap: anywhere;
+}
+.conversation-meta strong { color: var(--bridge-text); }
+.conversation-feed {
+  min-height: 0;
+  flex: 1;
+  overflow-y: auto;
+  overflow-anchor: none;
+}
+.conversation-thread {
+  display: flex;
+  flex-direction: column;
+  max-width: 780px;
+  margin: 0 auto;
+  padding: 24px clamp(14px, 4vw, 36px) 48px;
+  font-size: 1.08em;
+  line-height: 1.65;
+  gap: 18px;
+  overflow-wrap: anywhere;
+}
+.conversation-thread p { margin: 4px 0 0; white-space: pre-wrap; }
+.conversation-request {
+  align-self: flex-end;
+  max-width: 90%;
+  background: var(--bridge-fill);
+  padding: 10px 16px;
+  border-radius: 16px 16px 4px 16px;
+}
+.conversation-request .muted, .conversation-message .muted { font-size: 0.84em; }
+.conversation-action {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 12px;
+  font-size: 0.9em;
+  border-left: 2px solid var(--bridge-border);
+  padding-left: 12px;
+}
+.conversation-final { padding-top: 18px; border-top: 1px solid var(--bridge-border); }
+.conversation-final .btn { margin-top: 12px; }
+
 /* Responsive: <900px overlay drawer; <=420px compact single column */
 @media (max-width: 899px) {
   .job-drawer {

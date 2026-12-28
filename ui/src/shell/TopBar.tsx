@@ -13,6 +13,7 @@ export interface TopBarProps {
   state: MonitorState;
   observeOnly?: boolean;
   pinnedProject?: boolean;
+  onConversation: () => void;
   onSelectTab: (tab: MainTab) => void;
   onSelectScope: (scope: MonitorScope) => void;
   onOpenGroupDropdown: () => void;
@@ -36,6 +37,7 @@ export function TopBar({
   state,
   observeOnly = false,
   pinnedProject = false,
+  onConversation,
   onSelectTab,
   onSelectScope,
   onOpenGroupDropdown,
@@ -123,6 +125,7 @@ export function TopBar({
         </div>
 
         <div class="topbar-controls">
+          <button type="button" class="btn sm" onClick={onConversation}>任务对话</button>
           {observeOnly ? (
             <span class="mini-tag warn" title="独立本地 Web Monitor 当前为只读观察版，所有写操作与干预已在服务端禁用">
               观察版（只读）

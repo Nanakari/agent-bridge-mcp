@@ -699,6 +699,7 @@ export interface GroupListResult {
 
 export interface JobEventItem {
   seq: number;
+  itemId?: string;
   ts: string;
   source?: string;
   kind: string;

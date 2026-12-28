@@ -27,6 +27,7 @@ import {
   sanitizeSensitiveText,
 } from "../src/transport/McpAppTransport.ts";
 import { HttpSidecarTransport } from "../src/transport/HttpSidecarTransport.ts";
+import { commandLabel, conversationEvents, replyParts } from "../src/views/conversationText.ts";
 import * as esbuild from "esbuild";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -88,6 +89,25 @@ function makeSnapshot(jobs, overrides = {}) {
     ...overrides,
   };
 }
+
+test("Conversation merges adjacent Antigravity tool pairs without dropping independent calls", () => {
+  const start = { source: "antigravity", title: "read_file", kind: "tool_call", status: "ACTIVE", seq: 1 };
+  const end = { ...start, kind: "tool_result", status: "DONE", seq: 2 };
+  assert.deepEqual(conversationEvents([start, end]), [{ ...end, kind: "tool_call" }]);
+  assert.equal(conversationEvents([start, { ...end, seq: 3 }]).length, 2);
+  assert.equal(conversationEvents([start, { ...end, title: "search" }]).length, 2);
+  assert.equal(conversationEvents([start, end, { ...start, seq: 3 }, { ...end, seq: 4 }]).length, 2);
+});
+
+test("Conversation shortens CLI paths and renders code, emphasis and file labels as text", () => {
+  assert.equal(commandLabel('$ "C:\\install\\pwsh.exe" -Command test'), "$ pwsh.exe -Command test");
+  assert.equal(commandLabel("$ git status"), "$ git status");
+  assert.deepEqual(replyParts("**检查** [retry.js](file:///C:/example/retry.js) " + "`key`"), [
+    { kind: "strong", value: "检查" }, { kind: "text", value: " " },
+    { kind: "file", value: "retry.js" }, { kind: "text", value: " " }, { kind: "code", value: "key" },
+  ]);
+  assert.deepEqual(replyParts("<script>alert(1)</script>"), [{ kind: "text", value: "<script>alert(1)</script>" }]);
+});
 
 test("store drops stale APPLY_OVERVIEW from previous scopeEpoch", () => {
   let state = createInitialState({ theme: "auto", fontScale: "normal", reduceMotion: false });

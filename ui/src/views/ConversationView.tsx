@@ -10,6 +10,7 @@ import {
 } from "../contracts/monitor.ts";
 import type { MonitorState } from "../state/store.ts";
 import type { QueryScheduler } from "../state/scheduler.ts";
+import { commandLabel, conversationEvents, replyParts } from "./conversationText.ts";
 
 interface Props {
   state: MonitorState;
@@ -26,25 +27,15 @@ function agentName(job: MonitorJob) {
   return job.agentDisplayName || job.agentId || job.target;
 }
 
-function conversationEvents(events: JobEventItem[]) {
-  const byItem = new Map<string, number>();
-  const visible: JobEventItem[] = [];
-  for (const event of events) {
-    const action = event.kind === "command" || event.kind === "tool_call" || event.kind === "tool_result";
-    if (action && event.itemId) {
-      const index = byItem.get(event.itemId);
-      if (index !== undefined) {
-        const start = visible[index];
-        visible[index] = { ...event, title: start.title, kind: start.kind };
-        continue;
-      }
-      byItem.set(event.itemId, visible.length);
-    }
-    visible.push(event);
-  }
-  return visible;
+function Reply({ text }: { text: string }) {
+  return (
+    <p>{replyParts(text).map(part => {
+      if (part.kind === "code" || part.kind === "file") return <code>{part.value}</code>;
+      if (part.kind === "strong") return <strong>{part.value}</strong>;
+      return part.value;
+    })}</p>
+  );
 }
-
 function EventLine({ event }: { event: JobEventItem }) {
   const time = fmtClock(event.ts);
   if (event.kind === "message" || event.kind === "reasoning") {
@@ -52,7 +43,7 @@ function EventLine({ event }: { event: JobEventItem }) {
     return (
       <article class="conversation-message">
         <div class="muted">{event.kind === "reasoning" ? "思考摘要" : "阶段回复"} · {time}</div>
-        <p>{event.text}</p>
+        <Reply text={event.text} />
       </article>
     );
   }
@@ -61,9 +52,9 @@ function EventLine({ event }: { event: JobEventItem }) {
   return (
     <div class="conversation-action">
       <span class="muted">{time} · {kindLabel(event.kind)}</span>
-      <span>{event.title}</span>
+      <span>{event.kind === "command" ? commandLabel(event.title) : event.title}</span>
       {event.status && <span class="muted">{
-        event.status === "in_progress" ? "执行中" :
+        event.status === "in_progress" || event.status === "ACTIVE" ? "执行中" :
         event.status === "completed" || event.status === "DONE" ? "已完成" :
         statusLabel(event.status)
       }</span>}
@@ -135,7 +126,7 @@ function Conversation({ job, state, scheduler }: { job: MonitorJob; state: Monit
         {!active && committed && (
           <article class="conversation-message conversation-final">
             <div class="muted">最终回复 · {fmtClock(job.finishedAt)}</div>
-            <p>{finalText || "空输出"}</p>
+            <Reply text={finalText || "空输出"} />
             {output?.hasMore && output.nextOffset != null && (
               <button class="btn sm" type="button" onClick={() => {
                 void scheduler.fetchJobDetail(job.jobId, "output", { offset: output.nextOffset, appendOutput: true });

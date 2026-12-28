@@ -1290,8 +1290,18 @@ const RUNNER_TOOLS = registry.getAllToolDefinitions().map((tool) => {
 });
 const BASE_TOOLS = [...CORE_TOOLS, ...RUNNER_TOOLS];
 
+const TASK_VIEW_TOOLS = new Set([
+  "job_submit", "job_resume",
+  ...RUNNER_TOOLS.filter((tool) => ASYNC_TARGETS.includes(tool.name) &&
+    BUILTIN_ADAPTERS.includes(registry.getToolEntry(tool.name).adapter)).map((tool) => tool.name),
+]);
+
 function getActiveTools() {
-  return isUiAppEnabled() ? [...CORE_TOOLS, ...UI_TOOLS, ...RUNNER_TOOLS] : BASE_TOOLS;
+  if (!isUiAppEnabled()) return BASE_TOOLS;
+  return [...CORE_TOOLS, ...UI_TOOLS, ...RUNNER_TOOLS].map((tool) => {
+    if (!TASK_VIEW_TOOLS.has(tool.name)) return tool;
+    return { ...tool, _meta: { ...tool._meta, ui: { ...tool._meta?.ui, resourceUri: MONITOR_APP_URI } } };
+  });
 }
 
 function getActiveTool(name) {
@@ -2131,7 +2141,10 @@ async function handleRequest(msg) {
                     : JSON.stringify(normalizedData, null, 2),
               },
             ],
-            ...(structuredErrPayload ? { structuredContent: structuredErrPayload } : {}),
+            ...(structuredErrPayload ? { structuredContent: structuredErrPayload } :
+              isUiAppEnabled() && TASK_VIEW_TOOLS.has(toolName) && typeof data?.jobId === "string"
+                ? { structuredContent: { jobId: data.jobId } }
+                : {}),
             ...(isError ? { isError: true } : {}),
           });
         } catch (err) {

@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import {
   ACTIVE_STATUSES,
   fmtClock,
@@ -16,6 +16,8 @@ interface Props {
   scheduler: QueryScheduler;
   observeOnly: boolean;
   onOpenJob: (jobId: string) => void;
+  onBack: () => void;
+  onLoadMore: () => void;
   onOpenWorkbench: () => void;
   onDispatch: () => void;
 }
@@ -72,6 +74,7 @@ function EventLine({ event }: { event: JobEventItem }) {
 function Conversation({ job, state, scheduler }: { job: MonitorJob; state: MonitorState; scheduler: QueryScheduler }) {
   const feed = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
+  const [expanded, setExpanded] = useState<boolean | null>(null);
   const events = state.eventsByJob.get(job.jobId);
   const result = state.resultsByJob.get(job.jobId);
   const output = result?.payload;
@@ -82,6 +85,14 @@ function Conversation({ job, state, scheduler }: { job: MonitorJob; state: Monit
   const messages = conversationEvents(events?.events || []);
   const finalText = committed ? output?.content : undefined;
   const lastReply = messages.filter(event => event.kind === "message").at(-1);
+  const showSteps = expanded ?? (active || !committed);
+  const steps = messages.filter(event => {
+    if (event.kind === "tool_result" && event.title === "user_input") return false;
+    if (event === lastReply && finalText && typeof event.text === "string" && event.text.trim() === finalText.trim()) {
+      return false;
+    }
+    return ["message", "reasoning", "command", "error", "tool_call", "tool_result", "file_change"].includes(event.kind);
+  });
 
   useEffect(() => {
     if (!active) {
@@ -92,8 +103,8 @@ function Conversation({ job, state, scheduler }: { job: MonitorJob; state: Monit
   }, [scheduler, job.jobId, active, job.resultState]);
 
   useLayoutEffect(() => {
-    if (feed.current && follow.current) feed.current.scrollTop = feed.current.scrollHeight;
-  }, [events?.nextSeq, finalText, job.status]);
+    if (feed.current && follow.current && active) feed.current.scrollTop = feed.current.scrollHeight;
+  }, [events?.nextSeq, job.status, active]);
 
   return (
     <div class="conversation-feed" ref={feed} onScroll={event => {
@@ -101,23 +112,26 @@ function Conversation({ job, state, scheduler }: { job: MonitorJob; state: Monit
       follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 64;
     }}>
       <div class="conversation-thread">
-        <div class="conversation-request">
-          <div class="muted">任务 · {fmtClock(job.createdAt)}</div>
-          <p>{job.displayTitle || job.target}</p>
+        <button type="button" class="conversation-toggle" aria-expanded={showSteps}
+          aria-controls="conversation-steps" onClick={() => setExpanded(!showSteps)}>
+          <span>{active ? "已运行" : "用时"} {fmtDuration(job.elapsedMs)}</span>
+          <span>{showSteps ? "收起过程" : "查看过程"}</span>
+        </button>
+        <div id="conversation-steps" hidden={!showSteps}>
+          {events?.eventsExpired && <p class="muted">执行记录已过期</p>}
+          {events?.error && <p class="text-danger">{events.error}</p>}
+          {(events?.overflowed || !!events?.droppedEventCount || (messages[0]?.seq || 0) > 1) &&
+            <p class="muted">部分执行记录不可用，以下是已加载的内容。</p>}
+          {events && !active && !events.eventsExpired && !events.error && !events.hasMore && !steps.length &&
+            <p class="muted">执行器未提供额外的过程记录。</p>}
+          {steps.map(event => <EventLine key={event.seq} event={event} />)}
         </div>
-        {events?.eventsExpired && <p class="muted">执行记录已过期</p>}
-        {events?.error && <p class="text-danger">{events.error}</p>}
-        {(events?.overflowed || !!events?.droppedEventCount || (messages[0]?.seq || 0) > 1) &&
-          <p class="muted">部分执行记录不可用，以下是已加载的内容。</p>}
-        {messages.map(event => {
-          if (event === lastReply && finalText && typeof event.text === "string" && event.text.trim() === finalText.trim()) return null;
-          return <EventLine key={event.seq} event={event} />;
-        })}
         {active && <p class="muted" role="status">{job.activity?.label || statusLabel(job.status)}</p>}
         {!active && job.error && <p class="text-danger">{job.error}</p>}
         {!active && result?.error && <p class="text-danger">{result.error}</p>}
         {!active && output && !committed && !job.error &&
           <p class="muted">{output.error || "没有可用的最终产出"}</p>}
+        {!active && !result && !job.error && <p class="muted">正在读取最终产出…</p>}
         {!active && committed && (
           <article class="conversation-message conversation-final">
             <div class="muted">最终回复 · {fmtClock(job.finishedAt)}</div>
@@ -134,33 +148,46 @@ function Conversation({ job, state, scheduler }: { job: MonitorJob; state: Monit
   );
 }
 
-export function ConversationView({ state, scheduler, observeOnly, onOpenJob, onOpenWorkbench, onDispatch }: Props) {
+function TaskRow({ job, onOpenJob }: { job: MonitorJob; onOpenJob: Props["onOpenJob"] }) {
+  const active = ACTIVE_STATUSES.has(job.status);
+  return (
+    <button type="button" class="conversation-row" onClick={() => onOpenJob(job.jobId)}>
+      <span class="conversation-row-body">
+        <strong>{job.displayTitle || agentName(job)}</strong>
+        <span class="muted">{agentName(job)} · {active && job.activity?.label || statusLabel(job.status)}</span>
+      </span>
+      <span class="conversation-row-time">{fmtDuration(job.elapsedMs)}</span>
+    </button>
+  );
+}
+
+export function ConversationView({ state, scheduler, observeOnly, onOpenJob, onBack, onLoadMore, onOpenWorkbench, onDispatch }: Props) {
   const ids = [...new Set([...state.activeJobIds, ...state.jobOrder])];
-  const selected = state.navigation.selectedJobId;
+  const selected = state.navigation.drawerOpen && state.navigation.selectedJobId;
   const job = selected && state.jobsById.get(selected);
-  const initial = ids[0];
+  const groups = new Map<string, MonitorJob[]>();
+  for (const id of ids) {
+    const item = state.jobsById.get(id);
+    if (!item) continue;
+    const group = item.groupId || id;
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group)!.push(item);
+  }
 
   useEffect(() => {
-    if (!selected && initial) onOpenJob(initial);
-  }, [selected, initial]);
+    // A host snapshot may focus a task without a separate tool-input notification.
+    if (selected && job && !state.eventsByJob.has(selected)) {
+      void scheduler.fetchJobDetail(selected, "timeline");
+    }
+  }, [scheduler, selected, Boolean(job)]);
 
   return (
     <section class="conversation-view">
       <header class="conversation-header">
-        <select aria-label="选择子智能体任务" disabled={!ids.length} value={selected || ""}
-          onChange={event => onOpenJob(event.currentTarget.value)}>
-          {!ids.length && <option value="">暂无任务</option>}
-          {ids.map(id => {
-            const item = state.jobsById.get(id);
-            return item && (
-              <option key={id} value={id}>
-                {agentName(item)} · {item.displayTitle || item.target} · {statusLabel(item.status)}
-                {item.attempt > 1 ? " · 第 " + item.attempt + " 次" : ""}
-              </option>
-            );
-          })}
-        </select>
-        {!observeOnly && <button type="button" class="btn sm" onClick={onDispatch}>+ 派单</button>}
+        {selected && <button type="button" class="btn sm" onClick={onBack}>返回</button>}
+        <strong class="conversation-title">{job ? job.displayTitle || agentName(job) : "任务动态"}</strong>
+        {!selected && observeOnly && <span class="muted">只读</span>}
+        {!selected && !observeOnly && <button type="button" class="btn sm" onClick={onDispatch}>+ 派单</button>}
         <button type="button" class="btn sm" onClick={onOpenWorkbench}>工作台</button>
       </header>
       {state.connection.lastError && <div class="banner warn">{state.connection.lastError}</div>}
@@ -168,14 +195,33 @@ export function ConversationView({ state, scheduler, observeOnly, onOpenJob, onO
         <>
           <div class="conversation-meta">
             <strong>{agentName(job)}</strong>
-            <span>{statusLabel(job.status)} · {fmtDuration(job.elapsedMs)}</span>
-            {job.groupId && <span>{job.groupId}</span>}
+            <span>{statusLabel(job.status)}</span>
+            {job.executionProfile?.displayModel && (
+              <span>{job.executionProfile.observedModel ? "执行模型" : "计划模型"} {job.executionProfile.displayModel}</span>
+            )}
+            {job.executionProfile?.reasoning.value && <span>强度 {job.executionProfile.reasoning.value}</span>}
             {observeOnly && <span>只读</span>}
           </div>
           <Conversation key={job.jobId} job={job} state={state} scheduler={scheduler} />
         </>
+      ) : selected ? (
+        <div class="empty-state">{state.connection.lastError ? "无法读取任务" : "正在读取任务…"}</div>
       ) : (
-        <div class="empty-state">{state.connection.syncStatus === "live" ? "暂无任务" : "正在连接…"}</div>
+        <div class="conversation-list">
+          {Array.from(groups, ([key, jobs]) => {
+            const rows = jobs.map(item => <TaskRow key={item.jobId} job={item} onOpenJob={onOpenJob} />);
+            if (jobs.length === 1) return rows;
+            const active = jobs.filter(item => ACTIVE_STATUSES.has(item.status)).length;
+            return (
+              <details key={key} open>
+                <summary>{key} · {jobs.length} 项{active ? " · " + active + " 项进行中" : ""}</summary>
+                {rows}
+              </details>
+            );
+          })}
+          {state.page.hasMore && <button type="button" class="btn sm" onClick={onLoadMore}>加载更多任务</button>}
+          {!ids.length && <div class="empty-state">{state.connection.syncStatus === "live" ? "暂无任务" : "正在连接…"}</div>}
+        </div>
       )}
     </section>
   );

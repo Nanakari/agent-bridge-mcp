@@ -95,7 +95,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
     const onVis = () => scheduler.setHidden(document.hidden);
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Escape" && store.getState().navigation.drawerOpen && document.querySelector(".job-drawer")) {
+      if (e.key === "Escape" && store.getState().navigation.drawerOpen) {
         store.dispatch({ type: "CLOSE_DRAWER" });
       }
     };
@@ -447,6 +447,10 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
           scheduler={scheduler}
           observeOnly={Boolean(caps.observeOnly)}
           onOpenJob={handleOpenJob}
+          onBack={() => store.dispatch({ type: "CLOSE_DRAWER" })}
+          onLoadMore={() => {
+            if (state.page.nextCursor) void scheduler.pollOverview({ append: true, cursor: state.page.nextCursor });
+          }}
           onOpenWorkbench={() => {
             setConversation(false);
             store.dispatch({ type: "CLOSE_DRAWER" });
@@ -461,8 +465,8 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
         onConversation={() => {
           scheduler.onTabChanged("overview");
           setConversation(true);
-          const selected = store.getState().navigation.selectedJobId;
-          if (selected) handleOpenJob(selected);
+          const nav = store.getState().navigation;
+          if (nav.drawerOpen && nav.selectedJobId) handleOpenJob(nav.selectedJobId);
         }}
         state={state}
         observeOnly={Boolean(caps.observeOnly)}

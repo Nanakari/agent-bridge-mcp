@@ -144,9 +144,11 @@ export class McpAppTransport implements Transport, HostBridge {
     };
     this.app.ontoolresult = (result: unknown) => {
       try {
-        const sc = (result as { structuredContent?: OverviewSnapshot })?.structuredContent;
+        const sc = (result as { structuredContent?: OverviewSnapshot & { jobId?: string } })?.structuredContent;
         if (sc && sc.apiVersion === 2 && Array.isArray(sc.jobs)) {
           this.emit({ type: "initial_snapshot", snapshot: sc });
+        } else if (typeof sc?.jobId === "string" && /^job-\d{8}-[0-9a-f]{10,16}$/.test(sc.jobId)) {
+          this.emit({ type: "focus_job", jobId: sc.jobId });
         }
       } catch {}
     };

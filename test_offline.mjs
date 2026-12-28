@@ -9582,6 +9582,46 @@ async function testV114AuditHardeningGates(tmpRoot) {
       assert.match(item.detail, reason);
     }
 
+    // Time limits apply even if the session itself is still resumable.
+    const timedGroup = "grp-recovery-time";
+    const timedJob = "job-20261227-rec000000102";
+    const setupTime = db.prepare(`INSERT INTO job_groups (group_id, created_at, creator, first_started_ms, budget_json)
+      VALUES (?, ?, 'antigravity', ?, ?)`);
+    setupTime.run(timedGroup, tNew, Date.now() - 86401000,
+      JSON.stringify({ maxGroupWallClockSec: 86400, maxCumulativeExecutionSec: 5 }));
+    db.prepare("UPDATE jobs SET group_id = ?, duration_ms = 0 WHERE job_id = ?").run(timedGroup, timedJob);
+    const checkTimeBudget = (reason, remaining) => {
+      const overview = buildOverviewSnapshot({ group_id: timedGroup });
+      assert.equal(overview.recovery.counts.resumableJobs, 0);
+      assert.equal(overview.recovery.resumableJobs.length, 0);
+      assert.ok(!overview.recovery.recommendedActions.some(a => a.action === "resume_job"));
+      const item = overview.actionQueue.find(a => a.jobId === timedJob);
+      assert.equal(item.action, "open_job");
+      assert.match(item.detail, reason);
+      const alert = overview.attention.find(a => a.kind === "budget_exhausted");
+      assert.match(alert.detail, reason);
+      assert.match(alert.detail, remaining);
+    };
+    checkTimeBudget(/任务组期限已到/, /组期限剩余 0s/);
+    db.prepare("UPDATE job_groups SET first_started_ms = ? WHERE group_id = ?").run(Date.now(), timedGroup);
+    const updateDuration = db.prepare("UPDATE jobs SET duration_ms = ? WHERE job_id = ?");
+    updateDuration.run(5000, timedJob);
+    checkTimeBudget(/累计执行时间已耗尽/, /累计执行剩余 0s/);
+    updateDuration.run(4999, timedJob);
+    const available = buildOverviewSnapshot({ group_id: timedGroup });
+    assert.equal(available.recovery.counts.resumableJobs, 1);
+    assert.equal(available.actionQueue.find(a => a.jobId === timedJob).action, "resume_job");
+    const oldMaxSeconds = process.env.AGENT_BRIDGE_MAX_CUMULATIVE_EXECUTION_SEC;
+    try {
+      process.env.AGENT_BRIDGE_MAX_CUMULATIVE_EXECUTION_SEC = "4";
+      checkTimeBudget(/累计执行时间已耗尽/, /累计执行剩余 0s/);
+    } finally {
+      if (oldMaxSeconds === undefined) delete process.env.AGENT_BRIDGE_MAX_CUMULATIVE_EXECUTION_SEC;
+      else process.env.AGENT_BRIDGE_MAX_CUMULATIVE_EXECUTION_SEC = oldMaxSeconds;
+    }
+    db.prepare("UPDATE jobs SET group_id = ?, reserved_ms = 1 WHERE job_id = ?").run(timedGroup, rAct1);
+    checkTimeBudget(/累计执行时间已耗尽/, /累计执行剩余 0s/);
+
     // P1-R03: Recovery SQL COUNT(*), LIMIT, and JS session eligibility MUST match 100%!
     const eligProj = normalizeWorkspaceKey("D:/elig_proj");
     const wtCleanedPath = path.join(auditDir, "wt-cleaned-p1r03");

@@ -841,6 +841,7 @@ const flowLabels: Record<string, string> = {
   succeeded: "已完成", skipped: "跳过", blocked: "需介入", failed: "失败", checking: "验证中",
   awaiting_delivery: "待人工交付", cancelled: "已取消", timed_out: "超时", interrupted: "已中断",
   passed: "验证通过", unknown: "未验证",
+  applying: "交付待核对", rolling_back: "回滚待核对",
   held: "成果已暂存", revised: "已有返工版本", applied: "已交付", rolled_back: "已回滚",
 };
 export function flowLabel(status: string) {

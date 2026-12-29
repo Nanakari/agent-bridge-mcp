@@ -22,6 +22,7 @@ description: >-
 - 用户要求检查项目可用的验证项时用 discover 和绝对路径 cwd。此操作不执行代码。只使用项目所有者已登记的配置，不自动开启 trustedProcess。
 - 新版开发流程用 acceptance 和 run_id 核对文件、评审意见、检查计数和阻断原因。status 保留执行结论。优先用 currentStatus 和 acceptance.state 判断交付状态。revised 按 report.nextRunId 找新版。已交付或已回滚的版本不要再提示待交付。hold 暂存，release 解除暂存。已有返工版本时用 compare 对比上版与本版。差异可能截断，不主动披露敏感代码。
 - 明确要求返工时用 rework、note、confirm=true 和唯一 request_key。scope 为允许本轮修改的相对路径数组。用户只要部分原样改动时用 keep 指定上版文件的严格子集，不能同时传 scope。先向用户明确所选文件。corrections 大于零时先按 reason 恢复越界文件，禁止把越界改动沿用到新版。等待新 runId 完成独立评审与验证，再重新验收。
+- currentStatus 为 applying 或 rolling_back 时，先检查是否仍有在途操作。进程退出且锁过期后，用 recover 和原 run_id 核对现场。只更新记录，部分写入或用户编辑需保留现场并说明差异。
 - 仅 gate=ready 且 snapshotCurrent=true 可进入交付预检。deliver 或 rollback 首次调用不传 confirm。展示文件、目标与预检结果，只有用户明确同意该操作，才传 confirm=true 及此次 review_id。交付只使用该版本最近 5 分钟内最后一次预检的凭据，失败后先排查再重新预检。不得自行签发人工令牌、绕过策略、重置仓库或覆盖后续修改。回滚仅适用于仍未提交、未暂存且未被改动的本次补丁。回滚预检有效期 10 分钟，确认失败后必须重新预检。
 
 ## 进行中及完成后

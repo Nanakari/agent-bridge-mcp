@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 import { supervise } from "./lib/workflow/supervisor.mjs";
@@ -17,7 +18,7 @@ import { updateNode, claim, checkLease, release, createRun, viewRun, transition 
 import { compilePlan, contextHash, researchGraph } from "./lib/workflow/plan.mjs";
 import { runScheduler } from "./lib/workflow/scheduler.mjs";
 import { getDb, closeAllDbs } from "./lib/db.mjs";
-import { submitJob } from "./lib/jobs.mjs";
+import { submitJob, resumeJobSession } from "./lib/jobs.mjs";
 import { buildProjectRecoverySnapshot } from "./lib/monitor/recovery.mjs";
 import { buildOverviewSnapshot } from "./lib/monitor/queries.mjs";
 import { snapshot, parseVerdict, verificationProfile } from "./lib/workflow/verification.mjs";
@@ -822,6 +823,25 @@ test("verification profile drift blocks execution before a write", async () => {
   assert.equal(jobs(id).length, 0);
 });
 
+test("read-only policy rejects write submissions before registering jobs", async () => {
+  const before = getDb().prepare("SELECT count(*) AS n FROM jobs").get().n;
+  const policy = process.env.AGENT_BRIDGE_MAX_SANDBOX;
+  process.env.AGENT_BRIDGE_MAX_SANDBOX = "read-only";
+  try {
+    await assert.rejects(
+      submitJob({
+        target: "codex_run",
+        params: { cwd, sandbox: "workspace-write", prompt: "fixture", worktree: true },
+      }),
+      /exceeds AGENT_BRIDGE_MAX_SANDBOX/,
+    );
+    assert.equal(getDb().prepare("SELECT count(*) AS n FROM jobs").get().n, before);
+  } finally {
+    if (policy === undefined) delete process.env.AGENT_BRIDGE_MAX_SANDBOX;
+    else process.env.AGENT_BRIDGE_MAX_SANDBOX = policy;
+  }
+});
+
 test("audit: repeated CLI continuation cannot resume another paused workflow", async (t) => {
   const caller = process.env.BRIDGE_CALLER;
   t.after(() => {
@@ -992,4 +1012,168 @@ test("audit: single-use CLI previews survive process boundaries but never timeou
       db.prepare("SELECT count(*) n FROM workflow_events WHERE run_id=? AND kind=?").get(id, kind).n,
       1,
     );
+});
+
+// Inject exits only in fixture children, with a fresh database and Git project.
+// No production fault switches or termination of other processes.
+const hookPath = path.join(dir, "fault-hook.mjs");
+fs.writeFileSync(
+  hookPath,
+  String.raw`import {registerHooks} from "node:module";
+const points={
+ "pre-apply":["lib/worktrees.mjs","    const result = await deliverSnapshot(source, snap, method, root, before, dry_run, null, recheck);"],
+ "post-apply":["lib/worktrees.mjs","    issueProof(row, token, snap, result.targetHeadAfter, method,"],
+ "post-rollback":["lib/workflow/acceptance.mjs","    finishRollback(id, row, token);"],
+ "before-launch":["lib/workflow/acceptance.mjs","  if (created === child) await launch(child);"],
+ "after-submit":["lib/workflow/scheduler.mjs","    else await dispatch(owner, def, node, nodes);","after"]
+};
+const point=points[process.env.BRIDGE_FIXTURE_POINT];
+if(point)registerHooks({load(url,context,next){
+ const result=next(url,context);
+ if(!url.endsWith(point[0]))return result;
+ const original=String(result.source);
+ if(!original.includes(point[1]))throw Error("fault site missing");
+ const exit=process.env.BRIDGE_FIXTURE_POINT==="pre-apply" ? "await recheck();process.exit(73);" : "process.exit(73);";
+ return {...result,source:original.replace(point[1],point[2]?point[1]+"\n"+exit:exit+"\n"+point[1])};
+}});
+`,
+);
+function interrupt(point, ...args) {
+  const result = spawnSync(process.execPath, ["--import", pathToFileURL(hookPath).href, ...args], {
+    encoding: "utf8",
+    windowsHide: true,
+    env: { ...process.env, BRIDGE_FIXTURE_POINT: point },
+    timeout: 55000,
+  });
+  assert.equal(result.status, 73, point + " " + result.stderr?.slice(-600));
+}
+const action = (id, action, extra = {}) => workflow({ run_id: id, action, ...extra });
+const cli = (id, op, ...args) => ["bin/agent-bridge.mjs", "workflow", op, id, ...args];
+const age = (id) => {
+  const db = getDb();
+  db.prepare(
+    "UPDATE worktrees SET operation_started_at='2001-01-01' WHERE current_job_id=(SELECT writer FROM workflow_acceptance WHERE run_id=?)",
+  ).run(id);
+  db.prepare("UPDATE repo_delivery_locks SET started_at='2001-01-01'").run();
+};
+test("fixture: crash after commit of revision before scheduler launch", async () => {
+  const id = createRun(await compilePlan({ ...feature, autoRework: false }), contextHash());
+  await runScheduler(id);
+  const req = {
+    action: "rework",
+    run_id: id,
+    confirm: true,
+    scope: ["entry.txt"],
+    note: "fixture-overreach",
+    request_key: "revision-once",
+  };
+  interrupt(
+    "before-launch",
+    ...cli(
+      id,
+      "rework",
+      "--confirm",
+      "--scope",
+      "entry.txt",
+      "--note",
+      req.note,
+      "--request-key",
+      req.request_key,
+    ),
+  );
+  const replay = await workflow(req);
+  assert.equal(replay.replayed, true);
+  assert.equal(jobs(id).length, 2);
+  const child = replay.runId;
+  const s = await action(child, "status");
+  assert.match(s.reason, /workflow recover/);
+  await action(child, "recover");
+  const result = await action(child, "wait", { wait_sec: 60 });
+  assert.equal(result.status, "blocked");
+  assert.equal(result.acceptance.corrections, 1);
+  assert.equal(jobs(id).length, 3);
+  assert.equal(git("status", "--porcelain").length, 0);
+});
+test("fixture: crash in scheduler with a bound job, repeat recovery, then notification interruption", async () => {
+  const id = createRun(await compilePlan(research), contextHash());
+  interrupt("after-submit", "lib/workflow/scheduler.mjs", id);
+  assert.equal(jobs(id).length, 1);
+  getDb().prepare("UPDATE workflow_runs SET expires_ms=0,updated_ms=0 WHERE run_id=?").run(id);
+  assert.equal((await action(id, "wait", { wait_sec: 0 })).attention, "lease_expired");
+  await Promise.all([action(id, "recover"), action(id, "recover")]);
+  const result = await action(id, "wait", { wait_sec: 55 });
+  assert.equal(result.status, "succeeded");
+  assert.equal(jobs(id).length, 2);
+  process.env.AGENT_BRIDGE_NOTIFY = "all";
+  try {
+    enqueueNotification(getDb(), { notify: "all" }, result.report);
+    getDb().prepare("UPDATE workflow_push SET state='queued' WHERE run_id=?").run(id);
+    const marker = path.join(data, "sink");
+    interrupt(
+      "after-sink",
+      "--input-type=module",
+      "-e",
+      'import {deliver} from "./lib/workflow/notify.mjs";import fs from "node:fs"; await deliver("' +
+        id +
+        '",async()=>{fs.appendFileSync(' +
+        JSON.stringify(marker) +
+        ',"1");process.exit(73)})',
+    );
+    getDb().prepare("UPDATE workflow_push SET due_ms=0 WHERE run_id=?").run(id);
+    await deliver(id, async () => fs.appendFileSync(marker, "2"));
+    assert.equal((await workflow({ action: "inbox", cwd })).unread.filter((n) => n.runId === id).length, 1);
+    assert.equal(fs.readFileSync(marker, "utf8"), "1");
+    assert.equal(viewRun(id).notification.reason, "unconfirmed_delivery");
+  } finally {
+    process.env.AGENT_BRIDGE_NOTIFY = "off";
+  }
+});
+test("fixture: crash after delivery before receipt", async () => {
+  const id = createRun(
+    await compilePlan({ ...feature, task: "fixture-ready fixture-extra", autoRework: false }),
+    contextHash(),
+  );
+  await runScheduler(id);
+  const pre = await action(id, "deliver");
+  interrupt("pre-apply", ...cli(id, "deliver", "--confirm", "--review-id", pre.reviewId));
+  assert.equal(git("status", "--porcelain").length, 0);
+  await assert.rejects(action(id, "recover"), /busy/);
+  age(id);
+  assert.equal((await action(id, "recover")).currentStatus, "awaiting_delivery");
+  const fresh = await action(id, "deliver");
+  interrupt("post-apply", ...cli(id, "deliver", "--confirm", "--review-id", fresh.reviewId));
+  assert.equal(fs.readFileSync(path.join(cwd, "entry.txt"), "utf8"), "good");
+  assert.equal(fs.readFileSync(path.join(cwd, "other.txt"), "utf8"), "extra content");
+  await assert.rejects(action(id, "deliver", { confirm: true, review_id: pre.reviewId }));
+  const status = await action(id, "status");
+  age(id);
+  await assert.rejects(
+    resumeJobSession(status.acceptance.writer, { prompt: "must not run", async: true }),
+    /workflow recover/,
+  );
+  const other = path.join(cwd, "other.txt");
+  fs.unlinkSync(other);
+  await assert.rejects(action(id, "recover"), /目标内容/);
+  assert.equal(fs.existsSync(other), false);
+  fs.writeFileSync(other, "user-edit");
+  await assert.rejects(action(id, "recover"), /目标内容/);
+  assert.equal(fs.readFileSync(other, "utf8"), "user-edit");
+  fs.writeFileSync(other, "extra content");
+  const recovery = await action(id, "recover");
+  assert.equal(recovery.currentStatus, "applied");
+  assert.equal(status.report.nextAction, "recover_delivery");
+  assert.equal(status.acceptance.gate, "blocked");
+  const undo = await action(id, "rollback");
+  interrupt("post-rollback", ...cli(id, "rollback", "--confirm", "--review-id", undo.reviewId));
+  assert.equal(git("status", "--porcelain").length, 0);
+  assert.equal((await action(id, "status")).currentStatus, "rolling_back");
+  age(id);
+  assert.equal((await action(id, "recover")).currentStatus, "rolled_back");
+  assert.equal(jobs(id).length, 2);
+  for (const kind of ["applied", "rolled_back"]) {
+    assert.equal(
+      getDb().prepare("SELECT count(*) n FROM workflow_events WHERE run_id=? AND kind=?").get(id, kind).n,
+      1,
+    );
+  }
 });

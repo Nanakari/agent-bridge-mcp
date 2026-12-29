@@ -391,7 +391,7 @@ export function DeliveryView({
 
   const counts = delivery.counts;
   const filters: Array<{ id: DeliveryStatusFilter; label: string; count: number }> = [
-    { id: "", label: "活跃/待交付", count: counts.reviewPending + counts.active + counts.applied + counts.cleanupRequired },
+    { id: "", label: "全部未清理", count: counts.total - counts.cleaned },
     { id: "review_pending", label: "待审阅", count: counts.reviewPending },
     { id: "applied", label: "已应用", count: counts.applied },
     { id: "cleanup_required", label: "异常", count: counts.cleanupRequired },
@@ -495,7 +495,8 @@ export function DeliveryView({
           const orderIdx = selectedPaths.indexOf(item.path);
           const insp = inspectedByPath[item.path];
           const pf = preflightByPath[item.path];
-          const appliedRes = lastApplyResult[item.path];
+          const rolledBack = item.acceptance?.state === "rolled_back";
+          const appliedRes = rolledBack ? undefined : lastApplyResult[item.path];
           const isActive = activePath === item.path;
           const canSelectForIntegrate = !item.acceptance && !observeOnly && (item.status === "preserved" || item.status === "reviewing");
           const targetJobId = item.currentJobId || item.ownerJobId;
@@ -523,7 +524,7 @@ export function DeliveryView({
                   <div class="board-meta-line">
                     <strong class="mono truncate">{item.branch}</strong>
                     <span class="mini-tag">{item.kind === "integration" ? "集成区" : "任务区"}</span>
-                    <span class={`status-pill dst-${item.status}`}>{deliveryLabel(item.status)}</span>
+                    <span class={`status-pill dst-${item.status}`}>{rolledBack && item.status !== "cleaned" ? "保留工作树" : deliveryLabel(item.status)}</span>
                     {!item.acceptance && <span class="mini-tag warn" title="Agent 执行成功不代表 Bridge 已自动运行测试">
                       未经 Bridge 自动验证
                     </span>}
@@ -773,7 +774,7 @@ export function DeliveryView({
               {appliedRes ? (
                 <div class="banner">
                   <strong>{appliedRes.noOp ? "无变更 (noOp)" : "交付完成"}</strong>
-                  {appliedRes.targetHeadAfter ? ` · 新 HEAD ${appliedRes.targetHeadAfter.slice(0, 10)}` : ""}
+                  {!item.acceptance && appliedRes.targetHeadAfter ? ` · 新 HEAD ${appliedRes.targetHeadAfter.slice(0, 10)}` : ""}
                   {Array.isArray(appliedRes.sourceProofs) && appliedRes.sourceProofs.length > 0 ? (
                     <div class="source-proofs">
                       {appliedRes.sourceProofs.map((sp) => (
@@ -793,7 +794,7 @@ export function DeliveryView({
                     <span class="mini-tag mono">{insp.commitCount || 0} 个提交</span>
                     <span class="mini-tag mono">{insp.totalFileCount ?? (insp.files || []).length} 个文件</span>
                     {insp.untrackedCount ? <span class="mini-tag mono">{insp.untrackedCount} 个未跟踪</span> : null}
-                    {insp.mergePreflight?.checked ? (
+                    {!rolledBack && insp.mergePreflight?.checked ? (
                       <span class="mini-tag">
                         {insp.mergePreflight.canApplyCleanly ? "✓ 可干净合入" : "⚠ 存在冲突/脏区"}
                       </span>

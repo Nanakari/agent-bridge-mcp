@@ -18,6 +18,7 @@ import { compilePlan, contextHash, researchGraph } from "./lib/workflow/plan.mjs
 import { runScheduler } from "./lib/workflow/scheduler.mjs";
 import { getDb, closeAllDbs } from "./lib/db.mjs";
 import { submitJob } from "./lib/jobs.mjs";
+import { buildProjectRecoverySnapshot } from "./lib/monitor/recovery.mjs";
 import { buildOverviewSnapshot } from "./lib/monitor/queries.mjs";
 import { snapshot, parseVerdict, verificationProfile } from "./lib/workflow/verification.mjs";
 
@@ -707,6 +708,14 @@ test("v119 acceptance, session rework, hold, explicit delivery, drift guards and
   assert.equal(appliedOverview.status, "applied");
   assert.equal(appliedStatus.currentStatus, "applied");
   assert.equal(rolled.currentStatus, "rolled_back");
+  const retained = listMonitorWorktrees({ group_id: id });
+  assert.equal(retained.counts.total, 1);
+  assert.equal(retained.counts.rolledBack, 1);
+  assert.equal(retained.counts.reviewPending, 0);
+  assert.equal(retained.items[0].status, "preserved");
+  assert.equal(listMonitorWorktrees({ group_id: id, status: "review_pending" }).items.length, 0);
+  assert.equal(buildOverviewSnapshot({ group_id: id }).deliverySummary.reviewPending, 0);
+  assert.equal(buildProjectRecoverySnapshot({ group_id: id }).counts.pendingDeliveries, 0);
   assert.equal(buildOverviewSnapshot({ group_id: id, workspace: cwd }).groups[0].workflow.status, "rolled_back");
   assert.equal(
     (await workflow({ action: "list" })).workflows.find((w) => w.runId === rev.runId).currentStatus,

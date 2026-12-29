@@ -77,6 +77,7 @@ export interface DeliveryWorktreeItem {
 
 export interface WorktreeListCounts {
   reviewPending: number;
+  rolledBack?: number;
   active: number;
   applied: number;
   cleanupRequired: number;

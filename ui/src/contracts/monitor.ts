@@ -621,6 +621,7 @@ export interface AttentionItem {
 
 export interface DeliverySummary {
   reviewPending: number;
+  rolledBack?: number;
   active: number;
   applied: number;
   cleanupRequired: number;

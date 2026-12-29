@@ -5,6 +5,7 @@ import {
   fmtDuration,
   kindLabel,
   statusLabel,
+  flowLabel,
   type JobEventItem,
   type MonitorJob,
 } from "../contracts/monitor.ts";
@@ -227,15 +228,11 @@ export function ConversationView({
               const done = workflow.nodes.filter(n => !["running", "checking", "pending"].includes(n.status)).length;
               const live = workflow.nodes.filter(n => ["running","checking"].includes(n.status));
               const retry = workflow.nodes.filter(n => n.status === "pending" && n.retryAt);
-              const labels: Record<string,string> = {
-                running: "执行中", paused: "已暂停", blocked: "需处理", awaiting_delivery: "待交付",
-                stopping: "停止中", cancelling: "取消中", cancelled: "已取消", succeeded: "已完成",
-              };
               const summary = workflow.nodes.find(n => n.id === "summary" && n.status === "succeeded");
               return (
                 <div key={key} class="workflow-live" data-state={workflow.status}>
                   <div class="workflow-strip" role="status">
-                    <strong>{workflow.kind === "feature" ? "开发与评审" : "协作分析"} · {labels[workflow.status] || workflow.status}</strong>
+                    <strong>{workflow.kind === "feature" ? "开发与评审" : "协作分析"} · {flowLabel(workflow.status)}</strong>
                     <span>{done}/{workflow.nodes.length} 步已结束</span>
                     <progress max={workflow.nodes.length} value={done} aria-label="工作流进度" />
                     {live.map(n => <span key={n.id}>{n.id} · {n.target || "项目检查"}</span>)}

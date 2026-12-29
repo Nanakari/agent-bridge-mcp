@@ -18,7 +18,7 @@ import {
   ReplayIndex,
 } from "../src/graph/replayEngine.ts";
 import { nextFontScale, nextThemePreference, resolveEffectiveTheme } from "../src/visual/theme.ts";
-import { fmtDuration, fmtTokens, toSafeFileUri } from "../src/contracts/monitor.ts";
+import { fmtDuration, fmtTokens, flowLabel, toSafeFileUri } from "../src/contracts/monitor.ts";
 import { buildJobQuoteText, resumeDraftSignature } from "../src/detail/quote.ts";
 import {
   McpAppTransport,
@@ -2207,4 +2207,13 @@ test("Mode B Web Monitor: HttpSidecarTransport parses #job/#group deep links, sy
     fromInput: true,
   });
   trGroup.dispose();
+});
+
+test("Delivery states have consistent labels for workflow summaries and acceptance", () => {
+  assert.equal(flowLabel("held"), "成果已暂存");
+  assert.equal(flowLabel("revised"), "已有返工版本");
+  assert.equal(flowLabel("applied"), "已交付");
+  assert.equal(flowLabel("rolled_back"), "已回滚");
+  assert.equal(flowLabel("awaiting_delivery"), "待人工交付");
+  assert.equal(flowLabel("future_state"), "future_state");
 });

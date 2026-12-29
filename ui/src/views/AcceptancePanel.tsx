@@ -1,3 +1,4 @@
+import { flowLabel } from "../contracts/monitor.ts";
 import { useRef, useState } from "preact/hooks";
 import type { Acceptance } from "../contracts/delivery.ts";
 import type { Transport, MonitorOperations } from "../transport/types.ts";
@@ -9,12 +10,6 @@ const results: Record<string, string> = {
   failed: "失败",
   changes: "需修改",
   unknown: "未确认",
-};
-const states: Record<string, string> = {
-  applied: "已交付",
-  rolled_back: "已回滚",
-  revised: "已有新版",
-  held: "已暂存",
 };
 const gates = { ready: "可以交付 · 待预检", manual: "需人工确认", blocked: "交付受阻" };
 
@@ -99,7 +94,7 @@ export function AcceptancePanel({
   return (
     <section class="acceptance-panel" data-gate={info.gate}>
       <div class="section-head">
-        <strong>{states[info.state] || gates[info.gate]}</strong>
+        <strong>{info.state === "pending" ? gates[info.gate] : flowLabel(info.state)}</strong>
         <span class="mono muted" title={info.runId}>
           {info.runId.slice(0, 11)} · {Math.round(info.elapsedMs / 1000)} 秒
         </span>

@@ -637,6 +637,26 @@ test("v119 acceptance, session rework, hold, explicit delivery, drift guards and
   assert.equal(a.files[0].deleted, 1);
   assert.equal(jobs(id).filter((x) => x.resume_of === parent.writer).length, 1);
   await action("hold");
+  const held = await action("status");
+  assert.equal(held.currentStatus, "held");
+  assert.equal(held.report.nextAction, "release_or_rework");
+  const notices = buildOverviewSnapshot({ group_id: id, workspace: cwd });
+  assert.equal(notices.groups[0].workflow.status, "held");
+  assert.match(notices.workflowNotices.find((n) => n.runId === rev.runId).headline, /暂存/);
+  const notifications = [];
+  process.env.AGENT_BRIDGE_NOTIFY = "all";
+  try {
+    enqueueNotification(getDb(), { notify: "all" }, ready.report);
+    getDb().prepare("UPDATE workflow_push SET state='queued' WHERE run_id=?").run(rev.runId);
+    await deliver(rev.runId, async (message) => notifications.push(message));
+    assert.equal(notifications.length, 1);
+    assert.match(notifications[0], /暂存/);
+  } finally {
+    process.env.AGENT_BRIDGE_NOTIFY = "off";
+  }
+  const old = await workflow({ action: "status", run_id: id });
+  assert.equal(old.currentStatus, "revised");
+  assert.equal(old.report.nextRunId, rev.runId);
   await assert.rejects(action("deliver"));
   await action("release");
   await assert.rejects(action("deliver", { confirm: true }));
@@ -669,6 +689,8 @@ test("v119 acceptance, session rework, hold, explicit delivery, drift guards and
   // Two independent CLI processes exercise the real preflight/confirmation boundary.
   const result = deliverCli("--confirm", "--review-id", preview.reviewId);
   assert.equal(result.applied, true);
+  const appliedOverview = buildOverviewSnapshot({ group_id: id, workspace: cwd }).groups[0].workflow;
+  const appliedStatus = await action("status");
   const file = path.join(cwd, "entry.txt");
   assert.equal(fs.readFileSync(file, "utf8"), "good");
   await assert.rejects(action("deliver", { confirm: true, review_id: preview.reviewId }));
@@ -681,6 +703,24 @@ test("v119 acceptance, session rework, hold, explicit delivery, drift guards and
   await assert.rejects(undo(), /preview/);
   const fresh = await action("rollback");
   assert.equal((await action("rollback", { confirm: true, review_id: fresh.reviewId })).state, "rolled_back");
+  const rolled = await action("status");
+  assert.equal(appliedOverview.status, "applied");
+  assert.equal(appliedStatus.currentStatus, "applied");
+  assert.equal(rolled.currentStatus, "rolled_back");
+  assert.equal(buildOverviewSnapshot({ group_id: id, workspace: cwd }).groups[0].workflow.status, "rolled_back");
+  assert.equal(
+    (await workflow({ action: "list" })).workflows.find((w) => w.runId === rev.runId).currentStatus,
+    "rolled_back",
+  );
+  assert.match(rolled.report.headline, /已回滚/);
+  assert.equal(
+    JSON.parse(
+      getDb().prepare("SELECT report_json FROM workflow_receipts WHERE run_id=?").get(rev.runId).report_json,
+    ).status,
+    "awaiting_delivery",
+  );
+  assert.equal(appliedStatus.report.nextAction, "none");
+  assert.equal(rolled.report.nextAction, "none");
   assert.equal(fs.readFileSync(file, "utf8"), "original");
   assert.equal(git("status", "--porcelain").length, 0);
   await assert.rejects(undo());

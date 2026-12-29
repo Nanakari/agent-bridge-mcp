@@ -5,6 +5,7 @@ import {
   fmtDuration,
   fmtTokens,
   statusLabel,
+  flowLabel,
   type AttentionItem,
   type DetailTab,
   type GroupStats,
@@ -65,16 +66,6 @@ function groupByLineage(jobs: MonitorJob[]): LineageGroup[] {
     const latest = members[members.length - 1];
     return { rootJobId: rid, primary: latest, members, hasBranch };
   });
-}
-
-const flowLabels: Record<string, string> = {
-  running: "执行中", paused: "已暂停", stopping: "停止中", cancelling: "取消中", pending: "等待依赖",
-  succeeded: "完成", skipped: "跳过", blocked: "需介入", failed: "失败", checking: "验证中",
-  awaiting_delivery: "待人工交付", cancelled: "已取消", timed_out: "超时", interrupted: "已中断",
-  passed: "验证通过", unknown: "未验证",
-};
-function flowLabel(status: string) {
-  return Object.hasOwn(flowLabels, status) ? flowLabels[status] : status;
 }
 
 function BudgetMeter({ group }: { group: GroupStats }) {

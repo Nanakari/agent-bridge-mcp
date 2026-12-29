@@ -835,6 +835,17 @@ export function fmtTokens(usage: UsageTotals | JobUsage | null | undefined): str
   return parts.join(" · ") || "Token 未知";
 }
 
+const flowLabels: Record<string, string> = {
+  running: "执行中", paused: "已暂停", stopping: "停止中", cancelling: "取消中", pending: "等待依赖",
+  succeeded: "已完成", skipped: "跳过", blocked: "需介入", failed: "失败", checking: "验证中",
+  awaiting_delivery: "待人工交付", cancelled: "已取消", timed_out: "超时", interrupted: "已中断",
+  passed: "验证通过", unknown: "未验证",
+  held: "成果已暂存", revised: "已有返工版本", applied: "已交付", rolled_back: "已回滚",
+};
+export function flowLabel(status: string) {
+  return Object.hasOwn(flowLabels, status) ? flowLabels[status] : status;
+}
+
 export function statusLabel(status: string): string {
   const map: Record<string, string> = {
     queued: "排队中",

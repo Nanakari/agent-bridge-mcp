@@ -90,7 +90,7 @@ const response = JSON.stringify({verdict:bad?"changes":"pass",reviewedPaths:fs.e
   findings:bad?[{severity:"P1",path:"entry.txt",line:1,evidence:"Wrong content"}]:[]});
 const denied = !!process.env.FIXTURE_DENIED;
 emit({event:"result",result:{conversation_id,status:"SUCCESS",response:denied?"":response,num_turns:1,
-  denied_actions:denied?[{action:"read_file",display_name:"ReadFile"}]:[]}});
+  denied_actions:denied||process.env.FIXTURE_DENIED_TEXT?[{action:"read_file",display_name:"ReadFile"}]:[]}});
 `,
 );
 const script = path.join(data, "check.mjs");
@@ -799,4 +799,29 @@ test("audit: repeated CLI continuation cannot resume another paused workflow", a
     [first],
   );
   assert.equal(jobs(second).length, 0);
+});
+
+test("audit: nonempty results with denied tools cannot become a complete analysis", async () => {
+  process.env.FIXTURE_DENIED_TEXT = "1";
+  try {
+    const start = await workflow({
+      action: "auto",
+      goal: "parallel code review",
+      cwd,
+      briefs: [
+        { role: "code", task: "read code" },
+        { role: "review", task: "review evidence" },
+      ],
+      retries: 0,
+    });
+    const done = await workflow({ action: "wait", run_id: start.runId, wait_sec: 50 });
+    assert.equal(done.status, "blocked");
+    assert.equal(done.report.partial, true);
+    assert.equal(done.report.nextAction, "inspect_permissions");
+    assert.match(done.reason, /permission_denied/);
+    assert.ok(done.report.results.some((n) => n.node === "code-1"));
+    assert.ok(!done.report.results.some((n) => n.node === "review-2"));
+  } finally {
+    delete process.env.FIXTURE_DENIED_TEXT;
+  }
 });

@@ -59,6 +59,7 @@ emit({type:"thread.started",thread_id:repair ? process.argv.at(-2) : randomUUID(
 if (input.includes("isolated worktree") || repair) fs.writeFileSync("entry.txt",repair?"good":"bad");
 if(input.includes("fixture-ready")) fs.writeFileSync("entry.txt","good");
 if(input.includes("fixture-extra") && !repair) fs.writeFileSync("other.txt","extra content");
+if(input.includes("fixture-overreach") && repair) fs.writeFileSync("other.txt","not authorized");
 if(input.includes("fixture-drop") && repair) fs.unlinkSync("other.txt");
 if (input.includes("expect-upstream") && !input.includes("hello from parent")) process.exit(1);
 if(input.includes("fixture-network") || (input.includes("fixture-once") && !fs.existsSync(process.env.AGENT_BRIDGE_DATA_DIR+"/retry.done"))){
@@ -824,4 +825,25 @@ test("audit: nonempty results with denied tools cannot become a complete analysi
   } finally {
     delete process.env.FIXTURE_DENIED_TEXT;
   }
+});
+
+test("audit: rejected edits outside scope cannot silently survive another scoped revision", async () => {
+  const id = createRun(await compilePlan({ ...feature, autoRework: false }), contextHash());
+  await runScheduler(id);
+  const revise = async (run_id, note) => {
+    const r = await workflow({ action: "rework", run_id, note, scope: ["entry.txt"], confirm: true });
+    return workflow({ action: "wait", run_id: r.runId, wait_sec: 50 });
+  };
+  const bad = await revise(id, "fixture-overreach");
+  assert.match(bad.reason, /outside the approved scope/);
+  const next = await revise(bad.runId, "Keep fixing the main entry");
+  assert.equal(next.status, "blocked");
+  assert.equal(next.acceptance.corrections, 1);
+  assert.match(next.reason, /outside the approved scope/);
+  await assert.rejects(workflow({ action: "deliver", run_id: next.runId }));
+  const restored = await revise(next.runId, "fixture-drop");
+  assert.equal(restored.status, "awaiting_delivery", JSON.stringify(restored));
+  assert.equal(restored.acceptance.gate, "ready");
+  assert.deepEqual(restored.report.files, ["entry.txt"]);
+  assert.equal(git("status", "--porcelain").length, 0);
 });

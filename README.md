@@ -1,8 +1,24 @@
-# Agent Bridge MCP（本地优先插件化多智能体协作运行时 v1.15.0）
+# Agent Bridge MCP（本地优先插件化多智能体协作运行时 v1.19.0）
 
 本地零运行时外部依赖 MCP Server（Node.js 24+ ESM + 原生内置 `node:sqlite` WAL），采用**去中心化决策、单机共享事务状态 + 插件化 Adapter 架构 + 统一后台 Worker 执行层 + Antigravity 原生 MCP App 监视面板**，统一协调异构 AI 编程智能体与模型端点。
 
 > **定位说明**：本版本面向**可信本地开发环境**下的多智能体协作（分散决策、集中协调、单机 SQLite WAL 共享状态；Bridge 服务端零第三方 npm 运行时依赖）。
+
+## v1.19 成果验收与安全交付
+
+打开交付台查看文件、评审意见和项目检查结果。可以暂存、提出返工要求、对比版本或只保留指定文件并复验。通过验收后先预检，再明确确认交付。尚未提交且没有后续修改的补丁可以预检回滚。详见[配置与操作示例](docs/WORKFLOWS.md)。
+
+## v1.18 自动协作与后台提醒
+
+在项目目录用 `agent-bridge workflow decide "排查跨模块并发问题"` 查看建议，用 `workflow auto` 执行授权范围内的协作。支持只读失败重试、授权备用执行器、部分汇总、进度事件、追加约束和独立的 Windows 本机通知。详见[配置和限制](docs/WORKFLOWS.md)。
+
+## v1.17 自然语言协作
+
+直接说“并行分析这个项目的代码和测试风险，完成后汇总提醒我”。[workflow 技能](skills/workflow/SKILL.md) 将目标交给 Bridge，自动分配可用执行器并汇总。也可以运行 `node bin/agent-bridge.mjs workflow preview "全面审查代码和测试风险" --cwd D:/projects/demo` 查看分工，换成 run 启动。默认只读。Monitor、项目恢复和未读收件箱可查看结果提醒。详见[用法和限制](docs/WORKFLOWS.md)。
+
+## v1.16 可恢复工作流
+
+新增 `workflow` MCP 工具和 `node bin/agent-bridge.mjs workflow start <plan.json>`。支持只读依赖图、隔离开发、异构评审、登记检查与一次可选返工。Monitor 在分组概览中展示节点进度。升级会迁移到 SQLite v16，请先阅读[使用与升级指南](docs/WORKFLOWS.md)和[设计及验收标准](docs/PRD_v1.16.md)。
 
 ## 文档导航
 

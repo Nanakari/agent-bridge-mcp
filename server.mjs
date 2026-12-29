@@ -17,6 +17,7 @@ import { GROUP_PATTERN } from "./lib/job_budget.mjs";
 import {
   BUDGET_FIELDS,
   loadBridgeConfig,
+  resolveUiConfig,
   getAdapterConfig,
   isAdapterEnabledInConfig,
 } from "./core/config.mjs";
@@ -55,6 +56,11 @@ import {
   managePresetsFromMonitor,
   executeJobIntervention,
 } from "./lib/monitor/intervene.mjs";
+import {
+  ensureSharedWebMonitor,
+  getSharedWebMonitorStatus,
+  buildTaskMonitorLinks,
+} from "./lib/monitor/web_daemon.mjs";
 import { BUILTIN_ADAPTERS, getDefaultRegistry } from "./adapters/index.mjs";
 import {
   migrateLegacyJsonBoardToSqlite,
@@ -160,7 +166,8 @@ function detectClientUiExtension(initParams) {
 }
 
 function isUiAppEnabled() {
-  if (process.env.AGENT_BRIDGE_ENABLE_UI === "0") return false;
+  const uiCfg = resolveUiConfig();
+  if (!uiCfg.enabled) return false;
   if (process.env.AGENT_BRIDGE_ENABLE_UI === "1") return true;
   return clientAdvertisedUiExtension;
 }
@@ -238,7 +245,10 @@ const JOB_OPTIONS = {
       [key, { type: "integer", minimum: field.minimum, maximum: 31536000 }])),
   },
 };
+import { workflow, workflowTool } from "./lib/workflow/index.mjs";
+
 const CORE_TOOLS = [
+  workflowTool,
   {
     name: "bridge_status",
     description:
@@ -249,7 +259,7 @@ const CORE_TOOLS = [
       properties: {
         workspace: {
           type: "string",
-          description: "Optional project/workspace path to include cross-session recovery context (active jobs, resumable failures, pending deliveries, blocked board items).",
+          description: "Optional project/workspace path to include cross-session recovery context (unread workflow notices, active jobs, resumable failures, pending deliveries, blocked board items).",
         },
         include_recovery: {
           type: "boolean",
@@ -626,7 +636,7 @@ const CORE_TOOLS = [
   {
     name: "worktree_apply",
     description:
-      "Preview or apply changes from a Bridge-managed Git worktree back into its source repository. Defaults to `dry_run: true` (preflight conflict check only); pass `dry_run: false` to apply and mark worktree `applied`. Requires clean target repo, no active jobs, and workspace-write policy.",
+      "Preview or apply changes from a Bridge-managed Git worktree back into its source repository. Defaults to `dry_run: true` (preflight conflict check only); pass `dry_run: false` to apply and mark worktree `applied`. Requires clean target repo, no active jobs, and workspace-write policy. For v1.19 workflow candidates use workflow action=deliver instead.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1303,10 +1313,17 @@ const TASK_VIEW_TOOLS = new Set([
     BUILTIN_ADAPTERS.includes(registry.getToolEntry(tool.name).adapter)).map((tool) => tool.name),
 ]);
 
+function shouldAttachTaskViewResource() {
+  if (!isUiAppEnabled()) return false;
+  const uiCfg = resolveUiConfig();
+  return uiCfg.taskDisplay === "inline" || uiCfg.taskDisplay === "auto";
+}
+
 function getActiveTools() {
   if (!isUiAppEnabled()) return BASE_TOOLS;
+  const attachTaskView = shouldAttachTaskViewResource();
   return [...CORE_TOOLS, ...UI_TOOLS, ...RUNNER_TOOLS].map((tool) => {
-    if (!TASK_VIEW_TOOLS.has(tool.name)) return tool;
+    if (!attachTaskView || !TASK_VIEW_TOOLS.has(tool.name)) return tool;
     return { ...tool, _meta: { ...tool._meta, ui: { ...tool._meta?.ui, resourceUri: MONITOR_APP_URI } } };
   });
 }
@@ -1320,6 +1337,7 @@ const SERVER_INSTRUCTIONS = [
   "Discovery: call `model_list` (unified model catalog, DSH third-party subscriptions, `@preset` aliases & caller-aware availability) or `agent_list` / `bridge_status` to inspect adapters and health.",
   "Wait-then-Promote & Live Visibility: all adapter calls run in detached workers with 15s heartbeats and JSONL event streaming. Direct calls wait up to ~110s (`wait_sec`), support `request_key` idempotency, and seamlessly promote to background returning `jobId` without killing the worker. Use `job_events(job_id, after_seq, byte_offset)` to inspect progress.",
   "Autonomous Recovery: call `job_resume(job_id, prompt)` to safely resume timed-out or completed sessions while automatically restoring adapter, managed worktree, sandbox, model, lineage, and linked board items.",
+  "For feature workflows use workflow action=acceptance, rework only on request, then compare. Use deliver or rollback in two phases, preview first and confirm with review_id only after explicit approval. Never self-approve.",
   "Worktree Delivery Closed-Loop: after delegating parallel edits with `sandbox='workspace-write'` and `worktree=true`, use `worktree_list`, `worktree_inspect` and `worktree_apply(dry_run=true/false)` for sequential commits. For parallel patches use `worktree_integrate`, verify the combined worktree, then apply it before `worktree_cleanup`.",
   "Board Linkage: pass `board_item_id`, `on_success`, `on_failure` to `job_submit`/`job_resume`, and use `board_update(claim=true)` for atomic multi-agent task claiming.",
 ].join(" ");
@@ -1501,6 +1519,8 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
   }
 
   switch (name) {
+    case "workflow":
+      return await workflow(args, { signal, onProgress });
     case "bridge_status": {
       const cfg = loadBridgeConfig();
       const corruptConfig = Boolean(cfg._meta?.corruptConfig);
@@ -1517,6 +1537,10 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
         caller: getCallerInfo(),
         policy: getSandboxPolicyInfo(),
         uiAppEnabled: isUiAppEnabled(),
+        ui: resolveUiConfig(cfg),
+        webMonitor: resolveUiConfig(cfg).enabled
+          ? await getSharedWebMonitorStatus({ timeoutMs: 400 }).catch(() => ({ running: false }))
+          : { running: false, disabled: true },
         nodeVersion: process.version,
         syncWaitSec: getDefaultSyncWaitSec(),
         syncMaxTimeoutSec: parsePositiveIntEnv("AGENT_BRIDGE_SYNC_MAX_TIMEOUT_SEC", 150, {
@@ -1971,9 +1995,13 @@ async function handleRequest(msg) {
             ...(isUiAppEnabled() ? { resources: { subscribe: false, listChanged: false } } : {}),
           },
           serverInfo: SERVER_INFO,
-          instructions: isUiAppEnabled()
-            ? SERVER_INSTRUCTIONS + " For parallel jobs with a shared group_id, call bridge_monitor(group_id=...) once after dispatch to show the live task list, then wait for results. Use bridge_monitor(job_id=...) for a single task."
-            : SERVER_INSTRUCTIONS,
+          instructions: (() => {
+            const uiCfg = resolveUiConfig();
+            if (!uiCfg.enabled) return SERVER_INSTRUCTIONS;
+            return isUiAppEnabled()
+              ? SERVER_INSTRUCTIONS + " Task tools return clean local monitorUrl deep links (#job=... / #group=...); present one concise link per delegated agent in the main conversation and keep jobId/job_result as fallback for remote workspaces. Call bridge_monitor(group_id=... or job_id=...) on demand when you need the interactive MCP App panel or intervention/delivery workbench."
+              : SERVER_INSTRUCTIONS + " Task tools return clean local monitorUrl deep links (#job=... / #group=...); present one concise link per delegated agent in the main conversation (first-time local browser auth: `agent-bridge ui --auth`) and keep jobId/job_result as fallback for remote workspaces.";
+          })(),
         });
         return;
       }
@@ -2068,7 +2096,8 @@ async function handleRequest(msg) {
             (toolArgs?.mode === "dispatch_preview" && Boolean(toolArgs?.write)) ||
             (toolArgs?.mode === "resources" && Boolean(toolArgs?.force_disk_refresh)));
         const isControlCall =
-          CONTROL_TOOLS.has(toolName) &&
+          (CONTROL_TOOLS.has(toolName) || (toolName === "workflow" &&
+            ["pause", "cancel", "list", "inbox", "ack", "progress", "update"].includes(toolArgs?.action))) &&
           !(toolName === "model_list" && Boolean(toolArgs?.refresh)) &&
           !isHeavyMonitorOp;
         const general = !isControlCall;
@@ -2139,6 +2168,32 @@ async function handleRequest(msg) {
               normalizedData = { ...data, nextAction: structuredErrPayload.nextAction };
             }
           }
+          if (
+            TASK_VIEW_TOOLS.has(toolName) &&
+            normalizedData &&
+            typeof normalizedData === "object" &&
+            typeof normalizedData.jobId === "string"
+          ) {
+            try {
+              const uiCfg = resolveUiConfig();
+              if (uiCfg.enabled) {
+                const monStatus = uiCfg.webMonitor.autoStart
+                  ? await ensureSharedWebMonitor({ port: uiCfg.webMonitor.port, startupTimeoutMs: 2500 })
+                  : await getSharedWebMonitorStatus({ timeoutMs: 400 });
+                if (monStatus?.running && monStatus.baseUrl) {
+                  const links = buildTaskMonitorLinks(monStatus.baseUrl, {
+                    jobId: normalizedData.jobId,
+                    groupId: normalizedData.groupId ?? null,
+                  });
+                  normalizedData = {
+                    ...normalizedData,
+                    ...links,
+                    monitorAuthCommand: "agent-bridge ui --auth",
+                  };
+                }
+              }
+            } catch {}
+          }
           sendResult(id, {
             content: [
               {
@@ -2150,7 +2205,7 @@ async function handleRequest(msg) {
               },
             ],
             ...(structuredErrPayload ? { structuredContent: structuredErrPayload } :
-              isUiAppEnabled() && TASK_VIEW_TOOLS.has(toolName) && typeof data?.jobId === "string"
+              shouldAttachTaskViewResource() && TASK_VIEW_TOOLS.has(toolName) && typeof data?.jobId === "string"
                 ? { structuredContent: { jobId: data.jobId, groupId: data.groupId ?? null } }
                 : {}),
             ...(isError ? { isError: true } : {}),

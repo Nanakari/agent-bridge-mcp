@@ -26,7 +26,11 @@ import {
   sanitizeErrorCode,
   sanitizeSensitiveText,
 } from "../src/transport/McpAppTransport.ts";
-import { HttpSidecarTransport } from "../src/transport/HttpSidecarTransport.ts";
+import {
+  HttpSidecarTransport,
+  parseMonitorRoute,
+  formatMonitorRouteHash,
+} from "../src/transport/HttpSidecarTransport.ts";
 import { commandLabel, conversationEvents, replyParts } from "../src/views/conversationText.ts";
 import * as esbuild from "esbuild";
 
@@ -1821,6 +1825,7 @@ test("v1.15 Step 2 (V15-06..V15-09): executionProfile merge, unified actionQueue
       },
     }),
   ]);
+  snap.workflowNotices = [{runId:"wf-1", status:"succeeded", headline:"调研完成", jobs:2, completedMs:1}];
   snap.actionQueue = [
     {
       id: "att:job:j-v15-1",
@@ -1836,11 +1841,13 @@ test("v1.15 Step 2 (V15-06..V15-09): executionProfile merge, unified actionQueue
     },
   ];
   store.dispatch({ type: "APPLY_OVERVIEW", scopeEpoch: store.getState().scopeEpoch, snapshot: snap });
+  assert.equal(store.getState().workflowNotices[0].runId, "wf-1");
   assert.equal(store.getState().actionQueue.length, 1);
   assert.equal(store.getState().jobsById.get("j-v15-1")?.executionProfile?.reasoning.value, "high");
 
   // Switching scope MUST clear actionQueue immediately so stale project actions never flash!
   store.dispatch({ type: "SET_SCOPE", scope: { kind: "recent", groupId: null, projectKey: "d:\\other" } });
+  assert.deepEqual(store.getState().workflowNotices, []);
   assert.equal(store.getState().actionQueue.length, 0);
 
   // Verify McpAppTransport maps new v1.15 operations to exact app-only tools
@@ -2132,4 +2139,72 @@ test("G36: Committed ui/dist/monitor.html matches fresh in-memory esbuild output
     0,
     "G36: Committed ui/dist/monitor.html MUST be byte-for-byte identical to fresh esbuild output!"
   );
+});
+
+test("Mode B Web Monitor: HttpSidecarTransport parses #job/#group deep links, syncs route & emits focus events", async () => {
+  const jobId = "job-20261228-a1b2c3d4e5f6";
+  assert.deepEqual(parseMonitorRoute({ hash: `#job=${jobId}` }), { jobId });
+  assert.deepEqual(parseMonitorRoute({ hash: `#group=grp-demo&job=${jobId}` }), {
+    jobId,
+    groupId: "grp-demo",
+  });
+  assert.deepEqual(parseMonitorRoute({ search: `?group_id=grp-q&job_id=${jobId}` }), {
+    jobId,
+    groupId: "grp-q",
+  });
+  assert.deepEqual(parseMonitorRoute({ hash: "#job=bad-id&group=bad group!" }), {});
+
+  assert.equal(formatMonitorRouteHash({ jobId, groupId: "grp-demo" }), `#group=grp-demo&job=${jobId}`);
+  assert.equal(formatMonitorRouteHash({ jobId }), `#job=${jobId}`);
+  assert.equal(formatMonitorRouteHash({ groupId: "grp-demo" }), "#group=grp-demo");
+  assert.equal(formatMonitorRouteHash({}), "");
+
+  const synced = [];
+  const events = [];
+  const tr = new HttpSidecarTransport({
+    endpoint: "/api/rpc",
+    fetchImpl: async () => new Response(JSON.stringify({ ok: true, data: {} }), { status: 200 }),
+    locationProvider: () => ({ hash: `#group=grp-demo&job=${jobId}`, search: "", pathname: "/" }),
+    onRouteSync: (hash) => synced.push(hash),
+  });
+  tr.subscribe((ev) => events.push(ev));
+  await tr.connect();
+  assert.deepEqual(events[0], {
+    type: "connected",
+    capabilities: {
+      canOpenFile: false,
+      openFileSupport: "unsupported",
+      canAttachContext: false,
+      canSendMessage: false,
+      observeOnly: true,
+      pinnedProject: false,
+    },
+  });
+  assert.deepEqual(events[1], {
+    type: "focus_job",
+    jobId,
+    groupId: "grp-demo",
+    fromInput: true,
+  });
+
+  tr.syncRoute({ jobId, groupId: "grp-demo" });
+  tr.syncRoute({ jobId: null, groupId: "grp-demo" });
+  tr.syncRoute({ jobId: null, groupId: null });
+  assert.deepEqual(synced, [`#group=grp-demo&job=${jobId}`, "#group=grp-demo", ""]);
+  tr.dispose();
+
+  const groupEvents = [];
+  const trGroup = new HttpSidecarTransport({
+    endpoint: "/api/rpc",
+    fetchImpl: async () => new Response(JSON.stringify({ ok: true, data: {} }), { status: 200 }),
+    locationProvider: () => ({ hash: "#group=grp-only", search: "", pathname: "/" }),
+  });
+  trGroup.subscribe((ev) => groupEvents.push(ev));
+  await trGroup.connect();
+  assert.deepEqual(groupEvents[1], {
+    type: "focus_group",
+    groupId: "grp-only",
+    fromInput: true,
+  });
+  trGroup.dispose();
 });

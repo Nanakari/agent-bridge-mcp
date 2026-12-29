@@ -6,6 +6,10 @@ import { BridgeError } from "../lib/errors.mjs";
 
 const VALID_SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
 const VALID_LOG_MODES = new Set(["metadata-only", "redacted-preview", "full-debug"]);
+export const VALID_TASK_DISPLAYS = new Set(["link", "auto", "inline"]);
+export const DEFAULT_WEB_MONITOR_PORT = 47832;
+const UI_ALLOWED_KEYS = new Set(["enabled", "taskDisplay", "webMonitor"]);
+const WEB_MONITOR_ALLOWED_KEYS = new Set(["autoStart", "port"]);
 const PRESET_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/i;
 const PRESET_ALLOWED_KEYS = new Set([
   "target",
@@ -79,6 +83,14 @@ const DEFAULT_CONFIG = Object.freeze({
   presets: {},
   favorites: [],
   pluginAdapters: [],
+  ui: {
+    enabled: true,
+    taskDisplay: "link",
+    webMonitor: {
+      autoStart: true,
+      port: DEFAULT_WEB_MONITOR_PORT,
+    },
+  },
 });
 
 const POLICY_ALLOWED_KEYS = new Set([
@@ -301,6 +313,47 @@ function validateFileConfig(parsed) {
       }
     }
   }
+  if (parsed.ui !== undefined) {
+    if (!isPlainObject(parsed.ui)) {
+      errors.push("`ui` must be an object.");
+    } else {
+      for (const k of Object.keys(parsed.ui)) {
+        if (!UI_ALLOWED_KEYS.has(k)) {
+          errors.push("`ui` contains an unknown field.");
+          break;
+        }
+      }
+      if (parsed.ui.enabled !== undefined && typeof parsed.ui.enabled !== "boolean") {
+        errors.push("`ui.enabled` must be a boolean.");
+      }
+      if (parsed.ui.taskDisplay !== undefined && !VALID_TASK_DISPLAYS.has(parsed.ui.taskDisplay)) {
+        errors.push("Invalid ui.taskDisplay (expected 'link', 'auto', or 'inline').");
+      }
+      if (parsed.ui.webMonitor !== undefined) {
+        if (!isPlainObject(parsed.ui.webMonitor)) {
+          errors.push("`ui.webMonitor` must be an object.");
+        } else {
+          for (const k of Object.keys(parsed.ui.webMonitor)) {
+            if (!WEB_MONITOR_ALLOWED_KEYS.has(k)) {
+              errors.push("`ui.webMonitor` contains an unknown field.");
+              break;
+            }
+          }
+          if (parsed.ui.webMonitor.autoStart !== undefined && typeof parsed.ui.webMonitor.autoStart !== "boolean") {
+            errors.push("`ui.webMonitor.autoStart` must be a boolean.");
+          }
+          if (
+            parsed.ui.webMonitor.port !== undefined &&
+            (!Number.isInteger(parsed.ui.webMonitor.port) ||
+              parsed.ui.webMonitor.port < 0 ||
+              parsed.ui.webMonitor.port > 65535)
+          ) {
+            errors.push("`ui.webMonitor.port` must be an integer between 0 and 65535.");
+          }
+        }
+      }
+    }
+  }
   return errors;
 }
 
@@ -385,6 +438,7 @@ export function loadBridgeConfig(customPath = null) {
         presets: baseMerged.presets,
         favorites: baseMerged.favorites,
         pluginAdapters: filePluginAdapters,
+        ui: baseMerged.ui,
         corruptConfig,
       })
     )
@@ -408,6 +462,56 @@ export function loadBridgeConfig(customPath = null) {
         typeof fileConfig?.policy?.allowDangerous === "boolean"
           ? fileConfig.policy.allowDangerous
           : null,
+    },
+  };
+}
+
+export function resolveUiConfig(cfg = null) {
+  const loaded = cfg || loadBridgeConfig();
+  const corrupt = Boolean(loaded?._meta?.corruptConfig);
+  const baseUi = loaded?.ui || DEFAULT_CONFIG.ui;
+  const baseWeb = baseUi?.webMonitor || DEFAULT_CONFIG.ui.webMonitor;
+
+  let enabled = corrupt ? false : baseUi?.enabled !== false;
+  const envUi = String(process.env.AGENT_BRIDGE_ENABLE_UI ?? "").trim().toLowerCase();
+  if (envUi === "0" || envUi === "false" || envUi === "no") {
+    enabled = false;
+  } else if (envUi === "1" || envUi === "true" || envUi === "yes") {
+    enabled = !corrupt;
+  }
+
+  let taskDisplay = VALID_TASK_DISPLAYS.has(baseUi?.taskDisplay) ? baseUi.taskDisplay : "link";
+  const envDisplay = String(process.env.AGENT_BRIDGE_TASK_DISPLAY || "").trim().toLowerCase();
+  if (VALID_TASK_DISPLAYS.has(envDisplay)) {
+    taskDisplay = envDisplay;
+  }
+
+  let autoStart = !enabled || corrupt ? false : baseWeb?.autoStart !== false;
+  const envAuto = String(process.env.AGENT_BRIDGE_WEB_MONITOR_AUTOSTART ?? "").trim().toLowerCase();
+  if (envAuto === "0" || envAuto === "false" || envAuto === "no") {
+    autoStart = false;
+  } else if (envAuto === "1" || envAuto === "true" || envAuto === "yes") {
+    autoStart = enabled && !corrupt;
+  }
+
+  let port =
+    Number.isInteger(baseWeb?.port) && baseWeb.port >= 0 && baseWeb.port <= 65535
+      ? baseWeb.port
+      : DEFAULT_WEB_MONITOR_PORT;
+  const envPortRaw = String(process.env.AGENT_BRIDGE_WEB_MONITOR_PORT ?? "").trim();
+  if (envPortRaw !== "") {
+    const parsedPort = Number(envPortRaw);
+    if (Number.isInteger(parsedPort) && parsedPort >= 0 && parsedPort <= 65535) {
+      port = parsedPort;
+    }
+  }
+
+  return {
+    enabled,
+    taskDisplay,
+    webMonitor: {
+      autoStart,
+      port,
     },
   };
 }

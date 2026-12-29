@@ -222,6 +222,31 @@ export function ConversationView({
           )}
           {Array.from(groups, ([key, jobs]) => {
             const rows = jobs.map(item => <TaskRow key={item.jobId} job={item} onOpenJob={onOpenJob} />);
+            const workflow = jobs[0].groupId && state.groupsById.get(jobs[0].groupId)?.workflow;
+            if (workflow) {
+              const done = workflow.nodes.filter(n => !["running", "checking", "pending"].includes(n.status)).length;
+              const live = workflow.nodes.filter(n => ["running","checking"].includes(n.status));
+              const retry = workflow.nodes.filter(n => n.status === "pending" && n.retryAt);
+              const labels: Record<string,string> = {
+                running: "执行中", paused: "已暂停", blocked: "需处理", awaiting_delivery: "待交付",
+                stopping: "停止中", cancelling: "取消中", cancelled: "已取消", succeeded: "已完成",
+              };
+              const summary = workflow.nodes.find(n => n.id === "summary" && n.status === "succeeded");
+              return (
+                <div key={key} class="workflow-live" data-state={workflow.status}>
+                  <div class="workflow-strip" role="status">
+                    <strong>{workflow.kind === "feature" ? "开发与评审" : "协作分析"} · {labels[workflow.status] || workflow.status}</strong>
+                    <span>{done}/{workflow.nodes.length} 步已结束</span>
+                    <progress max={workflow.nodes.length} value={done} aria-label="工作流进度" />
+                    {live.map(n => <span key={n.id}>{n.id} · {n.target || "项目检查"}</span>)}
+                    {retry.map(n => <span key={n.id}>等待重试 · {n.id} → {n.target}</span>)}
+                    {summary?.jobId && <button type="button" class="btn sm" onClick={() => onOpenJob(summary.jobId!)}>
+                      {workflow.status === "blocked" ? "查看部分汇总" : "查看汇总"}</button>}
+                  </div>
+                  <details open><summary>{jobs[0].groupId} · {jobs.length} 项</summary>{rows}</details>
+                </div>
+              );
+            }
             if (groupId || jobs.length === 1) return rows;
             const active = jobs.filter(item => ACTIVE_STATUSES.has(item.status)).length;
             return (

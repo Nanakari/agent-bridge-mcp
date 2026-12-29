@@ -218,6 +218,10 @@ async function main() {
     const listRes = await client.request("tools/list", {});
     const toolNames = new Set(listRes.tools.map((t) => t.name));
     const expectedCoreTools = [
+      "workflow",
+      "model_list",
+      "job_wait",
+      "worktree_integrate",
       "bridge_status",
       "agent_list",
       "job_submit",

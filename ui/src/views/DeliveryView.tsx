@@ -1,3 +1,4 @@
+import { AcceptancePanel } from "./AcceptancePanel.tsx";
 import { useEffect, useRef, useState } from "preact/hooks";
 import type {
   DeliveryStatusFilter,
@@ -184,7 +185,7 @@ export function DeliveryView({
     try {
       const res = await transport.request("worktreeApply", {
         worktree_path: item.path,
-        strategy,
+        strategy: item.acceptance ? "patch" : strategy,
         dry_run: true,
       });
       if (!isContextValid(reqEpoch) || policyApprovalRef.current !== reqPolicy) return;
@@ -401,11 +402,11 @@ export function DeliveryView({
       {/* Policy & Filter Header */}
       <section class="panel-card">
         <div class="section-head">
-          <h2>Worktree 交付台</h2>
+          <h2>成果验收与交付</h2>
           <span class={`mini-tag ${policy.applyApproval === "require_human" ? "warn" : ""}`}>
             {policy.applyApproval === "require_human"
               ? "策略：需本机 CLI 人工审批"
-              : "策略：免令牌（尚未经 Bridge 自动验证）"}
+              : "策略：确认后交付"}
           </span>
         </div>
 
@@ -496,7 +497,7 @@ export function DeliveryView({
           const pf = preflightByPath[item.path];
           const appliedRes = lastApplyResult[item.path];
           const isActive = activePath === item.path;
-          const canSelectForIntegrate = !observeOnly && (item.status === "preserved" || item.status === "reviewing");
+          const canSelectForIntegrate = !item.acceptance && !observeOnly && (item.status === "preserved" || item.status === "reviewing");
           const targetJobId = item.currentJobId || item.ownerJobId;
           const boardTarget = item.returnableBoard !== undefined ? item.returnableBoard : item.linkedBoard;
           const returnDraft = returnDraftsByPath[item.path] || { comment: "", key: "" };
@@ -523,9 +524,9 @@ export function DeliveryView({
                     <strong class="mono truncate">{item.branch}</strong>
                     <span class="mini-tag">{item.kind === "integration" ? "集成区" : "任务区"}</span>
                     <span class={`status-pill dst-${item.status}`}>{deliveryLabel(item.status)}</span>
-                    <span class="mini-tag warn" title="Agent 执行成功不代表 Bridge 已自动运行测试">
+                    {!item.acceptance && <span class="mini-tag warn" title="Agent 执行成功不代表 Bridge 已自动运行测试">
                       未经 Bridge 自动验证
-                    </span>
+                    </span>}
                   </div>
                   <div class="member-inst-meta">
                     {item.groupId ? <span class="mono">组：{item.groupId}</span> : <span>未分组</span>}
@@ -545,13 +546,16 @@ export function DeliveryView({
                 </div>
               </div>
 
+              {item.acceptance && <AcceptancePanel key={scopeEpoch + item.acceptance.runId + item.acceptance.state}
+                info={item.acceptance} transport={transport} observeOnly={observeOnly}
+                busy={opBusy} refresh={onRefreshDelivery} toast={onShowToast} />}
               <div class="board-actions-bar">
                 <button type="button" class="btn sm" disabled={opBusy} onClick={() => void handleInspect(item)}>
                   {observeOnly ? "只读审阅改动" : "审阅改动"}
                 </button>
-                {!observeOnly && item.status !== "applied" && item.status !== "cleaned" ? (
+                {!observeOnly && (!item.acceptance || item.acceptance.gate==="ready") && item.status !== "applied" && item.status !== "cleaned" ? (
                   <>
-                    <select
+                    {!item.acceptance && <select
                       class="scope-select sm speed-select"
                       value={strategy}
                       onChange={(e) => handleChangeStrategy((e.currentTarget as HTMLSelectElement).value as DeliveryStrategy)}
@@ -559,7 +563,7 @@ export function DeliveryView({
                       <option value="auto">auto</option>
                       <option value="merge">merge</option>
                       <option value="patch">patch</option>
-                    </select>
+                    </select>}
                     <button
                       type="button"
                       class="btn sm btn-primary"
@@ -575,7 +579,7 @@ export function DeliveryView({
                     <button type="button" class="btn sm" onClick={() => onOpenJob(targetJobId, "diff")}>
                       查看任务{item.currentAttempt && item.currentAttempt > 1 ? ` #${item.currentAttempt}` : ""}
                     </button>
-                    {!observeOnly && item.status !== "applied" && item.status !== "cleaned" ? (
+                    {!item.acceptance && !observeOnly && item.status !== "applied" && item.status !== "cleaned" ? (
                       <button
                         type="button"
                         class="btn sm"
@@ -671,14 +675,15 @@ export function DeliveryView({
               ) : null}
 
               {/* Preflight & Formal Apply / CLI Human Approval Panel */}
-              {pf && isActive ? (
+              {pf && isActive && (!item.acceptance || item.acceptance.gate==="ready") ? (
                 <div class="inline-form">
                   <div class="section-head">
                     <strong>预检结果（{pf.requestedStrategy || strategy}）</strong>
                     <span class="mono muted">快照 {pf.reviewId?.slice(0, 14)}</span>
                   </div>
                   <div class="banner warn">
-                    <strong>未经 Bridge 自动验证：</strong>Agent 执行完成不代表已运行测试或通过校验；正式应用前请确认您已完成必要人工验证。
+                    {item.acceptance ? "评审与登记检查已通过。确认后将应用补丁到当前工作区，保留 Git 提交历史。" :
+                      <><strong>未经 Bridge 自动验证：</strong>Agent 执行完成不代表已运行测试或通过校验；正式应用前请确认您已完成必要人工验证。</>}
                   </div>
 
                   {!snapshotBound ? (

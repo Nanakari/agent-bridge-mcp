@@ -38,6 +38,7 @@ const OP_TO_TOOL: Record<keyof MonitorOperations, string> = {
   boardPost: "app_board_post",
   boardUpdate: "app_board_update",
   graphTimeline: "app_graph_timeline",
+  workflowDecision: "workflow",
   worktreeList: "app_worktree_list",
   worktreeInspect: "app_worktree_inspect",
   worktreeApply: "app_worktree_apply",
@@ -101,7 +102,7 @@ export class McpAppTransport implements Transport, HostBridge {
   private disposed = false;
   private displayModes: string[] = [];
 
-  constructor(version = "1.15.0", appInstance?: App) {
+  constructor(version = "1.19.0", appInstance?: App) {
     this.app = appInstance || new App({ name: "Agent Bridge Monitor", version }, {});
   }
 

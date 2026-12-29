@@ -18,6 +18,7 @@ import { getJobsSummary, gcOldJobArtifacts } from "../lib/jobs.mjs";
 import { getSandboxPolicyInfo, getWorktreesSummary } from "../core/execution.mjs";
 import {
   loadBridgeConfig,
+  resolveUiConfig,
   getAdapterConfig,
   isAdapterEnabledInConfig,
   saveBridgeConfig,
@@ -32,6 +33,15 @@ import { resolveDispatchPlan, translateIntensityForTarget } from "../core/dispat
 import { captureJobsWatchSnapshot, formatJobsWatchFrame, resolveWatchProjectKey } from "../lib/monitor/cli_watch.mjs";
 import { GROUP_PATTERN } from "../lib/job_budget.mjs";
 import { startWebMonitorSidecar } from "../lib/monitor/web_sidecar.mjs";
+import {
+  getWebMonitorPaths,
+  computeDataDirHash,
+  writeSharedWebMonitorState,
+  removeSharedWebMonitorState,
+  getSharedWebMonitorStatus,
+  issueSharedWebMonitorAuthUrl,
+  stopSharedWebMonitor,
+} from "../lib/monitor/web_daemon.mjs";
 import { validateAdapterContract } from "../core/registry.mjs";
 import { createDefaultRegistry } from "../adapters/index.mjs";
 
@@ -118,15 +128,28 @@ export function parseFlags(argv) {
     "--group": "group",
     "--title": "title",
     "--project": "project",
+    "--mode": "mode",
+    "--profile": "profile",
+    "--request-key": "requestKey",
+    "--scope": "scope",
+    "--files": "files",
+    "--review-id": "reviewId",
+    "--fallback": "fallback",
+    "--notify":"notify",
+    "--note":"note",
   };
   const intFlags = {
     "--timeout": "timeout",
+    "--wait-sec": "waitSec",
+    "--retries":"retries",
+    "--after":"after",
     "--interval": "interval",
     "--limit": "limit",
     "--max-ticks": "maxTicks",
     "--port": "port",
     "--keep": "keep",
     "--min-age-hours": "minAgeHours",
+    "--idle-ms": "idleMs",
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -141,10 +164,17 @@ export function parseFlags(argv) {
     else if (a === "--favorite") flags.favorite = true;
     else if (a === "--off") flags.off = true;
     else if (a === "--write") flags.write = true;
+    else if (a === "--confirm") flags.confirm = true;
+    else if (a === "--local") flags.local = true;
+    else if (a === "--auto-rework") flags.autoRework = true;
     else if (a === "--async") flags.async = true;
     else if (a === "--allow-default-intensity") flags.allowDefaultIntensity = true;
     else if (a === "--watch") flags.watch = true;
     else if (a === "--no-open") flags.noOpen = true;
+    else if (a === "--auth") flags.auth = true;
+    else if (a === "--daemon") flags.daemon = true;
+    else if (a === "--status") flags.status = true;
+    else if (a === "--stop") flags.stop = true;
     else if (["--job", "--worktree", "--ttl-sec", "--strategy"].includes(a)) {
       if (!argv[i + 1] || argv[i + 1].startsWith("-") || flags[a] !== undefined) {
         throw new Error(`Missing or duplicate value for ${a}.`);
@@ -199,11 +229,23 @@ Usage:
   agent-bridge ask <@preset[:intensity]|runner[:intensity]|model> <prompt...> [--write] [--intensity <auto|fast|normal|deep|max>] [--target <tool>] [--model <id>] [--provider <p>] [--cwd <dir>] [--timeout <sec>] [--group <id>] [--title <text>] [--allow-default-intensity] [--dry-run] [--async] [--config <path>] [--json]
       Unified one-liner to preview (--dry-run) or invoke any configured agent/model with honest reasoning control.
 
+  agent-bridge workflow discover [--cwd <path>] | acceptance|compare|hold|release <run_id>
+  agent-bridge workflow rework <run_id> --note "<request>" [--scope <paths> | --files <subset>] --confirm [--request-key <key>]
+  agent-bridge workflow deliver|rollback <run_id> [--confirm --review-id <id>]
+  agent-bridge workflow decide|auto "<goal>" [--cwd <path>] [--local] [--async] [--retries 0..2] [--fallback <tool,...>] [--notify all|attention|off]
+  agent-bridge workflow progress <run_id> [--after <seq>] | update <run_id> --note "<text>"
+  agent-bridge workflow preview|run "<goal>" [--cwd <path>] [--mode quick|auto|deep] [--write --profile <name> --auto-rework] [--request-key <key>] [--async] [--timeout <sec>]
+  agent-bridge workflow start <plan.json> | list | status|pause|resume|cancel|recover|ack <run_id>
+  agent-bridge workflow wait <run_id> [--wait-sec <0..110>] | inbox [--cwd <path>]
+  agent-bridge scheduler recover | watch
   agent-bridge jobs [--watch] [--interval <ms>] [--group <id>] [--project <path>] [--limit <N>] [--config <path>] [--json]
       Zero-port terminal live job & activity dashboard (great for Codex CLI / DSH / terminal workflows).
 
   agent-bridge ui [--port <N>] [--project <path>] [--no-open] [--config <path>] [--json]
-      Start standalone local Web Monitor (Observe-Only Edition, loopback 127.0.0.1 + one-time token auth).
+  agent-bridge ui --auth [--job <jobId>] [--group <groupId>] [--port <N>] [--no-open] [--config <path>] [--json]
+  agent-bridge ui --status | --stop [--json]
+      Start standalone local Web Monitor (Observe-Only Edition, loopback 127.0.0.1 + one-time token auth),
+      or authorize / inspect / stop the shared single-instance background Web Monitor daemon.
 
   agent-bridge init [--dry-run] [--write-clients] [--approve-exec] [--no-network] [--reprobe] [--config <path>] [--json]
       Auto-discover installed CLIs (Codex, Antigravity, DSH, Claude Code, Ollama),
@@ -1526,7 +1568,16 @@ async function cmdJobs(flags) {
 function tryOpenBrowser(url) {
   try {
     if (process.platform === "win32") {
-      spawnSync("cmd", ["/c", "start", "", url], { stdio: "ignore", windowsHide: true, timeout: 3000 });
+      spawnSync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", "Start-Process -FilePath $env:AB_OPEN_URL"],
+        {
+          env: { ...process.env, AB_OPEN_URL: String(url) },
+          stdio: "ignore",
+          windowsHide: true,
+          timeout: 4000,
+        }
+      );
     } else if (process.platform === "darwin") {
       spawnSync("open", [url], { stdio: "ignore", timeout: 3000 });
     } else {
@@ -1536,10 +1587,155 @@ function tryOpenBrowser(url) {
 }
 
 async function cmdUi(flags) {
-  assertAllowedCommandFlags("ui", flags, ["port", "project", "noOpen", "config", "json"], {
-    minPositional: 1,
-    maxPositional: 1,
-  });
+  assertAllowedCommandFlags(
+    "ui",
+    flags,
+    ["port", "project", "noOpen", "config", "json", "auth", "daemon", "status", "stop", "--job", "group", "idleMs"],
+    {
+      minPositional: 1,
+      maxPositional: 1,
+    }
+  );
+
+  const modeCount = [flags.auth, flags.daemon, flags.status, flags.stop].filter(Boolean).length;
+  if (modeCount > 1) {
+    throw new Error("Flags --auth, --daemon, --status, and --stop are mutually exclusive.");
+  }
+  if (flags.project && modeCount > 0) {
+    throw new Error("--project can only be used in standalone foreground mode (without --auth/--daemon/--status/--stop).");
+  }
+
+  if (flags.status) {
+    const status = await getSharedWebMonitorStatus();
+    closeAllDbs();
+    if (flags.json) {
+      console.log(JSON.stringify({ ok: true, ...status }));
+    } else if (status.running) {
+      console.log(`Shared Web Monitor is running at ${status.baseUrl} (pid=${status.pid}, instance=${status.instanceId}).`);
+    } else {
+      console.log("Shared Web Monitor is not running.");
+    }
+    return;
+  }
+
+  if (flags.stop) {
+    const res = await stopSharedWebMonitor();
+    closeAllDbs();
+    if (flags.json) {
+      console.log(JSON.stringify({ ok: true, ...res }));
+    } else if (res.wasRunning) {
+      console.log(`Stopped shared Web Monitor (pid=${res.pid}, port=${res.port}).`);
+    } else {
+      console.log("Shared Web Monitor was not running.");
+    }
+    return;
+  }
+
+  if (flags.auth) {
+    const res = await issueSharedWebMonitorAuthUrl({
+      jobId: flags["--job"] || null,
+      groupId: flags.group || null,
+      port: flags.port ?? null,
+      configPath: flags.config || null,
+    });
+    closeAllDbs();
+    if (flags.json) {
+      console.log(
+        JSON.stringify({
+          ok: true,
+          mode: "shared",
+          observeOnly: true,
+          pid: res.pid,
+          port: res.port,
+          instanceId: res.instanceId,
+          baseUrl: res.baseUrl,
+          targetUrl: res.targetUrl,
+          token: res.token,
+          authUrl: res.authUrl,
+          expiresAt: res.expiresAt,
+          spawned: Boolean(res.spawned),
+        })
+      );
+    } else {
+      console.log(`Agent Bridge Shared Web Monitor v${PKG_VERSION} (Observe-Only Edition)`);
+      console.log(`  Loopback: ${res.baseUrl} (pid=${res.pid})`);
+      console.log(`  One-time browser auth URL (valid 5 min, do not share):`);
+      console.log(`    ${res.authUrl}`);
+      console.log(`  One-time auth token (for IDE built-in browser / custom profile):`);
+      console.log(`    ${res.token}`);
+      if (!flags.noOpen) {
+        tryOpenBrowser(res.authUrl);
+      }
+    }
+    return;
+  }
+
+  if (flags.daemon) {
+    const cfg = loadBridgeConfig(flags.config || null);
+    const uiCfg = resolveUiConfig(cfg);
+    const preferredPort = flags.port !== undefined ? flags.port : uiCfg.webMonitor.port;
+    const envIdle = Number(process.env.AGENT_BRIDGE_WEB_MONITOR_IDLE_MS);
+    const idleMs =
+      flags.idleMs !== undefined
+        ? flags.idleMs
+        : Number.isFinite(envIdle) && envIdle >= 0
+          ? envIdle
+          : 30 * 60_000;
+    const registry = await createDefaultRegistry({ configPath: flags.config || null });
+    const { authTokensPath } = getWebMonitorPaths();
+    let idleTimer = null;
+    let shutdownFn = null;
+    const resetIdleTimer = () => {
+      if (idleMs <= 0) return;
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (shutdownFn) void shutdownFn();
+      }, idleMs);
+      idleTimer.unref?.();
+    };
+
+    const sidecar = await startWebMonitorSidecar({
+      port: preferredPort,
+      fallbackToEphemeral: true,
+      project: null,
+      registry,
+      serverInfo: { name: "agent-bridge", version: PKG_VERSION },
+      authTokensFilePath: authTokensPath,
+      mode: "shared",
+      dataDirHash: computeDataDirHash(),
+      onActivity: resetIdleTimer,
+    });
+
+    writeSharedWebMonitorState({
+      pid: process.pid,
+      port: sidecar.port,
+      instanceId: sidecar.instanceId,
+      startedAt: new Date().toISOString(),
+      mode: "shared",
+      observeOnly: true,
+    });
+    resetIdleTimer();
+
+    await new Promise((resolve) => {
+      let closing = false;
+      const shutdown = async () => {
+        if (closing) return;
+        closing = true;
+        if (idleTimer) clearTimeout(idleTimer);
+        process.off("SIGINT", shutdown);
+        process.off("SIGTERM", shutdown);
+        removeSharedWebMonitorState(sidecar.instanceId);
+        await sidecar.close();
+        closeAllDbs();
+        resolve();
+      };
+      shutdownFn = shutdown;
+      process.on("SIGINT", shutdown);
+      process.on("SIGTERM", shutdown);
+    });
+    return;
+  }
+
   const registry = await createDefaultRegistry({ configPath: flags.config || null });
   const sidecar = await startWebMonitorSidecar({
     port: flags.port ?? 0,
@@ -1635,6 +1831,12 @@ async function main() {
   }
 
   switch (cmd) {
+    case "workflow":
+    case "scheduler": {
+      const { workflowCli } = await import("../lib/workflow/index.mjs");
+      console.log(JSON.stringify(await workflowCli(flags), null, 2));
+      break;
+    }
     case "worktree": {
       if (sub !== "approve" || flags._.length !== 2 || flags.unknownFlags.length ||
           Object.keys(flags).some(k => !["_", "unknownFlags", "--job", "--worktree", "--strategy", "--ttl-sec", "json"].includes(k))) {

@@ -12,6 +12,8 @@ description: >-
 
 在 IDE 重启、上下文耗尽、切换宿主（Antigravity ↔ Codex ↔ DSH）或隔天继续项目时，用**单次只读聚合查询**快速还原当前项目的未闭环协作现场。
 
+若返回的 recovery.workflowNotices 有未读工作流，优先提示状态及 runId。恢复概览保持只读，不自动标记已读。
+
 ## 执行步骤
 
 1. **单次聚合查询项目现场**：

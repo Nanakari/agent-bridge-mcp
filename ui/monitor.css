@@ -1308,3 +1308,52 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .check-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 0.88em; color: var(--bridge-text); cursor: pointer; }
 .preview-box { background: var(--bridge-fill); border: 1px solid var(--bridge-border); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
 .preview-grid { display: flex; flex-wrap: wrap; gap: 8px 14px; font-size: 0.88em; }
+
+
+.acceptance-panel {
+  display: grid; gap: 10px; padding: 14px; margin: 10px 0;
+  border: 1px solid var(--bridge-border); border-inline-start: 3px solid #c38b30;
+  border-radius: 9px; background: var(--bridge-fill); overflow-wrap: anywhere;
+}
+.acceptance-panel[data-gate="ready"] { border-inline-start-color: #20a182; }
+.acceptance-panel[data-gate="blocked"] { border-inline-start-color: #d96b45; }
+.acceptance-panel .pill-wrap { gap: 6px 16px; font-size: 12px; }
+.acceptance-panel .section-head { margin: 0; }
+.acceptance-details { max-height: 280px; overflow: auto; overflow-wrap: anywhere; font-size: 12px; line-height: 1.7; }
+.acceptance-compare { display:grid; gap:10px; grid-template-columns:repeat(auto-fit,minmax(min(270px,100%),1fr)); min-width:0; }
+.acceptance-compare pre { max-height:280px; overflow:auto; padding:10px; background:var(--bridge-surface); }
+.acceptance-panel textarea { display: block; margin-top: 5px; }
+.workflow-live { margin-block: 10px; }
+.workflow-strip {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px;
+  background: var(--bridge-fill); color: var(--bridge-text);
+  padding: 10px 12px; border-radius: 8px; font-size: 12px; overflow-wrap: anywhere;
+}
+.workflow-strip progress { flex: 1; min-width: 72px; height: 8px; accent-color: #468aee; }
+.workflow-live[data-state="blocked"] .workflow-strip strong { color: #d97538; }
+.workflow-live[data-state="succeeded"] progress { accent-color: #22aa84; }
+.workflow-progress { margin-block: 12px; }
+.workflow-progress ol {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(128px, 100%), 1fr));
+  padding: 0;
+  margin: 8px 0;
+  gap: 6px;
+  list-style: none;
+}
+.workflow-progress li {
+  display: grid;
+  gap: 4px;
+  padding: 8px;
+  border-top: 3px solid currentColor;
+  background: color-mix(in srgb, currentColor 5%, transparent);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.workflow-progress li[data-state="succeeded"] { border-color: #22aa84; }
+.workflow-progress li[data-state="failed"] { border-color: #ed7950; }
+.workflow-progress li[data-state="running"], .workflow-progress li[data-state="checking"] { border-color: #468aee; }
+.workflow-progress li button {
+  font: inherit; color: inherit; background: none; padding: 0; border: 0;
+  text-align: left; text-decoration: underline; cursor: pointer; overflow-wrap: anywhere;
+}

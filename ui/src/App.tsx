@@ -1,4 +1,4 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import {
   statusLabel,
   type DetailTab,
@@ -105,6 +105,15 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
             latest.selectionEpoch !== selectionEpoch || !latest.jobsById.has(jobId)) return;
           handleOpenJob(jobId);
         });
+      } else if (ev.type === "focus_home") {
+        const current = store.getState();
+        const scope = current.navigation.scope;
+        if (scope.kind !== "recent" || scope.groupId !== null) {
+          store.dispatch({ type: "SET_SCOPE", scope: { kind: "recent", groupId: null, projectKey: scope.projectKey } });
+        }
+        hostScopeEpoch = store.getState().scopeEpoch;
+        store.dispatch({ type: "CLOSE_DRAWER" });
+        void scheduler.pollOverview({ interactive: true });
       } else if (ev.type === "disconnected") {
         store.dispatch({
           type: "SET_CONNECTION",
@@ -120,11 +129,25 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
       });
     });
 
-    const onVis = () => scheduler.setHidden(document.hidden);
+    // Normal polling pauses in the background. Only users with notification
+    // permission get a low-frequency, scope-filtered overview refresh.
+    let reminderTimer: ReturnType<typeof setInterval> | undefined;
+    const onVis = () => {
+      scheduler.setHidden(document.hidden);
+      clearInterval(reminderTimer);
+      if (document.hidden && typeof Notification !== "undefined" && Notification.permission === "granted") {
+        reminderTimer = setInterval(() => {
+          if (Notification.permission !== "granted") clearInterval(reminderTimer);
+          else if (document.hidden) void scheduler.pollOverview();
+        }, 30000);
+      }
+    };
+    onVis();
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape" && store.getState().navigation.drawerOpen) {
         store.dispatch({ type: "CLOSE_DRAWER" });
+        hostBridge.syncRoute?.({ jobId: null, groupId: store.getState().navigation.scope.groupId });
       }
     };
     document.addEventListener("visibilitychange", onVis);
@@ -132,6 +155,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
     return () => {
       focusSequence++;
       unsub();
+      clearInterval(reminderTimer);
       scheduler.stop();
       transport.dispose();
       document.removeEventListener("visibilitychange", onVis);
@@ -146,8 +170,27 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
     }, 3200);
   };
 
+  const announced = useRef(new Set<string>());
+  useEffect(() => {
+    const fresh = state.workflowNotices.filter((n) => !n.quiet && !announced.current.has(n.runId));
+    if (!fresh.length) return;
+    for (const n of fresh) announced.current.add(n.runId);
+    const message = fresh.length > 1 ? fresh.length + " 条工作流更新，请查看概览" :
+      fresh[0].headline + " · " + fresh[0].runId.slice(0, 11) + " · 查看概览";
+    showToast(message);
+    const local = fresh.filter(n => !n.native || n.native === "unsupported" || n.native === "failed");
+    if (local.length && document.hidden && typeof Notification !== "undefined" && Notification.permission === "granted") {
+      try { new Notification("Agent Bridge", { body: message, tag: local[0].runId }); }
+      catch { /* Some webviews expose the API but disallow desktop notifications. */ }
+    }
+  }, [state.workflowNotices]);
+
   const handleOpenJob = (jobId: string, tab: DetailTab = "timeline") => {
     store.dispatch({ type: "OPEN_DRAWER", jobId, drawerTab: tab });
+    const latest = store.getState();
+    const job = latest.jobsById.get(jobId);
+    const groupId = latest.navigation.scope.groupId || job?.groupId || null;
+    hostBridge.syncRoute?.({ jobId, groupId });
     void scheduler.fetchJobDetail(jobId, "summary");
     void scheduler.fetchJobDetail(jobId, tab);
   };
@@ -172,6 +215,11 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
 
   const handleSelectScope = (scope: MonitorScope) => {
     store.dispatch({ type: "SET_SCOPE", scope });
+    const nav = store.getState().navigation;
+    hostBridge.syncRoute?.({
+      jobId: nav.drawerOpen ? nav.selectedJobId : null,
+      groupId: scope.kind === "group" ? scope.groupId : null,
+    });
     void scheduler.pollOverview({ interactive: true });
     const curTab = store.getState().navigation.tab;
     if (curTab === "board") void scheduler.pollBoard({ mode: "replace", interactive: true });
@@ -483,6 +531,7 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
               handleSelectScope({ kind: "group", groupId, projectKey: state.navigation.scope.projectKey });
             } else {
               store.dispatch({ type: "CLOSE_DRAWER" });
+              hostBridge.syncRoute?.({ jobId: null, groupId: state.navigation.scope.groupId });
             }
           }}
           onAllTasks={state.navigation.scope.kind === "group" ? () => {
@@ -652,7 +701,10 @@ export function App({ store, scheduler, transport, hostBridge }: AppProps) {
           observeOnly={Boolean(caps.observeOnly)}
           canAttachContext={caps.canAttachContext}
           canSendMessage={caps.canSendMessage}
-          onClose={() => store.dispatch({ type: "CLOSE_DRAWER" })}
+          onClose={() => {
+            store.dispatch({ type: "CLOSE_DRAWER" });
+            hostBridge.syncRoute?.({ jobId: null, groupId: store.getState().navigation.scope.groupId });
+          }}
           onSelectTab={handleSelectDrawerTab}
           onRefreshPart={(jobId, part, force) => scheduler.fetchJobDetail(jobId, part, { force })}
           onLoadMoreOutput={(jobId, nextOffset) =>

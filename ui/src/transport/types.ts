@@ -185,6 +185,13 @@ export interface MonitorOperations {
   boardPost: { input: BoardPostRequest; output: BoardPostResult };
   boardUpdate: { input: BoardUpdateRequest; output: BoardUpdateResult };
   graphTimeline: { input: GraphTimelineRequest; output: GraphTimelinePayload };
+  workflowDecision: {
+    input: {action:"acceptance"|"hold"|"release"|"rework"|"rollback"|"compare"; run_id:string; confirm?:boolean; review_id?:string;
+      request_key?:string; note?:string; scope?:string[]; keep?:string[]};
+    output: {runId:string; reviewId?:string; files?:string[]|{path:string;added:number;deleted:number;binary:boolean}[]; requiresHumanApproval?:boolean;
+      issues?:{path:string;line:number;severity:string;evidence:string}[];reason?:string;snapshotCurrent?:boolean;
+      before?:{diff:string;truncated:boolean};after?:{diff:string;truncated:boolean}};
+  };
   worktreeList: { input: WorktreeListRequest; output: WorktreeListResult };
   worktreeInspect: { input: WorktreeInspectRequest; output: WorktreeInspectResult };
   worktreeApply: { input: WorktreeApplyRequest; output: WorktreeApplyResult };
@@ -240,7 +247,8 @@ export type TransportEvent =
   | { type: "display_mode"; fullscreen: boolean; canExpand: boolean }
   | { type: "initial_snapshot"; snapshot: OverviewSnapshot }
   | { type: "focus_group"; groupId: string; fromInput?: boolean }
-  | { type: "focus_job"; jobId: string; groupId?: string; fromInput?: boolean };
+  | { type: "focus_job"; jobId: string; groupId?: string; fromInput?: boolean }
+  | { type: "focus_home"; fromInput?: boolean };
 
 export interface Transport {
   connect(): Promise<TransportCapabilities>;
@@ -265,4 +273,5 @@ export interface HostBridge {
   openFile?(absPath: string): Promise<boolean | OpenFileResult>;
   attachContext?(text: string, label: string, description: string): Promise<boolean>;
   sendMessage?(text: string): Promise<boolean>;
+  syncRoute?(route: { jobId?: string | null; groupId?: string | null }): void;
 }

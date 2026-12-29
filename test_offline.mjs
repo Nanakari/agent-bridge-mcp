@@ -29,6 +29,10 @@ const STRIPPED_BRIDGE_ENV_KEYS = [
   "AGENT_BRIDGE_MAX_GROUP_WALL_CLOCK_SEC",
   "AGENT_BRIDGE_LOG_MODE",
   "AGENT_BRIDGE_ENABLE_UI",
+  "AGENT_BRIDGE_TASK_DISPLAY",
+  "AGENT_BRIDGE_WEB_MONITOR_AUTOSTART",
+  "AGENT_BRIDGE_WEB_MONITOR_PORT",
+  "AGENT_BRIDGE_WEB_MONITOR_IDLE_MS",
   "AGENT_BRIDGE_SYNC_WAIT_SEC",
   "AGENT_BRIDGE_SYNC_MAX_TIMEOUT_SEC",
   "AGENT_BRIDGE_DEFAULT_JOB_TIMEOUT_SEC",
@@ -65,6 +69,7 @@ function createIsolatedBridgeEnv(baseDataDir, extraEnv = {}) {
     AGENT_BRIDGE_DB_PATH: path.join(effectiveDataDir, "bridge.sqlite"),
     AGENT_BRIDGE_LOGS_DIR: path.join(effectiveDataDir, "logs"),
     AGENT_BRIDGE_CONFIG_PATH: path.join(effectiveDataDir, "bridge.config.json"),
+    AGENT_BRIDGE_WEB_MONITOR_AUTOSTART: "0",
     ...extraEnv,
   };
   for (const [k, v] of Object.entries(resolved)) {
@@ -400,7 +405,7 @@ async function testJobGroups(tmpRoot) {
     closeAllDbs();
     db = getDb();
     const row = (id) => db.prepare("SELECT * FROM jobs WHERE job_id = ?").get(id);
-    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 15);
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 16);
     assert.equal(row(legacy).group_id, null);
     assert.equal(row(legacy).request_fingerprint, "legacy-fp");
     assert.equal(row(legacy).session_key, "codex:legacy-sid");
@@ -943,7 +948,7 @@ async function testWorktreeDelivery(tmpRoot) {
     const oldJob = legacyJob(), oldWt = row("legacy");
     closeAllDbs();
     db = getDb();
-    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 15);
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 16);
     db.exec("ALTER TABLE repo_delivery_locks DROP COLUMN owner_identity");
     closeAllDbs();
     db = getDb();
@@ -1494,7 +1499,7 @@ async function testV19P1ObservationApprovalBoard(tmpRoot) {
     `);
     closeAllDbs();
     db = getDb();
-    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 15, "Schema MUST migrate v11 -> v15!");
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 16, "Schema MUST migrate v11 -> v16!");
     const approvalTbl = db
       .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='worktree_approvals'")
       .get();
@@ -1917,12 +1922,12 @@ async function testMonitorV2Phase1(tmpRoot) {
     // 19.1 Tool visibility isolation: non-UI client MUST stay at 26 tools; UI client exposes 32 tools including new app_* tools
     const noUiClient = await openClient({ withUi: false });
     const noUiTools = await noUiClient.request("tools/list", {});
-    assert.equal(noUiTools.tools.length, 27, "Non-UI client MUST NOT see app_* tools");
+    assert.equal(noUiTools.tools.length, 28, "Non-UI client MUST NOT see app_* tools");
     assert.equal(noUiTools.tools.some((t) => t.name === "app_group_list" || t.name === "app_job_detail"), false);
 
     const uiClient = await openClient({ withUi: true });
     const uiTools = await uiClient.request("tools/list", {});
-    assert.equal(uiTools.tools.length, 47, "UI client MUST expose 47 tools in v1.15 (0 new model-visible tools)");
+    assert.equal(uiTools.tools.length, 48, "UI client MUST expose 48 tools in v1.16 (workflow)");
     for (const name of ["app_monitor_snapshot", "app_group_list", "app_job_detail"]) {
       const def = uiTools.tools.find((t) => t.name === name);
       assert.ok(def, `Missing UI tool ${name}`);
@@ -2237,7 +2242,7 @@ async function testMonitorV2Phase2(tmpRoot) {
     closeAllDbs();
 
     db = getDb();
-    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 15, "v12 MUST migrate cleanly to v15");
+    assert.equal(db.prepare("PRAGMA user_version").get().user_version, 16, "v12 MUST migrate cleanly to v16");
     const backfilled = db.prepare("SELECT * FROM board_events WHERE item_id = ?").all(legacyId);
     assert.equal(backfilled.length, 1);
     assert.equal(backfilled[0].event_kind, "snapshot");
@@ -2246,11 +2251,11 @@ async function testMonitorV2Phase2(tmpRoot) {
 
     // 20.2 Visibility & reserved names
     const noUi = await openClient({ withUi: false });
-    assert.equal((await noUi.request("tools/list", {})).tools.length, 27);
+    assert.equal((await noUi.request("tools/list", {})).tools.length, 28);
 
     const uiClient = await openClient({ withUi: true, caller: "antigravity" });
     const uiTools = await uiClient.request("tools/list", {});
-    assert.equal(uiTools.tools.length, 47);
+    assert.equal(uiTools.tools.length, 48);
     for (const name of ["app_board_list", "app_board_read", "app_board_post", "app_board_update", "app_graph_timeline"]) {
       const def = uiTools.tools.find((t) => t.name === name);
       assert.ok(def, `Missing Phase 2 tool ${name}`);
@@ -2507,11 +2512,11 @@ async function testMonitorV2Phase3(tmpRoot) {
 
     // 21.1 Tool visibility, NO app_worktree_approve, NO force on app_worktree_cleanup, reserved names
     const noUi = await openClient({ withUi: false });
-    assert.equal((await noUi.request("tools/list", {})).tools.length, 27);
+    assert.equal((await noUi.request("tools/list", {})).tools.length, 28);
 
     const uiClient = await openClient({ withUi: true });
     const uiTools = await uiClient.request("tools/list", {});
-    assert.equal(uiTools.tools.length, 47);
+    assert.equal(uiTools.tools.length, 48);
     assert.equal(uiTools.tools.some((t) => t.name === "app_worktree_approve"), false, "MUST NEVER expose app_worktree_approve");
     const cleanupDef = uiTools.tools.find((t) => t.name === "app_worktree_cleanup");
     assert.ok(cleanupDef);
@@ -2914,8 +2919,8 @@ async function testV1121HardeningGates(tmpRoot) {
 
     let db = getDb();
     const ver = db.prepare("PRAGMA user_version").get();
-    assert.equal(Number(ver.user_version), 15, "Schema version MUST be 15");
-    assert.equal(CURRENT_SCHEMA_VERSION, 15);
+    assert.equal(Number(ver.user_version), 16, "Schema version MUST be 16");
+    assert.equal(CURRENT_SCHEMA_VERSION, 16);
 
     // P2-N01: Normalized plugin tool name checks & immutable reserved set views
     for (const badName of ["APP_WORKTREE_APPROVE", " app_worktree_approve ", "APP_JOB_CANCEL", "UpperCaseTool"]) {
@@ -2988,7 +2993,7 @@ async function testV1121HardeningGates(tmpRoot) {
     `).run(v13Fp, JSON.stringify({ ok: true, deduplicated: false, item: v13Item }), new Date().toISOString());
     closeAllDbs();
     const dbV14 = getDb();
-    assert.equal(Number(dbV14.prepare("PRAGMA user_version").get().user_version), 15);
+    assert.equal(Number(dbV14.prepare("PRAGMA user_version").get().user_version), 16);
     process.env.BRIDGE_CALLER = "codex";
     const replayV13 = appBoardPost({ title: "V13 Post", content: "v13 body", request_key: "v13-key-codex" });
     assert.equal(replayV13.deduplicated, true, "P1-R07: Migrated v13 app_idempotency MUST deduplicate original caller `codex`!");
@@ -3344,7 +3349,7 @@ async function main() {
   try {
     console.log("1. [AB-015 / v1.8.0] Testing Node engine, MCP connection state machine, tools, agent_list & protocol error codes...");
     const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
-    assert.equal(pkg.version, "1.15.0");
+    assert.equal(pkg.version, "1.19.0");
     assert.equal(pkg.engines.node, ">=24.0.0");
 
     const client = new McpTestClient({
@@ -3370,7 +3375,9 @@ async function main() {
 
       // P1-08: Without `io.modelcontextprotocol/ui` extension, even BRIDGE_CALLER=antigravity (CLI) gets 26 tools (no UI/app-only tools!)
       const listRes = await client.request("tools/list", {});
-      assert.equal(listRes.tools.length, 27);
+      assert.equal(listRes.tools.length, 28);
+      assert.ok(listRes.tools.some(t => t.name === "workflow"));
+      assert.deepEqual((await client.callTool("workflow", {action:"list"})).json.workflows, []);
       assert.equal(listRes.tools.some((t) => t.name === "app_monitor_snapshot"), false);
       assert.equal(listRes.tools.some((t) => t.name === "bridge_monitor"), false);
       for (const expectedTool of ["agent_list", "job_events", "codex_run", "codex_review", "dsh_run", "agy_run", "claude_run", "llm_run"]) {
@@ -4134,7 +4141,7 @@ export default {
         clientInfo: { name: "plugin-test", version: "1.6.0" },
       });
       const toolsWithPlugin = await pluginClient.request("tools/list", {});
-      assert.equal(toolsWithPlugin.tools.length, 28);
+      assert.equal(toolsWithPlugin.tools.length, 29);
       assert.ok(toolsWithPlugin.tools.some((t) => t.name === "echo_run"));
       assert.ok(toolsWithPlugin.tools.some((t) => t.name === "model_list"));
 
@@ -4464,6 +4471,7 @@ if (outFile) fs.writeFileSync(outFile, finalMsg, "utf8");
       BRIDGE_CALLER: "antigravity",
       AGENT_BRIDGE_CODEX_JS: fakeCodexScript,
       FAKE_CODEX_MODE: "slow",
+      AGENT_BRIDGE_TASK_DISPLAY: "inline",
     });
     try {
       const uiInit = await agyUiClient.request("initialize", {
@@ -4478,7 +4486,7 @@ if (outFile) fs.writeFileSync(outFile, finalMsg, "utf8");
       assert.ok(uiInit.capabilities?.resources, "Server MUST advertise resources capability when client supports UI");
 
       const uiTools = await agyUiClient.request("tools/list", {});
-      assert.equal(uiTools.tools.length, 47);
+      assert.equal(uiTools.tools.length, 48);
       const monTool = uiTools.tools.find((t) => t.name === "bridge_monitor");
       assert.equal(monTool?._meta?.ui?.resourceUri, "ui://agent-bridge/monitor.html");
       assert.ok(monTool?._meta?.["com.google.antigravity/ui"]?.entrypoints?.some((e) => e.type === "aux_pane"));
@@ -4904,7 +4912,7 @@ export default {
           clientInfo: { name: "bad-mime-test", version: "1.7.2" },
         });
         const bmTools = await badMimeClient.request("tools/list", {});
-        assert.equal(bmTools.tools.length, 27, `UI should NOT enable for ${JSON.stringify(badMimeExt)}`);
+        assert.equal(bmTools.tools.length, 28, `UI should NOT enable for ${JSON.stringify(badMimeExt)}`);
       } finally {
         badMimeClient.close();
       }
@@ -6104,7 +6112,9 @@ process.exit(0);
     await testV115AstraAuditHardeningGates(tmpRoot);
     console.log("33. Testing v1.15 Round 2 Astra Real Behavior Gates (R2-G01..R2-G24, R2-G30)...");
     await testV115Round2AstraBehaviorGates(tmpRoot);
-    console.log("\nALL 33 OFFLINE DETERMINISTIC SUITES PASSED!");
+    console.log("34. Testing Mode B shared Web Monitor daemon, taskDisplay modes (link/auto/inline), deep links & --auth...");
+    await testModeBSharedWebMonitorAndTaskDisplayModes(tmpRoot, fakeCodexScript);
+    console.log("\nALL 34 OFFLINE DETERMINISTIC SUITES PASSED!");
   } finally {
     for (const { repo, wt } of cleanupWorktrees) {
       spawnSync("git", ["worktree", "remove", "--force", wt], {
@@ -8561,7 +8571,7 @@ async function testV114Phase2WorkbenchRecoveryAndDiagnostics(tmpRoot) {
   const { listKnownProjects, buildProjectRecoverySnapshot } = await import("./lib/monitor/recovery.mjs");
   const { buildOverviewSnapshot } = await import("./lib/monitor/queries.mjs");
 
-  assert.equal(CURRENT_SCHEMA_VERSION, 15, "P0-12: Schema version MUST be 15");
+  assert.equal(CURRENT_SCHEMA_VERSION, 16, "P0-12: Schema version MUST be 16");
 
   // 1. P0-09 & P0-10: Deterministic activity classification & staleness (no LLM, no test-output guessing!)
   const cEdit = classifyEventActivity({ source: "codex", kind: "file_change", title: "Files changed (2)", data: { paths: ["lib/jobs.mjs", "lib/proc.mjs"] } });
@@ -8876,13 +8886,13 @@ async function testV114Phase3CollabSkillsAndHandoff(tmpRoot) {
       });
       client.notify("notifications/initialized", {});
       const listRes = await client.request("tools/list", {});
-      assert.equal(listRes.tools.length, 27, "P0-16: Non-UI MCP tool count MUST remain 27 (zero tool bloat)");
+      assert.equal(listRes.tools.length, 28, "P0-16: Non-UI MCP tool count MUST remain 28 (includes workflow)");
       const submitDef = listRes.tools.find((t) => t.name === "job_submit");
       assert.ok(submitDef?.description.includes("group_id") && submitDef?.description.includes("job_title"), "P0-16: job_submit description MUST guide default group_id & job_title");
       const statusRes = await client.callTool("bridge_status", { workspace: p3Repo, include_recovery: true });
       assert.equal(statusRes.isError, undefined, statusRes.text);
       const statusJson = statusRes.json;
-      assert.equal(statusJson.server.version, "1.15.0");
+      assert.equal(statusJson.server.version, "1.19.0");
       assert.equal(statusJson.recovery?.counts?.recentHandoffs, 1);
       assert.equal(statusJson.recovery?.recentHandoffs?.[0]?.structuredHandoff?.suggested_next_agent, "codex");
     } finally {
@@ -9056,7 +9066,7 @@ async function testV114AuditHardeningGates(tmpRoot) {
     }
 
     const migratedDb = getDb();
-    assert.equal(Number(migratedDb.prepare("PRAGMA user_version").get().user_version), 15, "P1-A12: v14 with JSON null MUST migrate cleanly to v15");
+    assert.equal(Number(migratedDb.prepare("PRAGMA user_version").get().user_version), 16, "P1-A12: v14 with JSON null MUST migrate cleanly to v16");
     const migRow = migratedDb.prepare("SELECT workspace_key, repo_root_key FROM jobs WHERE job_id = 'job-20261227-00000000null'").get();
     assert.equal(migRow.repo_root_key, "", "P1-N01: Relative worktree_id MUST NOT be normalized against server cwd");
     // P1-N01: Real runtime reads (Overview & Recovery) MUST NOT crash on migrated JSON `null` columns!
@@ -12020,6 +12030,395 @@ async function testV115Round2AstraBehaviorGates(tmpRoot) {
   }
 
   console.log("   [v1.15 Round 2 Astra Gates] R2-G01..R2-G24 & R2-G30 real behavioral gates ALL PASSED.");
+}
+
+async function testModeBSharedWebMonitorAndTaskDisplayModes(tmpRoot, fakeCodexScript) {
+  const { loadBridgeConfig, resolveUiConfig } = await import("./core/config.mjs");
+  const {
+    ensureSharedWebMonitor,
+    getSharedWebMonitorStatus,
+    stopSharedWebMonitor,
+  } = await import("./lib/monitor/web_daemon.mjs");
+  const { PROJECT_ROOT } = await import("./lib/paths.mjs");
+
+  const modeBDir = path.join(tmpRoot, "mode-b-shared-web");
+  const dataDir = path.join(modeBDir, "data");
+  const cfgPath = path.join(dataDir, "bridge.config.json");
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  const rawHttpReq = ({ port, method = "GET", reqPath = "/", headers = {}, body = null }) =>
+    new Promise((resolve, reject) => {
+      const req = http.request(
+        { host: "127.0.0.1", port, method, path: reqPath, headers },
+        (res) => {
+          const chunks = [];
+          res.on("data", (c) => chunks.push(c));
+          res.on("end", () => {
+            resolve({
+              status: res.statusCode,
+              headers: res.headers,
+              text: Buffer.concat(chunks).toString("utf8"),
+            });
+          });
+        }
+      );
+      req.on("error", reject);
+      if (body !== null) req.write(body);
+      req.end();
+    });
+
+  // 1. Config schema validation for ui.taskDisplay and ui.webMonitor (including fail-closed on invalid values)
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      schemaVersion: "1.13",
+      ui: { taskDisplay: "bad_mode" },
+    }) + "\n",
+    "utf8"
+  );
+  const badCfg = loadBridgeConfig(cfgPath);
+  assert.equal(badCfg._meta.corruptConfig, true, "Invalid ui.taskDisplay MUST fail closed");
+  const badUi = resolveUiConfig(badCfg);
+  assert.equal(badUi.webMonitor.autoStart, false, "Corrupt config MUST disable webMonitor.autoStart");
+
+  // Reserve a busy port to verify preferred-port conflict fallback
+  const blocker = http.createServer((_req, res) => res.end("busy"));
+  await new Promise((resolve) => blocker.listen(0, "127.0.0.1", resolve));
+  const busyPort = blocker.address().port;
+
+  fs.writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      schemaVersion: "1.13",
+      adapters: { codex: { enabled: true } },
+      ui: {
+        taskDisplay: "link",
+        webMonitor: {
+          autoStart: true,
+          port: busyPort,
+        },
+      },
+    }) + "\n",
+    "utf8"
+  );
+  const okCfg = loadBridgeConfig(cfgPath);
+  assert.equal(okCfg._meta.corruptConfig, false);
+  assert.equal(resolveUiConfig(okCfg).taskDisplay, "link");
+  assert.equal(resolveUiConfig(okCfg).webMonitor.port, busyPort);
+
+  const prevDataDir = process.env.AGENT_BRIDGE_DATA_DIR;
+  const prevDbPath = process.env.AGENT_BRIDGE_DB_PATH;
+  const prevCfgPath = process.env.AGENT_BRIDGE_CONFIG_PATH;
+  process.env.AGENT_BRIDGE_DATA_DIR = dataDir;
+  process.env.AGENT_BRIDGE_DB_PATH = path.join(dataDir, "bridge.sqlite");
+  process.env.AGENT_BRIDGE_CONFIG_PATH = cfgPath;
+
+  let linkClient = null;
+  let autoUiClient = null;
+  let autoPlainClient = null;
+  try {
+    // 2. Default taskDisplay="link": bridge_monitor keeps MCP App, TASK_VIEW_TOOLS omit resourceUri & return token-free monitorUrl
+    linkClient = new McpTestClient({
+      AGENT_BRIDGE_DATA_DIR: dataDir,
+      AGENT_BRIDGE_CONFIG_PATH: cfgPath,
+      AGENT_BRIDGE_CODEX_JS: fakeCodexScript,
+      FAKE_CODEX_MODE: "fast",
+      AGENT_BRIDGE_WEB_MONITOR_AUTOSTART: "1",
+      AGENT_BRIDGE_WEB_MONITOR_IDLE_MS: "60000",
+    });
+    await linkClient.request("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {
+        extensions: {
+          "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] },
+        },
+      },
+      clientInfo: { name: "antigravity-link-test", version: "1.0.0" },
+    });
+    const linkTools = await linkClient.request("tools/list", {});
+    const monTool = linkTools.tools.find((t) => t.name === "bridge_monitor");
+    assert.equal(monTool?._meta?.ui?.resourceUri, "ui://agent-bridge/monitor.html");
+    for (const name of ["job_submit", "codex_run", "agy_run", "job_resume"]) {
+      assert.equal(
+        linkTools.tools.find((t) => t.name === name)?._meta?.ui?.resourceUri,
+        undefined,
+        `In link mode, ${name} MUST NOT attach inline resourceUri`
+      );
+    }
+
+    const callRes = await linkClient.callTool("codex_run", {
+      prompt: "FAST_LINK_TEST",
+      group_id: "grp-mode-b",
+      cwd: modeBDir,
+      sandbox: "read-only",
+      wait_sec: 10,
+      timeout_sec: 20,
+    });
+    assert.equal(callRes.isError, undefined, callRes.text);
+    assert.equal(callRes.json.ok, true);
+    assert.equal(callRes.structuredContent, undefined, "In link mode, codex_run MUST NOT emit inline app structuredContent");
+    assert.ok(callRes.json.jobId);
+    assert.ok(typeof callRes.json.monitorUrl === "string" && callRes.json.monitorUrl.startsWith("http://127.0.0.1:"));
+    assert.match(callRes.json.monitorUrl, new RegExp(`#group=grp-mode-b&job=${callRes.json.jobId}$`));
+    assert.ok(
+      typeof callRes.json.monitorGroupUrl === "string" && callRes.json.monitorGroupUrl.endsWith("#group=grp-mode-b")
+    );
+    assert.equal(callRes.json.monitorAuthCommand, "agent-bridge ui --auth");
+    assert.doesNotMatch(callRes.json.monitorUrl, /token=/i, "monitorUrl MUST NEVER expose an auth token");
+
+    const parsedMonitorUrl = new URL(callRes.json.monitorUrl);
+    const actualPort = Number(parsedMonitorUrl.port);
+    assert.notEqual(actualPort, busyPort, "Daemon MUST fall back to an ephemeral port when preferred port is busy");
+
+    // 3. Concurrent ensureSharedWebMonitor() calls MUST converge on the exact same single instance
+    const [st1, st2, st3] = await Promise.all([
+      ensureSharedWebMonitor({ dataDir, configPath: cfgPath, port: busyPort }),
+      ensureSharedWebMonitor({ dataDir, configPath: cfgPath, port: busyPort }),
+      ensureSharedWebMonitor({ dataDir, configPath: cfgPath, port: busyPort }),
+    ]);
+    assert.equal(st1.running, true);
+    assert.equal(st1.pid, st2.pid);
+    assert.equal(st2.pid, st3.pid);
+    assert.equal(st1.instanceId, st2.instanceId);
+    assert.equal(st1.port, actualPort);
+
+    // 4. Unauthenticated GET / returns friendly 401 HTML guidance page with strict CSP
+    const validHost = `127.0.0.1:${actualPort}`;
+    const validOrigin = `http://${validHost}`;
+    const unauthRes = await rawHttpReq({ port: actualPort, reqPath: "/", headers: { Host: validHost } });
+    assert.equal(unauthRes.status, 401);
+    assert.match(String(unauthRes.headers["content-type"] || ""), /text\/html/i);
+    assert.doesNotMatch(String(unauthRes.headers["content-security-policy"] || ""), /script-src[^;]*'unsafe-inline'/);
+    assert.match(String(unauthRes.headers["content-security-policy"] || ""), /frame-ancestors 'none'/);
+    assert.match(unauthRes.text, /agent-bridge ui --auth --no-open/);
+    assert.match(unauthRes.text, /id="ab-auth-form"/);
+
+    // 5. CLI `agent-bridge ui --auth` issues a short-lived one-time auth URL without restarting the daemon
+    const cliEnv = {
+      ...process.env,
+      AGENT_BRIDGE_DATA_DIR: dataDir,
+      AGENT_BRIDGE_DB_PATH: path.join(dataDir, "bridge.sqlite"),
+      AGENT_BRIDGE_CONFIG_PATH: cfgPath,
+    };
+    const authCli1 = spawnSync(
+      process.execPath,
+      [path.join(PROJECT_ROOT, "bin", "agent-bridge.mjs"), "ui", "--auth", "--job", callRes.json.jobId, "--no-open", "--json"],
+      { cwd: PROJECT_ROOT, env: cliEnv, encoding: "utf8", windowsHide: true }
+    );
+    assert.equal(authCli1.status, 0, authCli1.stderr);
+    const authPayload1 = JSON.parse(authCli1.stdout.trim());
+    assert.equal(authPayload1.ok, true);
+    assert.equal(authPayload1.pid, st1.pid, "--auth MUST reuse the running shared daemon without restarting it");
+    assert.equal(authPayload1.port, actualPort);
+    assert.match(authPayload1.authUrl, new RegExp(`#job=${callRes.json.jobId}$`));
+
+    const token1 = new URL(authPayload1.authUrl).searchParams.get("token");
+    assert.ok(token1 && token1.length >= 32);
+
+    const redeem1 = await rawHttpReq({ port: actualPort, reqPath: `/?token=${token1}`, headers: { Host: validHost } });
+    assert.equal(redeem1.status, 302);
+    assert.equal(redeem1.headers.location, "/");
+    const setCookie1 = String(redeem1.headers["set-cookie"] || "");
+    assert.match(setCookie1, /HttpOnly/i);
+    assert.match(setCookie1, /SameSite=Lax/i, "Mode B shared daemon MUST use SameSite=Lax so cross-app task links carry the cookie");
+    const cookie1 = setCookie1.split(";")[0];
+    assert.ok(cookie1.startsWith(`ab_monitor_sid_${st1.instanceId}=`));
+
+    // Replay MUST fail with 401
+    const replay1 = await rawHttpReq({ port: actualPort, reqPath: `/?token=${token1}`, headers: { Host: validHost } });
+    assert.equal(replay1.status, 401, "Re-issued auth token MUST be single-use");
+
+    // Second browser --auth MUST succeed without invalidating first session cookie
+    const authCli2 = spawnSync(
+      process.execPath,
+      [path.join(PROJECT_ROOT, "bin", "agent-bridge.mjs"), "ui", "--auth", "--no-open", "--json"],
+      { cwd: PROJECT_ROOT, env: cliEnv, encoding: "utf8", windowsHide: true }
+    );
+    assert.equal(authCli2.status, 0, authCli2.stderr);
+    const token2 = new URL(JSON.parse(authCli2.stdout.trim()).authUrl).searchParams.get("token");
+    const nextHash = `#group=grp-mode-b&job=${callRes.json.jobId}`;
+    const redeem2 = await rawHttpReq({
+      port: actualPort,
+      reqPath: `/?token=${token2}&next=${encodeURIComponent(nextHash)}`,
+      headers: { Host: validHost },
+    });
+    assert.equal(redeem2.status, 302);
+    assert.equal(redeem2.headers.location, `/${nextHash}`, "Redeem with valid #next hash MUST redirect back to target task");
+    const cookie2 = String(redeem2.headers["set-cookie"] || "").split(";")[0];
+    assert.notEqual(cookie1, cookie2);
+
+    // Malicious external next param MUST be sanitized back to "/"
+    const badNext = await rawHttpReq({
+      port: actualPort,
+      reqPath: `/?token=ignored&next=${encodeURIComponent("https://evil.example/")}`,
+      headers: { Host: validHost, Cookie: cookie2 },
+    });
+    assert.equal(badNext.status, 302);
+    assert.equal(badNext.headers.location, "/");
+
+    const page1 = await rawHttpReq({ port: actualPort, reqPath: "/", headers: { Host: validHost, Cookie: cookie1 } });
+    const page2 = await rawHttpReq({ port: actualPort, reqPath: "/", headers: { Host: validHost, Cookie: cookie2 } });
+    assert.equal(page1.status, 200);
+    assert.equal(page2.status, 200);
+
+    // Extract rpcToken and verify read RPC works while write RPC stays 403 OBSERVE_ONLY_MODE
+    const rpcTokenMatch = page1.text.match(/<meta name="agent-bridge-rpc-token" content="([^"]+)"/);
+    assert.ok(rpcTokenMatch, "Authenticated HTML MUST contain origin-bound rpc token");
+    const rpcToken = rpcTokenMatch[1];
+
+    const rpcOverview = await rawHttpReq({
+      port: actualPort,
+      method: "POST",
+      reqPath: "/api/rpc",
+      headers: {
+        Host: validHost,
+        Origin: validOrigin,
+        Cookie: cookie1,
+        "Content-Type": "application/json",
+        "X-Agent-Bridge-Client": "monitor-web",
+        "X-Agent-Bridge-Token": rpcToken,
+      },
+      body: JSON.stringify({ operation: "overview", input: { mode: "overview", job_id: callRes.json.jobId } }),
+    });
+    assert.equal(rpcOverview.status, 200, rpcOverview.text);
+    const ovJson = JSON.parse(rpcOverview.text);
+    assert.equal(ovJson.ok, true);
+    assert.equal(ovJson.data.selectedJobId, callRes.json.jobId);
+
+    const rpcCancel = await rawHttpReq({
+      port: actualPort,
+      method: "POST",
+      reqPath: "/api/rpc",
+      headers: {
+        Host: validHost,
+        Origin: validOrigin,
+        Cookie: cookie1,
+        "Content-Type": "application/json",
+        "X-Agent-Bridge-Client": "monitor-web",
+        "X-Agent-Bridge-Token": rpcToken,
+      },
+      body: JSON.stringify({ operation: "cancelJob", input: { job_id: callRes.json.jobId } }),
+    });
+    assert.equal(rpcCancel.status, 403);
+    assert.equal(JSON.parse(rpcCancel.text).error.code, "OBSERVE_ONLY_MODE");
+
+    // 6. CLI `ui --status` and `ui --stop`
+    const statusCli = spawnSync(
+      process.execPath,
+      [path.join(PROJECT_ROOT, "bin", "agent-bridge.mjs"), "ui", "--status", "--json"],
+      { cwd: PROJECT_ROOT, env: cliEnv, encoding: "utf8", windowsHide: true }
+    );
+    assert.equal(statusCli.status, 0, statusCli.stderr);
+    assert.equal(JSON.parse(statusCli.stdout.trim()).running, true);
+
+    const stopCli = spawnSync(
+      process.execPath,
+      [path.join(PROJECT_ROOT, "bin", "agent-bridge.mjs"), "ui", "--stop", "--json"],
+      { cwd: PROJECT_ROOT, env: cliEnv, encoding: "utf8", windowsHide: true }
+    );
+    assert.equal(stopCli.status, 0, stopCli.stderr);
+    assert.equal(JSON.parse(stopCli.stdout.trim()).stopped, true);
+    const afterStop = await getSharedWebMonitorStatus({ dataDir });
+    assert.equal(afterStop.running, false);
+
+    // 7. taskDisplay="auto": UI-capable client gets resourceUri; plain client stays link-only
+    autoUiClient = new McpTestClient({
+      AGENT_BRIDGE_DATA_DIR: dataDir,
+      AGENT_BRIDGE_CONFIG_PATH: cfgPath,
+      AGENT_BRIDGE_TASK_DISPLAY: "auto",
+    });
+    await autoUiClient.request("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {
+        extensions: {
+          "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] },
+        },
+      },
+      clientInfo: { name: "ui-auto-client", version: "1.0.0" },
+    });
+    const autoUiTools = await autoUiClient.request("tools/list", {});
+    assert.equal(
+      autoUiTools.tools.find((t) => t.name === "codex_run")?._meta?.ui?.resourceUri,
+      "ui://agent-bridge/monitor.html"
+    );
+
+    autoPlainClient = new McpTestClient({
+      AGENT_BRIDGE_DATA_DIR: dataDir,
+      AGENT_BRIDGE_CONFIG_PATH: cfgPath,
+      AGENT_BRIDGE_TASK_DISPLAY: "auto",
+    });
+    await autoPlainClient.request("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "cli-auto-client", version: "1.0.0" },
+    });
+    const autoPlainTools = await autoPlainClient.request("tools/list", {});
+    assert.equal(autoPlainTools.tools.find((t) => t.name === "codex_run")?._meta?.ui?.resourceUri, undefined);
+    assert.equal(autoPlainTools.tools.find((t) => t.name === "bridge_monitor"), undefined);
+
+    // 8. ui.enabled=false disables ALL visualization (MCP App tools, resources, autoStart, monitorUrl) while keeping core tools intact
+    fs.writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        schemaVersion: "1.13",
+        adapters: { codex: { enabled: true } },
+        ui: { enabled: false, taskDisplay: "inline", webMonitor: { autoStart: true, port: busyPort } },
+      }) + "\n",
+      "utf8"
+    );
+    const disabledClient = new McpTestClient({
+      AGENT_BRIDGE_DATA_DIR: dataDir,
+      AGENT_BRIDGE_CONFIG_PATH: cfgPath,
+      AGENT_BRIDGE_CODEX_JS: fakeCodexScript,
+      FAKE_CODEX_MODE: "fast",
+    });
+    try {
+      const disInit = await disabledClient.request("initialize", {
+        protocolVersion: "2025-06-18",
+        capabilities: {
+          extensions: {
+            "io.modelcontextprotocol/ui": { mimeTypes: ["text/html;profile=mcp-app"] },
+          },
+        },
+        clientInfo: { name: "ui-disabled-test", version: "1.0.0" },
+      });
+      assert.equal(disInit.capabilities?.resources, undefined, "ui.enabled=false MUST NOT advertise resources");
+      assert.doesNotMatch(disInit.instructions || "", /monitorUrl|bridge_monitor/);
+      const disTools = await disabledClient.request("tools/list", {});
+      assert.equal(disTools.tools.find((t) => t.name === "bridge_monitor"), undefined);
+      assert.equal(disTools.tools.find((t) => t.name === "app_monitor_snapshot"), undefined);
+      assert.equal(disTools.tools.find((t) => t.name === "codex_run")?._meta?.ui?.resourceUri, undefined);
+      const disCall = await disabledClient.callTool("codex_run", {
+        prompt: "HEADLESS_TEST",
+        cwd: modeBDir,
+        sandbox: "read-only",
+        wait_sec: 10,
+        timeout_sec: 20,
+      });
+      assert.equal(disCall.isError, undefined, disCall.text);
+      assert.equal(disCall.json.ok, true);
+      assert.equal(disCall.json.monitorUrl, undefined, "ui.enabled=false MUST NOT attach monitorUrl");
+      assert.equal(disCall.json.monitorAuthCommand, undefined);
+      const afterDis = await getSharedWebMonitorStatus({ dataDir });
+      assert.equal(afterDis.running, false, "ui.enabled=false MUST NOT auto-start Web Monitor");
+    } finally {
+      await disabledClient.close();
+    }
+  } finally {
+    if (linkClient) await linkClient.close();
+    if (autoUiClient) await autoUiClient.close();
+    if (autoPlainClient) await autoPlainClient.close();
+    await stopSharedWebMonitor({ dataDir }).catch(() => {});
+    await new Promise((resolve) => blocker.close(resolve));
+    if (prevDataDir === undefined) delete process.env.AGENT_BRIDGE_DATA_DIR;
+    else process.env.AGENT_BRIDGE_DATA_DIR = prevDataDir;
+    if (prevDbPath === undefined) delete process.env.AGENT_BRIDGE_DB_PATH;
+    else process.env.AGENT_BRIDGE_DB_PATH = prevDbPath;
+    if (prevCfgPath === undefined) delete process.env.AGENT_BRIDGE_CONFIG_PATH;
+    else process.env.AGENT_BRIDGE_CONFIG_PATH = prevCfgPath;
+  }
+
+  console.log("   [Mode B Shared Web Monitor] taskDisplay (link/auto/inline), singleton daemon, fallback port, 401 HTML & --auth ALL PASSED.");
 }
 
 main().catch((err) => {

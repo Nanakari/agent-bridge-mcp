@@ -1,3 +1,4 @@
+import { useState } from "preact/hooks";
 import {
   ACTIVE_STATUSES,
   deliveryLabel,
@@ -66,6 +67,16 @@ function groupByLineage(jobs: MonitorJob[]): LineageGroup[] {
   });
 }
 
+const flowLabels: Record<string, string> = {
+  running: "执行中", paused: "已暂停", stopping: "停止中", cancelling: "取消中", pending: "等待依赖",
+  succeeded: "完成", skipped: "跳过", blocked: "需介入", failed: "失败", checking: "验证中",
+  awaiting_delivery: "待人工交付", cancelled: "已取消", timed_out: "超时", interrupted: "已中断",
+  passed: "验证通过", unknown: "未验证",
+};
+function flowLabel(status: string) {
+  return Object.hasOwn(flowLabels, status) ? flowLabels[status] : status;
+}
+
 function BudgetMeter({ group }: { group: GroupStats }) {
   const bu = group.budgetUsage;
   if (!bu?.limits) return null;
@@ -117,6 +128,9 @@ export function OverviewView({
   onOpenQuickDispatch,
   onShowConfigHelp,
 }: OverviewViewProps) {
+  const [notificationPermission, setNotificationPermission] = useState(
+    typeof Notification === "undefined" ? null : Notification.permission
+  );
   const jobs = state.jobOrder.map((id) => state.jobsById.get(id)).filter((j): j is MonitorJob => Boolean(j));
   const activeAgents = state.activeJobIds
     .map((id) => state.jobsById.get(id))
@@ -283,6 +297,22 @@ export function OverviewView({
     <div class="view-stack">
       {state.navigation.scope.scopeConflict ? (
         <div class="banner warn">当前聚焦的任务不在所选任务组内，已保留当前组范围。</div>
+      ) : null}
+
+      {state.workflowNotices.length ? (
+        <section class="panel-card">
+          <div class="section-head"><h2>工作流提醒 · 最近未读</h2></div>
+          {state.workflowNotices.map((n) => (
+            <div class="section-head" key={n.runId}>
+              <span>
+                <strong>{n.headline}</strong> · {n.jobs} 个任务 · {new Date(n.completedMs).toLocaleString()}
+              </span>
+              <button type="button" class="btn sm" title={n.runId} onClick={() => onFocusGroup(n.groupId || n.runId)}>
+                查看 {n.runId.slice(0, 11)}
+              </button>
+            </div>
+          ))}
+        </section>
       ) : null}
 
       {/* On-demand Resource Details Panel (P0-11: zero hot-path overhead, sampled only when opened!) */}
@@ -494,6 +524,14 @@ export function OverviewView({
           <span class="mono muted">
             终态 {completedCount}/{totalCount}
           </span>
+          {notificationPermission === "default" && (
+            <button type="button" class="btn sm" onClick={async () => {
+              try { setNotificationPermission(await Notification.requestPermission()); }
+              catch { setNotificationPermission("denied"); }
+            }}>开启工作流桌面提醒</button>
+          )}
+          {notificationPermission === "granted" && <span class="muted">桌面提醒已开启</span>}
+          {notificationPermission === "denied" && <span class="muted">桌面通知受限，仅显示页内提醒</span>}
         </div>
 
         <div class="meter-track segmented" aria-label="执行进度条">
@@ -526,6 +564,27 @@ export function OverviewView({
                 {scopedGroup.usage.unknownJobCount}
               </span>
             </div>
+            {scopedGroup.workflow && (
+              <div class="workflow-progress">
+                <div class="section-head">
+                  <strong>{scopedGroup.workflow.kind === "feature" ? "开发与评审" : "只读研究"} · {flowLabel(scopedGroup.workflow.status)}</strong>
+                  {scopedGroup.workflow.status === "running" && !scopedGroup.workflow.schedulerAlive &&
+                    <span class="mini-tag warn">调度器尚未就绪或需要恢复</span>}
+                </div>
+                <ol>
+                  {scopedGroup.workflow.nodes.map(n => (
+                    <li key={n.id} data-state={n.status}>
+                      {n.jobId ? (
+                        <button type="button" onClick={() => onOpenJob(n.jobId!, n.id === "summary" ? "output" : "timeline")}>
+                          {n.id === "summary" ? "查看汇总" : n.id}{n.target ? " · " + n.target : ""}
+                        </button>
+                      ) : <strong>{n.id}</strong>}
+                      <span>{n.retryAt && n.status === "pending" ? "等待重试" : flowLabel(n.checkResult || n.status)}</span>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            )}
             <BudgetMeter group={scopedGroup} />
           </>
         ) : state.groupsById.size > 0 ? (
@@ -538,6 +597,7 @@ export function OverviewView({
                 onClick={() => onFocusGroup(g.groupId)}
               >
                 <strong>{g.groupId}</strong>
+                {g.workflow && <span>工作流 · {flowLabel(g.workflow.status)}</span>}
                 <span>
                   {g.completedCount}/{g.jobCount} · 已知用量 {fmtTokens(g.usage.knownTotals)}
                 </span>

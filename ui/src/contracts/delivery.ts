@@ -3,7 +3,28 @@ import type { MonitorPolicy } from "./monitor.ts";
 export type DeliveryStrategy = "auto" | "merge" | "patch";
 export type DeliveryStatusFilter = "" | "review_pending" | "active" | "applied" | "cleanup_required" | "cleaned";
 
+export interface Acceptance {
+  runId: string;
+  writer?: string;
+  parentId?: string;
+  state: string;
+  status: string;
+  gate: "ready" | "blocked" | "manual";
+  verified: boolean;
+  fileCount: number;
+  added: number;
+  deleted: number;
+  binaryFiles: number;
+  changesSinceParent: number;
+  elapsedMs: number;
+  profile: string;
+  review: string;
+  checks: string;
+  findings: number;
+  steps: {id: string; result:string; count?:number}[];
+}
 export interface DeliveryWorktreeItem {
+  acceptance?: Acceptance;
   path: string;
   branch: string;
   repoRoot: string;

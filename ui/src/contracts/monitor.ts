@@ -45,6 +45,12 @@ export interface BudgetUsage {
 }
 
 export interface GroupStats {
+  workflow?: {
+    kind: "research" | "feature";
+    status: string;
+    schedulerAlive: boolean;
+    nodes: { id: string; status: string; jobId: string | null; target?: string | null; retryAt?: number | null; checkResult: string | null }[];
+  };
   groupId: string;
   latestAt?: string | null;
   budget: BudgetLimits;
@@ -673,6 +679,17 @@ export interface OverviewSnapshot {
   page: { nextCursor: string | null; hasMore: boolean };
   members: MemberSummary[];
   attention: AttentionItem[];
+  workflowNotices?: Array<{
+    groupId?: string;
+    native?: string | null;
+    quiet?: boolean;
+    runId: string;
+    kind: string;
+    status: string;
+    headline: string;
+    jobs: number;
+    completedMs: number;
+  }>;
   actionQueue?: UnifiedActionItem[];
   deliverySummary: DeliverySummary;
   globalSummary?: GlobalJobsSummary;

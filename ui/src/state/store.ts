@@ -223,6 +223,7 @@ export interface MonitorState {
   groupDirectory: GroupListResult | null;
   members: MemberSummary[];
   attention: AttentionItem[];
+  workflowNotices: NonNullable<OverviewSnapshot["workflowNotices"]>;
   actionQueue: UnifiedActionItem[];
   deliverySummary: DeliverySummary;
   globalSummary: GlobalJobsSummary;
@@ -317,7 +318,7 @@ export function mergeJobNonRegressing(prev: MonitorJob | undefined, incoming: Mo
 
 export function createInitialState(prefs?: UserPreferences): MonitorState {
   return {
-    server: { name: "agent-bridge", version: "1.15.0" },
+    server: { name: "agent-bridge", version: "1.19.0" },
     scopeEpoch: 0,
     selectionEpoch: 0,
     boardFilterEpoch: 0,
@@ -339,6 +340,7 @@ export function createInitialState(prefs?: UserPreferences): MonitorState {
     groupDirectory: null,
     members: [],
     attention: [],
+    workflowNotices: [],
     actionQueue: [],
     deliverySummary: { reviewPending: 0, active: 0, applied: 0, cleanupRequired: 0, cleaned: 0, total: 0 },
     globalSummary: { storage: "sqlite-wal", maxConcurrent: 8, total: 0, activeCount: 0, counts: {} },
@@ -530,6 +532,7 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
         expandedChains: new Set(),
         members: [],
         attention: [],
+        workflowNotices: [],
         actionQueue: [],
         recovery: null,
         deliverySummary: { reviewPending: 0, active: 0, applied: 0, cleanupRequired: 0, cleaned: 0, total: 0 },
@@ -740,6 +743,7 @@ export function monitorReducer(state: MonitorState, action: MonitorAction): Moni
         page,
         members: action.append ? state.members : (snap.members || []),
         attention: action.append ? state.attention : (snap.attention || []),
+        workflowNotices: action.append ? state.workflowNotices : (snap.workflowNotices || []),
         actionQueue: action.append ? state.actionQueue : (snap.actionQueue || []),
         deliverySummary: snap.deliverySummary || state.deliverySummary,
         globalSummary,

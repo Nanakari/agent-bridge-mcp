@@ -640,9 +640,34 @@ test("v119 acceptance, session rework, hold, explicit delivery, drift guards and
   await assert.rejects(action("deliver"));
   await action("release");
   await assert.rejects(action("deliver", { confirm: true }));
-  const preview = await action("deliver");
+  const deliverCli = (...args) =>
+    JSON.parse(
+      execFileSync(process.execPath, ["bin/agent-bridge.mjs", "workflow", "deliver", rev.runId, ...args], {
+        encoding: "utf8",
+        windowsHide: true,
+      }),
+    );
+  const stale = await action("deliver");
+  const target = path.join(cwd, "entry.txt");
+  fs.writeFileSync(target, "unrelated");
+  const drifted = await action("status");
+  assert.equal(drifted.acceptance.gate, "blocked");
+  assert.equal(drifted.report.nextAction, "repeat_review_and_verification");
+  await assert.rejects(action("deliver", { confirm: true, review_id: stale.reviewId }));
+  fs.writeFileSync(target, "original");
+  await assert.rejects(action("deliver", { confirm: true, review_id: stale.reviewId }), /Repeat workflow deliver/);
+  const superseded = await action("deliver");
+  const preview = deliverCli();
   assert.equal(preview.canApplyCleanly, true);
-  const result = await action("deliver", { confirm: true, review_id: preview.reviewId });
+  assert.equal(preview.verification.status, "passed");
+  const saved = getDb().prepare("SELECT * FROM workflow_previews WHERE run_id=?").get(rev.runId);
+  assert.ok(!JSON.stringify(saved).includes(preview.reviewId));
+  await assert.rejects(
+    action("deliver", { confirm: true, review_id: superseded.reviewId }),
+    /Repeat workflow deliver/,
+  );
+  // Two independent CLI processes exercise the real preflight/confirmation boundary.
+  const result = deliverCli("--confirm", "--review-id", preview.reviewId);
   assert.equal(result.applied, true);
   const file = path.join(cwd, "entry.txt");
   assert.equal(fs.readFileSync(file, "utf8"), "good");
@@ -653,7 +678,9 @@ test("v119 acceptance, session rework, hold, explicit delivery, drift guards and
   await assert.rejects(undo());
   assert.equal(fs.readFileSync(file, "utf8"), "user changes");
   fs.writeFileSync(file, "good");
-  assert.equal((await undo()).state, "rolled_back");
+  await assert.rejects(undo(), /preview/);
+  const fresh = await action("rollback");
+  assert.equal((await action("rollback", { confirm: true, review_id: fresh.reviewId })).state, "rolled_back");
   assert.equal(fs.readFileSync(file, "utf8"), "original");
   assert.equal(git("status", "--porcelain").length, 0);
   await assert.rejects(undo());
@@ -846,4 +873,74 @@ test("audit: rejected edits outside scope cannot silently survive another scoped
   assert.equal(restored.acceptance.gate, "ready");
   assert.deepEqual(restored.report.files, ["entry.txt"]);
   assert.equal(git("status", "--porcelain").length, 0);
+});
+
+test("audit: single-use CLI previews survive process boundaries but never timeouts, races or observed drift", async () => {
+  const id = createRun(
+    await compilePlan({ ...feature, task: "fixture-ready fixture-extra", autoRework: false }),
+    contextHash(),
+  );
+  await runScheduler(id);
+  const step = (action, extra = {}) => workflow({ action, run_id: id, ...extra });
+  const confirm = (review) => ({ confirm: true, review_id: review.reviewId });
+  const db = getDb();
+  const target = path.join(cwd, "entry.txt");
+  const other = path.join(cwd, "other.txt");
+  const pair = async (action, preview) => {
+    const launch = () =>
+      new Promise((resolve, reject) => {
+        const proc = spawn(
+          process.execPath,
+          ["bin/agent-bridge.mjs", "workflow", action, id, "--review-id", preview.reviewId, "--confirm"],
+          { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] },
+        );
+        let stdout = "",
+          stderr = "";
+        proc.stdout.on("data", (b) => (stdout += b));
+        proc.stderr.on("data", (b) => (stderr += b));
+        proc.once("error", reject);
+        proc.once("close", (code) => resolve({ code, stdout, stderr }));
+      });
+    const runs = await Promise.all([launch(), launch()]);
+    assert.equal(runs.filter((r) => r.code === 0).length, 1, JSON.stringify(runs));
+    const rejected = runs.find((r) => r.code !== 0);
+    assert.match(
+      rejected.stderr,
+      /expired|used delivery preview|busy|already|applied|rollback preview|Delivery record changed/i,
+    );
+    return JSON.parse(runs.find((r) => r.code === 0).stdout);
+  };
+  const gone = await step("deliver");
+  db.prepare("UPDATE workflow_previews SET expires_ms=0 WHERE run_id=?").run(id);
+  await assert.rejects(step("deliver", confirm(gone)), /Expired/);
+  const paused = await step("deliver");
+  await step("hold");
+  await step("release");
+  await assert.rejects(step("deliver", confirm(paused)), /Repeat workflow deliver/);
+  const now = await step("deliver");
+  await assert.rejects(step("deliver", { confirm: true, review_id: "wrong" }));
+  assert.equal((await pair("deliver", now)).applied, true);
+  assert.equal(fs.readFileSync(target, "utf8"), "good");
+  assert.equal(fs.readFileSync(other, "utf8"), "extra content");
+  assert.equal(db.prepare("SELECT count(*) n FROM workflow_previews WHERE run_id=?").get(id).n, 0);
+  const timed = await step("rollback");
+  db.prepare("UPDATE workflow_acceptance SET expires_ms=0 WHERE run_id=?").run(id);
+  await assert.rejects(step("rollback", confirm(timed)), /preview/);
+  const stale = await step("rollback");
+  git("add", "entry.txt");
+  await assert.rejects(step("rollback", confirm(stale)), /index changed/);
+  assert.equal(fs.readFileSync(target, "utf8"), "good");
+  git("restore", "--staged", "entry.txt");
+  await assert.rejects(step("rollback", confirm(stale)), /preview/);
+  const undo = await step("rollback");
+  assert.equal((await pair("rollback", undo)).state, "rolled_back");
+  await assert.rejects(step("rollback", confirm(undo)));
+  assert.equal(fs.readFileSync(target, "utf8"), "original");
+  assert.equal(fs.existsSync(other), false);
+  assert.equal(git("status", "--porcelain").length, 0);
+  for (const kind of ["applied", "rolled_back"])
+    assert.equal(
+      db.prepare("SELECT count(*) n FROM workflow_events WHERE run_id=? AND kind=?").get(id, kind).n,
+      1,
+    );
 });

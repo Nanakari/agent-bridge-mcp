@@ -744,3 +744,59 @@ test("verification profile drift blocks execution before a write", async () => {
   assert.equal(viewRun(id).status, "blocked");
   assert.equal(jobs(id).length, 0);
 });
+
+test("audit: repeated CLI continuation cannot resume another paused workflow", async (t) => {
+  const caller = process.env.BRIDGE_CALLER;
+  t.after(() => {
+    process.env.BRIDGE_CALLER = caller;
+  });
+  process.env.BRIDGE_CALLER = "workflow-continuation-test";
+  const plan = await compilePlan({ ...research, nodes: [node("first")] });
+  const paused = () => {
+    const id = createRun(plan, contextHash());
+    transition(id, "pause", contextHash());
+    return id;
+  };
+  const cont = (...extra) =>
+    JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          "bin/agent-bridge.mjs",
+          "workflow",
+          "auto",
+          "继续上次的工作流",
+          "--cwd",
+          cwd,
+          "--request-key",
+          "resume-once",
+          "--async",
+          ...extra,
+        ],
+        { encoding: "utf8" },
+      ),
+    );
+  const first = paused();
+  assert.equal(cont("--dry-run").runId, undefined);
+  assert.equal(cont().runId, first);
+  assert.equal((await workflow({ action: "wait", run_id: first, wait_sec: 45 })).status, "succeeded");
+  const second = paused();
+  const again = cont();
+  await assert.rejects(
+    workflow({ action: "auto", cwd, goal: "继续昨天的任务", request_key: "resume-once" }),
+    /IDEMPOTENCY_CONFLICT/,
+  );
+  const state = viewRun(second).status;
+  if (state !== "paused") await workflow({ action: "wait", run_id: second, wait_sec: 45 });
+  else {
+    transition(second, "cancel", contextHash());
+    await runScheduler(second);
+  }
+  assert.equal(again.runId, first);
+  assert.equal(again.replayed, true);
+  assert.deepEqual(
+    again.decision.matches.map((m) => m.runId),
+    [first],
+  );
+  assert.equal(jobs(second).length, 0);
+});

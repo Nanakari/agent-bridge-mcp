@@ -1357,3 +1357,13 @@ button { font: inherit; color: inherit; cursor: pointer; }
   font: inherit; color: inherit; background: none; padding: 0; border: 0;
   text-align: left; text-decoration: underline; cursor: pointer; overflow-wrap: anywhere;
 }
+
+.quota-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  padding: 4px 0;
+  overflow-wrap: anywhere;
+}
+.quota-row strong { min-width: 9em; }

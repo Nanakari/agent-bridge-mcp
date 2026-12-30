@@ -80,6 +80,7 @@ const DEFAULT_CONFIG = Object.freeze({
       defaultModel: "qwen3:8b",
     },
   },
+  orchestration: { dispatchMode: "auto", defaultDepth: "auto", workflowTargets: [] },
   presets: {},
   favorites: [],
   pluginAdapters: [],
@@ -113,6 +114,16 @@ function validateFileConfig(parsed) {
   const errors = [];
   if (!isPlainObject(parsed)) {
     return ["Root config must be a JSON object."];
+  }
+  if (parsed.orchestration !== undefined) {
+    const o = parsed.orchestration;
+    if (!isPlainObject(o) || Object.keys(o).some(k => !["dispatchMode", "defaultDepth", "workflowTargets"].includes(k)) ||
+        (o.dispatchMode !== undefined && !["manual", "auto", "eager"].includes(o.dispatchMode)) ||
+        (o.defaultDepth !== undefined && !["quick", "auto", "deep"].includes(o.defaultDepth)) ||
+        (o.workflowTargets !== undefined && (!Array.isArray(o.workflowTargets) || o.workflowTargets.length > 16 ||
+          new Set(o.workflowTargets).size !== o.workflowTargets.length ||
+          o.workflowTargets.some(t => typeof t !== "string" || !/^[a-z][a-z0-9_-]{0,63}$/.test(t)))))
+      errors.push("Invalid orchestration settings.");
   }
   if (parsed.policy !== undefined) {
     if (!isPlainObject(parsed.policy)) {
@@ -432,6 +443,8 @@ export function loadBridgeConfig(customPath = null) {
     .createHash("sha256")
     .update(
       JSON.stringify({
+        // Keep existing workflow context hashes stable on upgrade.
+        ...(fileConfig?.orchestration ? { orchestration: baseMerged.orchestration } : {}),
         policy: baseMerged.policy,
         adapters: baseMerged.adapters,
         providers: baseMerged.providers,

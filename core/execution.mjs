@@ -454,6 +454,7 @@ export function runSubprocess({
   cwd,
   env,
   stdinText = null,
+  onStdinReady = null,
   timeoutSec = DEFAULT_SYNC_TIMEOUT_SEC,
   maxTimeoutSec = MAX_SYNC_TIMEOUT_SEC,
   deadlineMs = null,
@@ -722,7 +723,8 @@ export function runSubprocess({
       if (stdinText !== null && stdinText !== undefined) {
         child.stdin.write(stdinText, "utf8");
       }
-      child.stdin.end();
+      if (onStdinReady) onStdinReady(child.stdin);
+      else child.stdin.end();
     } catch {}
   });
 }

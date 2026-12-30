@@ -13,7 +13,8 @@
     "build:ui": "npm --prefix ui run build",
     "init": "node bin/agent-bridge.mjs init",
     "doctor": "node bin/agent-bridge.mjs doctor",
-    "test": "node test_offline.mjs && node --test test_workflow.mjs",
+    "sync:rules": "node bin/sync-orchestration.mjs",
+    "test": "node bin/sync-orchestration.mjs --check && node test_offline.mjs && node --test test_workflow.mjs test_orchestration.mjs",
     "test:workflow": "node --test test_workflow.mjs",
     "test:live": "node test_bridge.mjs"
   },

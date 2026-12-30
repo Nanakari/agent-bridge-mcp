@@ -18,7 +18,7 @@ import {
   ReplayIndex,
 } from "../src/graph/replayEngine.ts";
 import { nextFontScale, nextThemePreference, resolveEffectiveTheme } from "../src/visual/theme.ts";
-import { fmtDuration, fmtTokens, flowLabel, toSafeFileUri } from "../src/contracts/monitor.ts";
+import { quotaText, fmtDuration, fmtTokens, flowLabel, toSafeFileUri } from "../src/contracts/monitor.ts";
 import { buildJobQuoteText, resumeDraftSignature } from "../src/detail/quote.ts";
 import {
   McpAppTransport,
@@ -33,6 +33,14 @@ import {
 } from "../src/transport/HttpSidecarTransport.ts";
 import { commandLabel, conversationEvents, replyParts } from "../src/views/conversationText.ts";
 import * as esbuild from "esbuild";
+
+test("quota display distinguishes unknown from depleted and shows actual windows", () => {
+  assert.equal(quotaText({ status: "unknown", reason: "stale", windows: [] }), "未知 · 缓存过期");
+  assert.equal(quotaText({ status: "exhausted", windows: [
+    { minutes: 300, remainingPercent: 0, resetsAt: null },
+    { minutes: 10080, remainingPercent: 72, resetsAt: null }
+  ] }), "5 小时剩余 0% · 7 天剩余 72%");
+});
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const uiDir = path.resolve(__dirname, "..");

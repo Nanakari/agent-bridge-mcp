@@ -386,7 +386,34 @@ export interface ModelPresetEntry {
   reason?: string;
 }
 
+export interface QuotaReading {
+  status: "unknown" | "ok" | "exhausted";
+  reason?: string;
+  windows: { minutes: number; remainingPercent: number; resetsAt: number | null }[];
+  checkedAt?: number;
+  cached?: boolean;
+}
+
+export function quotaText(q: QuotaReading): string {
+  if (q.status === "unknown") {
+    const reason: Record<string, string> = {
+      disabled: "已禁用", unsupported: "暂不支持查询", stale: "缓存过期",
+      not_refreshed: "尚未查询", timeout: "查询超时", unavailable: "服务不可用",
+      unreported: "账户未报告", invalid_window: "窗口无效",
+    };
+    return "未知 · " + (reason[q.reason || ""] || "没有数据");
+  }
+  return q.windows.map(({ minutes, remainingPercent, resetsAt }) => {
+    const label = minutes % 1440 === 0 ? minutes / 1440 + " 天" :
+      minutes % 60 === 0 ? minutes / 60 + " 小时" : minutes + " 分钟";
+    return label + "剩余 " + remainingPercent + "%" +
+      (resetsAt ? "（" + new Date(resetsAt * 1000).toLocaleString() + " 重置）" : "");
+  }).join(" · ");
+}
+
 export interface MonitorModelsSnapshot {
+  quotas?: Record<string, QuotaReading>;
+  orchestration?: { dispatchMode: string; defaultDepth: string };
   ok: boolean;
   configRevision: string;
   corruptConfig: boolean;

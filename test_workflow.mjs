@@ -292,12 +292,20 @@ test("MCP supports natural language, project recovery, wait and ack", { timeout:
     assert.ok(!res.isError, res.content[0].text);
     return JSON.parse(res.content[0].text);
   };
-  await request("initialize", {
+  const hello = await request("initialize", {
     protocolVersion: "2025-06-18",
     capabilities: {},
     clientInfo: { name: "workflow-test", version: "1" },
   });
   proc.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} }) + "\n");
+  assert.match(hello.instructions, /dispatchMode|manual/);
+  assert.match(hello.instructions, /refresh_quota/);
+  for (const name of ["agent_list", "bridge_status", "model_list"]) {
+    const info = await call({ refresh_quota: false }, name);
+    assert.equal(info.orchestration.dispatchMode, "auto");
+    assert.equal(info.quotas.codex.status, "unknown");
+    assert.equal(info.quotas.dsh.reason, "disabled");
+  }
   const input = { cwd, goal: "read this project", briefs: [{ role: "code", task: "find entry" }] };
   assert.equal((await call({ action: "auto", goal: "explain this code", cwd })).decision.route, "local");
   const preview = await call({ ...input, action: "preview" });

@@ -4,6 +4,10 @@
 
 > **定位说明**：本版本面向**可信本地开发环境**下的多智能体协作（分散决策、集中协调、单机 SQLite WAL 共享状态；Bridge 服务端零第三方 npm 运行时依赖）。
 
+## 编排偏好、额度和只读 CLI（开发版）
+
+用 `workflow decide` 查看本地判断。派单偏好支持 manual、auto、eager，分析深度可独立设置。用 `node bin/agent-bridge.mjs models --adapter codex --refresh-quota` 主动查询额度。新增 CLI 经显式准入才能参与只读调研。详见[配置、权限和验证](docs/ORCHESTRATION.md)及[协调规则](ORCHESTRATION.md)。
+
 ## v1.19 成果验收与安全交付
 
 打开交付台查看文件、评审意见和项目检查结果。可以暂存、提出返工要求、对比版本或只保留指定文件并复验。通过验收后先预检，再明确确认交付。尚未提交且没有后续修改的补丁可以预检回滚。详见[配置与操作示例](docs/WORKFLOWS.md)。

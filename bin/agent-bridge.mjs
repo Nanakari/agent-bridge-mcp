@@ -159,12 +159,14 @@ export function parseFlags(argv) {
     else if (a === "--approve-exec") flags.approveExec = true;
     else if (a === "--no-network") flags.noNetwork = true;
     else if (a === "--reprobe") flags.reprobe = true;
+    else if (a === "--refresh-quota") flags.refreshQuota = true;
     else if (a === "--refresh") flags.refresh = true;
     else if (a === "--all" || a === "--include-unavailable") flags.includeUnavailable = true;
     else if (a === "--favorite") flags.favorite = true;
     else if (a === "--off") flags.off = true;
     else if (a === "--write") flags.write = true;
     else if (a === "--confirm") flags.confirm = true;
+    else if (a === "--user-requested") flags.userRequested = true;
     else if (a === "--local") flags.local = true;
     else if (a === "--auto-rework") flags.autoRework = true;
     else if (a === "--async") flags.async = true;
@@ -217,7 +219,7 @@ function printHelp() {
   console.log(`Agent Bridge CLI v${PKG_VERSION} — Local-first Multi-Agent MCP Runtime
 
 Usage:
-  agent-bridge models [--adapter <id>] [--capability <cap>] [--refresh] [--all] [--config <path>] [--json]
+  agent-bridge models [--adapter <id>] [--capability <cap>] [--refresh] [--refresh-quota] [--all] [--config <path>] [--json]
       Browse callable models, @presets, trust levels, and real reasoning intensity controls.
 
   agent-bridge presets list [--config <path>] [--json]
@@ -232,10 +234,10 @@ Usage:
   agent-bridge workflow discover [--cwd <path>] | acceptance|compare|hold|release <run_id>
   agent-bridge workflow rework <run_id> --note "<request>" [--scope <paths> | --files <subset>] --confirm [--request-key <key>]
   agent-bridge workflow deliver|rollback <run_id> [--confirm --review-id <id>]
-  agent-bridge workflow decide|auto "<goal>" [--cwd <path>] [--local] [--async] [--retries 0..2] [--fallback <tool,...>] [--notify all|attention|off]
+  agent-bridge workflow decide|auto "<goal>" [--cwd <path>] [--mode quick|auto|deep] [--user-requested] [--local] [--async] [--retries 0..2] [--fallback <tool,...>] [--notify all|attention|off]
   agent-bridge workflow progress <run_id> [--after <seq>] | update <run_id> --note "<text>"
-  agent-bridge workflow preview|run "<goal>" [--cwd <path>] [--mode quick|auto|deep] [--write --profile <name> --auto-rework] [--request-key <key>] [--async] [--timeout <sec>]
-  agent-bridge workflow start <plan.json> | list | status|pause|resume|cancel|recover|ack <run_id>
+  agent-bridge workflow preview|run "<goal>" [--cwd <path>] [--mode quick|auto|deep] [--user-requested] [--write --profile <name> --auto-rework] [--request-key <key>] [--async] [--timeout <sec>]
+  agent-bridge workflow start <plan.json> [--user-requested] | list | status|pause|resume|cancel|recover|ack <run_id>
   agent-bridge workflow wait <run_id> [--wait-sec <0..110>] | inbox [--cwd <path>]
   agent-bridge scheduler recover | watch
   agent-bridge jobs [--watch] [--interval <ms>] [--group <id>] [--project <path>] [--limit <N>] [--config <path>] [--json]
@@ -1054,7 +1056,7 @@ async function cmdModels(flags) {
   assertAllowedCommandFlags(
     "models",
     flags,
-    ["adapter", "capability", "refresh", "includeUnavailable", "config", "json"],
+    ["adapter", "capability", "refresh", "refreshQuota", "includeUnavailable", "config", "json"],
     { minPositional: 1, maxPositional: 1 }
   );
   const registry = await createDefaultRegistry({ configPath: flags.config || null });
@@ -1063,6 +1065,7 @@ async function cmdModels(flags) {
     adapter: flags.adapter || null,
     capability: flags.capability || null,
     refresh: Boolean(flags.refresh),
+    refreshQuota: flags.refreshQuota === true,
     include_unavailable: Boolean(flags.includeUnavailable),
     detail: "compact",
     configPath: flags.config || null,
@@ -1077,6 +1080,10 @@ async function cmdModels(flags) {
   console.log(
     `Agent Bridge Models (matched=${catalog.totalMatched}, returned=${catalog.returnedCount}, refreshed=${catalog.refreshed})`
   );
+  for (const [id, q] of Object.entries(catalog.quotas)) {
+    const detail = q.windows.map(w => w.minutes + "m " + w.remainingPercent + "% remaining").join(", ");
+    console.log("Quota " + id + ": " + (detail || q.reason) + (q.cached ? " (cached)" : ""));
+  }
   if (catalog.presets.length > 0) {
     console.log("\nPresets:");
     for (const p of catalog.presets) {

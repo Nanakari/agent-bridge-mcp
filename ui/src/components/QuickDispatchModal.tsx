@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
+import { quotaText } from "../contracts/monitor.ts";
 import type {
   DispatchPreviewResult,
   ModelCatalogEntry,
@@ -151,7 +152,7 @@ export function QuickDispatchModal({
     void loadCatalog(false);
   }, [open, initialTab, observeOnly, scopeEpoch, defaultCwd, defaultGroupId]);
 
-  const loadCatalog = async (refresh: boolean) => {
+  const loadCatalog = async (refresh: boolean, refreshQuota = false) => {
     catalogAbortRef.current?.abort();
     const ctrl = new AbortController();
     catalogAbortRef.current = ctrl;
@@ -165,6 +166,7 @@ export function QuickDispatchModal({
         {
           mode: "models",
           refresh,
+          ...(refreshQuota ? { refresh_quota: true } : {}),
           include_unavailable: true,
         },
         { signal: ctrl.signal }
@@ -694,6 +696,26 @@ export function QuickDispatchModal({
             {catalog?.corruptConfig ? (
               <div class="banner danger">配置文件损坏（Fail-Closed），预设编辑已自动禁用。</div>
             ) : null}
+
+            {catalog?.quotas && (
+              <div class="studio-section">
+                <div class="section-head">
+                  <div class="studio-label">账户额度
+                    {catalog.orchestration && <span class="muted"> · 派单 {catalog.orchestration.dispatchMode} · 深度 {catalog.orchestration.defaultDepth}</span>}
+                  </div>
+                  {!observeOnly && <button type="button" class="btn sm" disabled={catalogLoading || catalog.corruptConfig || catalog.quotas.codex?.reason === "disabled"}
+                    onClick={() => void loadCatalog(false, true)}>查询 Codex 额度</button>}
+                </div>
+                {Object.entries(catalog.quotas).map(([id, q]) => (
+                  <div class="quota-row" key={id}>
+                    <strong>{id}</strong>
+                    <span>{q.status === "exhausted" ? "已用尽 · " : ""}{quotaText(q)}</span>
+                    {q.checkedAt && <small class="muted">{q.cached ? "缓存" : "查询"}于 {new Date(q.checkedAt).toLocaleTimeString()}</small>}
+                  </div>
+                ))}
+                <small class="muted">额度仅供参考，不影响派单。查询使用本机 Codex 登录账户。</small>
+              </div>
+            )}
 
             <div class="studio-section">
               <div class="studio-label">

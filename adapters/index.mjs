@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { loadBridgeConfig } from "../core/config.mjs";
 import { AdapterRegistry } from "../core/registry.mjs";
+import { createHeadlessAdapter } from "./cli-headless.mjs";
 import { codexAdapter } from "./codex.mjs";
 import { dshAdapter } from "./dsh.mjs";
 import { antigravityAdapter } from "./antigravity.mjs";
@@ -69,8 +70,12 @@ export async function loadPluginAdapter(manifestOrPath, cfgAdapters = {}) {
   }
 
   // Optional SHA-256 integrity verification BEFORE executing module code (FIX-04)
+  const headless = abs.endsWith(".headless.json");
+  if (headless && (!manifest.integrity || !manifest.id || !path.isAbsolute(manifest.entry)))
+    throw Error("Headless manifest requires id, absolute entry and SHA-256 integrity");
+  let rawBytes;
   if (manifest.integrity) {
-    const rawBytes = fs.readFileSync(abs);
+    rawBytes = fs.readFileSync(abs);
     const actualHash = crypto.createHash("sha256").update(rawBytes).digest("hex");
     const expectedHash = manifest.integrity.replace(/^sha256:/i, "").toLowerCase();
     if (actualHash !== expectedHash) {
@@ -80,6 +85,13 @@ export async function loadPluginAdapter(manifestOrPath, cfgAdapters = {}) {
     }
   }
 
+  // Parse the exact bytes we hashed. Never import a declarative entry as executable JS.
+  if (headless) {
+    let spec;
+    try { spec = JSON.parse(rawBytes.toString("utf8").replace(/^\uFEFF/, "")); }
+    catch { throw Error("Invalid headless JSON"); }
+    return { skipped: false, adapter: createHeadlessAdapter(manifest.id, spec), manifest };
+  }
   const mod = await import(pathToFileURL(abs).href);
   const adapter = mod.default || mod.adapter;
   if (!adapter) {

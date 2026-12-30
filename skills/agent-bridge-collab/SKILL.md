@@ -14,7 +14,19 @@ description: >-
 
 You are connected to **Antigravity**, **Codex CLI**, **DeepSeek Harness (DSH)**, and optional **Claude Code / OpenAI-compatible** endpoints symmetrically via the local `agent-bridge` MCP server. (Self-calls such as Antigravity calling `agy_run` are blocked by the Bridge; Codex and DSH can call `agy_run` directly.)
 
-## 自动编排优先级（Agent Bridge v1.19）
+<!-- orchestration:start -->
+## 通用编排规则
+
+先遵守用户和宿主的委派、数据共享、费用和写入限制。子任务禁止再次委派。用 workflow 的 decide 在本地判断，auto 先传 preview_only=true 核对执行器、费用和接收范围。local 由主控完成，existing 优先检查已有任务。断线重试复用 request_key。
+
+从 agent_list 读取 orchestration。manual 仅在用户明确要求委派时传 user_requested=true，否则留在本地。auto 按复杂度判断。eager 可委派单项分析，普通问答仍在本地处理。三档都不能擅自写入或增加数据接收者。禁止用直接调用绕开用户意愿。分析深度 quick / auto / deep 独立设置。
+
+按 workflow-research、workflow-code、workflow-ui、workflow-review 和 workflow-synthesis 预设分工。quotas 仅供参考，unknown 表示未知。仅在获准查询时使用 refresh_quota=true。未经授权禁止切换供应商。
+
+写入须明确授权，使用隔离工作树、独立评审及登记检查。通过 acceptance 查看成果，按要求返工并 compare。交付和回滚先预检，展示影响并取得明确批准，再携带 review_id 确认，禁止代签。
+<!-- orchestration:end -->
+
+## 自动编排优先级
 
 遵守用户与宿主的授权范围。普通问题直接回答。复杂排错、跨模块审查、并行研究和开发任务优先参照 workflow 技能，即使用户未明确说“多智能体”。工具提供 decide 时先在本地判断。仅对已授权的协作使用 auto，先传 preview_only=true 检查分工和成本。禁止自行授予写入、扩大费用或增加数据接收者。用 wait 和 progress 主动汇报关键进展，update 只补充未启动的只读步骤。先查项目 inbox 和已有流程，断线后复用同一 request_key，避免重复派单。旧版缺少 auto 时沿用原来的 preview 和 start。
 

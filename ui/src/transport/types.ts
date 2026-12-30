@@ -57,6 +57,7 @@ export interface ModelsRequest {
   adapter?: string;
   capability?: string;
   refresh?: boolean;
+  refresh_quota?: boolean;
   include_unavailable?: boolean;
 }
 

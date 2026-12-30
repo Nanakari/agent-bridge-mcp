@@ -245,7 +245,14 @@ const JOB_OPTIONS = {
       [key, { type: "integer", minimum: field.minimum, maximum: 31536000 }])),
   },
 };
+import { rules as orchestrationRules } from "./core/orchestration.generated.mjs";
+import { quotaSnapshot } from "./core/quota.mjs";
 import { workflow, workflowTool } from "./lib/workflow/index.mjs";
+
+const refreshQuotaSchema = {
+  type: "boolean",
+  description: "Explicitly ask the local Codex CLI for account rate limits. Default only reads cached quota. Unknown never means exhausted.",
+};
 
 const CORE_TOOLS = [
   workflowTool,
@@ -253,10 +260,11 @@ const CORE_TOOLS = [
     name: "bridge_status",
     description:
       "Inspect local Agent Bridge health: SQLite WAL storage path, config metadata, log mode, caller identity, call-depth & sandbox policy, all registered Adapter probe results, board/job/worktree summaries, and optional project cross-session recovery snapshot.",
-    annotations: { readOnlyHint: true, openWorldHint: false },
+    annotations: { readOnlyHint: true, openWorldHint: true },
     inputSchema: {
       type: "object",
       properties: {
+        refresh_quota: refreshQuotaSchema,
         workspace: {
           type: "string",
           description: "Optional project/workspace path to include cross-session recovery context (unread workflow notices, active jobs, resumable failures, pending deliveries, blocked board items).",
@@ -273,10 +281,10 @@ const CORE_TOOLS = [
     name: "agent_list",
     description:
       "List all registered Agent Bridge adapters (built-in and external plugins), their kinds (native-cli-agent, desktop-harness, model-provider), capabilities, exposed tools, and live probe health.",
-    annotations: { readOnlyHint: true, openWorldHint: false },
+    annotations: { readOnlyHint: true, openWorldHint: true },
     inputSchema: {
       type: "object",
-      properties: {},
+      properties: { refresh_quota: refreshQuotaSchema },
       additionalProperties: false,
     },
   },
@@ -297,6 +305,7 @@ const CORE_TOOLS = [
           enum: ["review", "edit", "worktree", "resume", "streaming", "vision", "reasoning"],
           description: "Optional capability filter.",
         },
+        refresh_quota: refreshQuotaSchema,
         refresh: {
           type: "boolean",
           description: "Explicitly refresh HTTP /models and CLI model catalogs (default: false; uses local config + cache).",
@@ -886,6 +895,7 @@ const UI_TOOLS = [
         force_disk_refresh: { type: "boolean", description: "Force fresh disk scan when mode='resources'." },
         adapter: { type: "string", description: "Optional adapter filter when mode='models'." },
         capability: { type: "string", description: "Optional capability filter when mode='models'." },
+        refresh_quota: refreshQuotaSchema,
         refresh: { type: "boolean", description: "Force live model catalog probe when mode='models'." },
         include_unavailable: { type: "boolean", description: "Include unavailable models when mode='models'." },
         spec: { type: "string", description: "Selector shortcut (@preset[:intensity]|runner[:intensity]|model) when mode='dispatch_preview'." },
@@ -1333,6 +1343,7 @@ function getActiveTool(name) {
 }
 
 const SERVER_INSTRUCTIONS = [
+  orchestrationRules,
   `Local Agent Bridge v${SERVER_VERSION} (SQLite WAL + plugin Adapter Registry + Wait-then-Promote + job_resume + Worktree delivery loop + Board linkage) exposing ${ASYNC_TARGETS.join(", ")}.`,
   "Discovery: call `model_list` (unified model catalog, DSH third-party subscriptions, `@preset` aliases & caller-aware availability) or `agent_list` / `bridge_status` to inspect adapters and health.",
   "Wait-then-Promote & Live Visibility: all adapter calls run in detached workers with 15s heartbeats and JSONL event streaming. Direct calls wait up to ~110s (`wait_sec`), support `request_key` idempotency, and seamlessly promote to background returning `jobId` without killing the worker. Use `job_events(job_id, after_seq, byte_offset)` to inspect progress.",
@@ -1563,6 +1574,8 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
         codex: byId.get("codex") || null,
         dsh: byId.get("dsh") || null,
         agy: byId.get("antigravity") || null,
+        orchestration: cfg.orchestration,
+        quotas: await quotaSnapshot(probed, cfg, args.refresh_quota, signal),
         adapters: probed,
         pluginLoadErrors: registry.getLoadErrors(),
         board: getBoardSummary(),
@@ -1581,12 +1594,11 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
     case "agent_list": {
       const cfg = loadBridgeConfig();
       const corruptConfig = Boolean(cfg._meta?.corruptConfig);
-      return {
-        adapters: registry.probeAll((id) => getAdapterConfig(id), {
-          corruptConfig,
-          isEnabled: (id, meta) => isAdapterEnabledInConfig(id, cfg, meta),
-        }),
-      };
+      const adapters = registry.probeAll((id) => getAdapterConfig(id), {
+        corruptConfig,
+        isEnabled: (id, meta) => isAdapterEnabledInConfig(id, cfg, meta),
+      });
+      return { adapters, orchestration: cfg.orchestration, quotas: await quotaSnapshot(adapters, cfg, args.refresh_quota, signal) };
     }
     case "model_list": {
       return await discoverModelsCatalog({
@@ -1594,6 +1606,7 @@ async function handleToolCall(name, args = {}, { signal = null, onProgress = nul
         adapter: args.adapter || null,
         capability: args.capability || null,
         refresh: Boolean(args.refresh),
+        refreshQuota: args.refresh_quota === true,
         include_unavailable: Boolean(args.include_unavailable),
         detail: args.detail === "full" ? "full" : "compact",
         signal,
@@ -2099,7 +2112,7 @@ async function handleRequest(msg) {
           (CONTROL_TOOLS.has(toolName) || (toolName === "workflow" &&
             ["pause", "cancel", "list", "inbox", "ack", "progress", "update"].includes(toolArgs?.action))) &&
           !(toolName === "model_list" && Boolean(toolArgs?.refresh)) &&
-          !isHeavyMonitorOp;
+          !toolArgs?.refresh_quota && !isHeavyMonitorOp;
         const general = !isControlCall;
         if (general && activeGeneralSyncCount >= generalLimit) {
           sendError(id, -32000, `${toolName} overloaded: general sync capacity (${generalLimit}) reached. ${CONTROL_RESERVE} slots reserved for control requests. Retry later.`);

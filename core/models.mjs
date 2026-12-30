@@ -10,6 +10,7 @@
  * - Per-provider cap (100) applied AFTER merging defaultModel, and truncation flags propagate cleanly to top-level `truncated`.
  */
 
+import { quotaSnapshot } from "./quota.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -739,6 +740,7 @@ export async function discoverModelsCatalog({
   adapter: adapterFilter = null,
   capability = null,
   refresh = false,
+  refreshQuota = false,
   include_unavailable = false,
   detail = "compact",
   configPath = null,
@@ -1730,6 +1732,8 @@ export async function discoverModelsCatalog({
     configRevision,
     corruptConfig,
     refreshed: Boolean(refresh && !corruptConfig),
+    orchestration: cfg.orchestration,
+    quotas: await quotaSnapshot(probed.filter(a => !adapterFilter || a.id === adapterFilter || a.agentName === adapterFilter), cfg, refreshQuota, signal),
     totalDiscovered: models.length,
     totalMatched: filtered.length,
     returnedCount: compactModels.length,
